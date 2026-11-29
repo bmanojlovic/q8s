@@ -94,6 +94,20 @@ func TestHealthCheckContainerID(t *testing.T) {
 			unit: id + "2bc0f6a9870abb7b.service",
 		},
 		{
+			name:   "podman 6 service",
+			unit:   "libpod-healthcheck-" + id + "-2bc0f6a9870abb7b.service",
+			wantID: id,
+			wantOK: true,
+		},
+		{
+			name: "podman 6 timer",
+			unit: "libpod-healthcheck-" + id + "-2bc0f6a9870abb7b.timer",
+		},
+		{
+			name: "other libpod prefix",
+			unit: "libpod-" + id + "-2bc0f6a9870abb7b.service",
+		},
+		{
 			name: "empty suffix",
 			unit: id + "-.service",
 		},

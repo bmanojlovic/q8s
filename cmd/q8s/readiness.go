@@ -71,15 +71,17 @@ func watchedHealthIDs(pods []*corev1.Pod, containers map[string][]podman.Contain
 }
 
 // healthCheckContainerID returns the container ID from the name of the
-// transient systemd unit podman creates for a health check. Podman names the
-// unit <64 lowercase hex container id>-<1..64 hex suffix>.service, with a
-// matching .timer. It returns false for every other unit name: q8s units,
-// timers, uppercase IDs, and IDs of the wrong length are not health checks.
+// transient systemd unit podman creates for a health check. Podman 5 names the
+// unit <64 lowercase hex container id>-<1..64 hex suffix>.service, podman 6
+// libpod-healthcheck-<id>-<suffix>.service, each with a matching .timer. It
+// returns false for every other unit name: q8s units, timers, uppercase IDs,
+// and IDs of the wrong length are not health checks.
 func healthCheckContainerID(unit string) (string, bool) {
 	base, ok := strings.CutSuffix(unit, ".service")
 	if !ok {
 		return "", false
 	}
+	base = strings.TrimPrefix(base, "libpod-healthcheck-")
 	id, suffix, ok := strings.Cut(base, "-")
 	if !ok || len(id) != 64 || len(suffix) < 1 || len(suffix) > 64 {
 		return "", false
