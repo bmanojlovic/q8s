@@ -132,10 +132,10 @@ and emptyDir volume names. An update checks only the names it newly
 introduces, so an object already in a legacy collision can still be edited or
 scaled down. A replica pod created for its own Deployment does not conflict
 with that Deployment, which already owns the instance names. The one flat
-`<namespace>-<name>` name that remains is the Traefik Middleware object key,
-because users write it in Ingress annotations as
-`<namespace>-<name>@kubernetescrd`; that key is still guarded across
-namespaces.
+`<namespace>-<name>` names that remain are the Traefik Middleware and
+TLSOption object keys, because users write them as
+`<namespace>-<name>@kubernetescrd` (or with `tls.options`); those keys are
+still guarded across namespaces within each kind.
 
 The `pods/log`, `pods/exec` and `pods/attach` subresources address only
 a pod stored in the URL namespace, or a Job/CronJob run resolved there, and

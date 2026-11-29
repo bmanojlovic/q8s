@@ -114,10 +114,11 @@ its Roles and RoleBindings. See [RBAC and user identities](rbac.md).
 | Resource | kubectl verbs | Notes |
 |---|---|---|
 | `middlewares` | get, list, create, update, patch, delete | HTTP `ipAllowList`, `redirectRegex`, `redirectScheme`, `headers`, `replacePath`, `replacePathRegex`, `stripPrefix`, `stripPrefixRegex` and `addPrefix` subsets; one type per object, rendered as a Traefik file-provider middleware |
-| `ingressroutetcps` | get, list, create, update, patch, delete | `HostSNI` TCP routers (catch-all or literal host lists) with optional PROXY protocol, TLS passthrough or TLS termination via `certResolver` and `domains`; objects conflict on the same entrypoint when either is catch-all or they share a host |
+| `tlsoptions` | get, list, create, update, patch, delete | `minVersion`, `maxVersion`, `cipherSuites`, `curvePreferences`, `alpnProtocols`, `sniStrict` and `preferServerCipherSuites`, rendered as a Traefik file-provider TLS option |
+| `ingressroutetcps` | get, list, create, update, patch, delete | `HostSNI` TCP routers (catch-all or literal host lists) with optional PROXY protocol, TLS passthrough or TLS termination via `certResolver`, `domains` and `options`; objects conflict on the same entrypoint when either is catch-all or they share a host |
 
-See [Traefik Middleware and IngressRouteTCP](traefik.md) for the supported
-subset, generated files and the `@kubernetescrd` to `@file` middleware
+See [Traefik Middleware, TLSOption and IngressRouteTCP](traefik.md) for the
+supported subsets, generated files and the `@kubernetescrd` to `@file`
 reference rewrite.
 
 ## metrics.k8s.io/v1beta1
@@ -244,11 +245,11 @@ whitespace-separated `Label=` list.
 
 | Resource | kubectl verbs | Notes |
 |---|---|---|
-| `customresourcedefinitions` | get, list | Read-only fixed list of `middlewares.traefik.io` and `ingressroutetcps.traefik.io`, generated from the Traefik CRD file |
+| `customresourcedefinitions` | get, list | Read-only fixed list of `middlewares.traefik.io`, `tlsoptions.traefik.io` and `ingressroutetcps.traefik.io`, generated from the Traefik CRD file |
 
 CRDs are not stored or modified by q8s. The list exists so clients that
 build their type information from CRD schemas (Terraform's
-`kubernetes_manifest`, for example) can plan Traefik Middleware and
+`kubernetes_manifest`, for example) can plan Traefik Middleware, TLSOption and
 IngressRouteTCP objects.
 
 ## Pod subresources

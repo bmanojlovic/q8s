@@ -341,6 +341,7 @@ func (s *Server) handleTraefikV1Alpha1(w http.ResponseWriter, r *http.Request) {
 		GroupVersion: "traefik.io/v1alpha1",
 		APIResources: []metav1.APIResource{
 			{Name: "middlewares", SingularName: "middleware", Namespaced: true, Kind: "Middleware", Verbs: verbList()},
+			{Name: "tlsoptions", SingularName: "tlsoption", Namespaced: true, Kind: "TLSOption", Verbs: verbList()},
 			{Name: "ingressroutetcps", SingularName: "ingressroutetcp", Namespaced: true, Kind: "IngressRouteTCP", Verbs: verbList()},
 		},
 	})
@@ -972,6 +973,7 @@ func DiscoveryResources() []schema.GroupVersionResource {
 		{Group: "batch", Version: "v1", Resource: "cronjobs"},
 		{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"},
 		{Group: "traefik.io", Version: "v1alpha1", Resource: "middlewares"},
+		{Group: "traefik.io", Version: "v1alpha1", Resource: "tlsoptions"},
 		{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutetcps"},
 		{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"},
 		{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},

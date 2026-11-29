@@ -342,6 +342,7 @@ func validatePort(port int32) error {
 const (
 	annRouterEntryPoints     = "traefik.ingress.kubernetes.io/router.entrypoints"
 	annRouterMiddlewares     = "traefik.ingress.kubernetes.io/router.middlewares"
+	annRouterTLSOptions      = "traefik.ingress.kubernetes.io/router.tls.options"
 	annRouterTLS             = "traefik.ingress.kubernetes.io/router.tls"
 	annRouterTLSCertResolver = "traefik.ingress.kubernetes.io/router.tls.certresolver"
 	annRouterPriority        = "traefik.ingress.kubernetes.io/router.priority"
@@ -499,6 +500,26 @@ func validateTraefikMiddlewareRef(annotation, value string) error {
 	return nil
 }
 
+// validateTraefikTLSOptionRef validates a TLSOption reference from the
+// router.tls.options annotation. The rules match a middleware reference: the
+// name matches traefikNameRE, the optional provider matches
+// traefikProviderRE, and the value is spliced into YAML.
+func validateTraefikTLSOptionRef(annotation, value string) error {
+	if len(value) == 0 || len(value) > 253 {
+		return fmt.Errorf("annotation %s: TLS options reference must be between 1 and 253 characters", annotation)
+	}
+	name, provider := value, ""
+	hasProvider := false
+	if i := strings.IndexByte(value, '@'); i >= 0 {
+		name, provider = value[:i], value[i+1:]
+		hasProvider = true
+	}
+	if !traefikNameRE.MatchString(name) || (hasProvider && !traefikProviderRE.MatchString(provider)) {
+		return fmt.Errorf("annotation %s: TLS options reference %q is invalid: expected <name> or <name>@<provider>", annotation, value)
+	}
+	return nil
+}
+
 // splitAnnotationList splits a comma-separated annotation value the way
 // Traefik does: surrounding spaces are trimmed and empty items are dropped.
 func splitAnnotationList(value string) []string {
@@ -527,6 +548,11 @@ func validateTraefikAnnotations(annotations map[string]string) error {
 			if err := validateTraefikMiddlewareRef(annRouterMiddlewares, mw); err != nil {
 				return err
 			}
+		}
+	}
+	if v, ok := annotations[annRouterTLSOptions]; ok {
+		if err := validateTraefikTLSOptionRef(annRouterTLSOptions, v); err != nil {
+			return err
 		}
 	}
 	if v, ok := annotations[annRouterTLS]; ok {

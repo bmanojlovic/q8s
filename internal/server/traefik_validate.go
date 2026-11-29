@@ -127,6 +127,77 @@ func validateMiddleware(mw *traefik.Middleware) error {
 	}
 }
 
+// tlsVersions lists the TLS versions Traefik's TLSOption accepts in
+// minVersion and maxVersion.
+var tlsVersions = map[string]bool{
+	"VersionTLS10": true,
+	"VersionTLS11": true,
+	"VersionTLS12": true,
+	"VersionTLS13": true,
+}
+
+// tlsCipherNameRE matches a TLS cipher suite name (TLS_ECDHE_..., upper case)
+// and tlsCurveNameRE a curve name (CurveP256, X25519, X25519MLKEM768). The
+// values are rendered into the YAML file Traefik loads, so anything else is
+// rejected.
+var (
+	tlsCipherNameRE = regexp.MustCompile(`^[A-Z0-9_]+$`)
+	tlsCurveNameRE  = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
+)
+
+// validateTLSOption checks the supported TLSOption subset. The API calls it
+// on create, update, patch and apply, so it is the single choke point. As for
+// Middleware, the strict decoder has already rejected fields outside the
+// subset, including clientAuth.
+func validateTLSOption(opt *traefik.TLSOption) error {
+	if err := validateLabels("metadata.labels", opt.Labels); err != nil {
+		return err
+	}
+	if opt.Spec.MinVersion != "" && !tlsVersions[opt.Spec.MinVersion] {
+		return fmt.Errorf("spec.minVersion %q is invalid: must be one of VersionTLS10, VersionTLS11, VersionTLS12 or VersionTLS13", opt.Spec.MinVersion)
+	}
+	if opt.Spec.MaxVersion != "" && !tlsVersions[opt.Spec.MaxVersion] {
+		return fmt.Errorf("spec.maxVersion %q is invalid: must be one of VersionTLS10, VersionTLS11, VersionTLS12 or VersionTLS13", opt.Spec.MaxVersion)
+	}
+	for i, suite := range opt.Spec.CipherSuites {
+		if !tlsCipherNameRE.MatchString(suite) {
+			return fmt.Errorf("spec.cipherSuites[%d] %q is invalid: must contain only A-Z, 0-9 and '_'", i, suite)
+		}
+	}
+	for i, curve := range opt.Spec.CurvePreferences {
+		if !tlsCurveNameRE.MatchString(curve) {
+			return fmt.Errorf("spec.curvePreferences[%d] %q is invalid: must contain only letters, digits and '_'", i, curve)
+		}
+	}
+	for i, protocol := range opt.Spec.ALPNProtocols {
+		if err := validateALPNProtocol(protocol); err != nil {
+			return fmt.Errorf("spec.alpnProtocols[%d] %q is invalid: %w", i, protocol, err)
+		}
+	}
+	return nil
+}
+
+// validateALPNProtocol checks Traefik's ALPN value rules: 1 to 255 bytes of
+// printable ASCII without spaces, backtick, quote or backslash. The value is
+// written into the generated YAML, so the quote and backslash are excluded
+// rather than escaped.
+func validateALPNProtocol(value string) error {
+	if len(value) == 0 || len(value) > 255 {
+		return fmt.Errorf("must be between 1 and 255 bytes")
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c < 0x21 || c > 0x7e {
+			return fmt.Errorf("must contain only printable ASCII characters without spaces")
+		}
+		switch c {
+		case '`', '\'', '"', '\\':
+			return fmt.Errorf("must not contain a backtick, quote or backslash")
+		}
+	}
+	return nil
+}
+
 func validateIPAllowList(list *traefik.IPAllowList) error {
 	// An allowlist with no sources is almost certainly a mistake in the
 	// manifest (an unset variable), and what Traefik does with it is not
@@ -315,6 +386,16 @@ func validateIngressRouteTCP(irt *traefik.IngressRouteTCP) error {
 	if tls := irt.Spec.TLS; tls != nil {
 		if tls.CertResolver != "" && !traefikNameRE.MatchString(tls.CertResolver) {
 			return fmt.Errorf("spec.tls.certResolver value %q is invalid: must start with an alphanumeric character and contain only alphanumeric characters, '.', '_' or '-'", tls.CertResolver)
+		}
+		if tls.Options != nil {
+			if !traefikNameRE.MatchString(tls.Options.Name) {
+				return fmt.Errorf("spec.tls.options.name %q is invalid: must start with an alphanumeric character and contain only alphanumeric characters, '.', '_' or '-'", tls.Options.Name)
+			}
+			if tls.Options.Namespace != "" {
+				if err := validateName("namespace", tls.Options.Namespace); err != nil {
+					return fmt.Errorf("spec.tls.options.namespace: %w", err)
+				}
+			}
 		}
 		for i, domain := range tls.Domains {
 			if err := validateHost(domain.Main); err != nil {

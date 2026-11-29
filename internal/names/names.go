@@ -71,10 +71,12 @@ const (
 	// Traefik file provider documents and object keys.
 	KindIngressFile         Kind = "ingress-file"
 	KindMiddlewareFile      Kind = "middleware-file"
+	KindTLSOptionFile       Kind = "tlsoption-file"
 	KindIngressRouteTCPFile Kind = "ingressroutetcp-file"
 	KindIngressRoute        Kind = "ingress-route"
 	KindIngressRouteTCP     Kind = "ingressroutetcp-route"
 	KindMiddlewareKey       Kind = "middleware-key"
+	KindTLSOptionKey        Kind = "tlsoption-key"
 
 	// Families the design deliberately leaves unchanged.
 	KindNetwork        Kind = "network"
@@ -595,6 +597,18 @@ func layoutFor(kind Kind, namespace, name string, extra []string) (nameLayout, b
 			compact:         true,
 		}, true
 
+	case KindTLSOptionFile:
+		return nameLayout{
+			prefixNew:       "tlsoption_",
+			prefixLegacy:    "tlsoption-",
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name},
+			extension:       ".yaml",
+			hashFamily:      KindTLSOptionFile,
+			compact:         true,
+		}, true
+
 	case KindIngressRouteTCPFile:
 		return nameLayout{
 			prefixNew:       "tcp_",
@@ -620,7 +634,7 @@ func layoutFor(kind Kind, namespace, name string, extra []string) (nameLayout, b
 			compact:         true,
 		}, true
 
-	case KindMiddlewareKey:
+	case KindMiddlewareKey, KindTLSOptionKey:
 		// Users write <ns>-<name>@kubernetescrd in their Ingresses. The key
 		// stays unchanged for manifest compatibility.
 		return dashDash([]string{namespace, name}), true

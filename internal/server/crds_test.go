@@ -126,8 +126,8 @@ func TestCRDList(t *testing.T) {
 	if list.Metadata.ResourceVersion == "" {
 		t.Fatal("list metadata.resourceVersion is empty")
 	}
-	if len(list.Items) != 2 {
-		t.Fatalf("got %d CRDs, want 2", len(list.Items))
+	if len(list.Items) != 3 {
+		t.Fatalf("got %d CRDs, want 3", len(list.Items))
 	}
 	kinds := map[string]string{}
 	for _, item := range list.Items {
@@ -144,6 +144,9 @@ func TestCRDList(t *testing.T) {
 	}
 	if kinds["ingressroutetcps.traefik.io"] != "IngressRouteTCP" {
 		t.Errorf("ingressroutetcps.traefik.io kind = %q", kinds["ingressroutetcps.traefik.io"])
+	}
+	if kinds["tlsoptions.traefik.io"] != "TLSOption" {
+		t.Errorf("tlsoptions.traefik.io kind = %q", kinds["tlsoptions.traefik.io"])
 	}
 }
 
@@ -256,8 +259,8 @@ func TestCRDTable(t *testing.T) {
 		table.ColumnDefinitions[1].Name != "Created At" {
 		t.Fatalf("columns = %+v", table.ColumnDefinitions)
 	}
-	if len(table.Rows) != 2 {
-		t.Fatalf("got %d rows, want 2", len(table.Rows))
+	if len(table.Rows) != 3 {
+		t.Fatalf("got %d rows, want 3", len(table.Rows))
 	}
 	names := map[string]bool{}
 	for _, row := range table.Rows {
@@ -267,7 +270,7 @@ func TestCRDTable(t *testing.T) {
 		name, _ := row.Cells[0].(string)
 		names[name] = true
 	}
-	if !names["middlewares.traefik.io"] || !names["ingressroutetcps.traefik.io"] {
+	if !names["middlewares.traefik.io"] || !names["ingressroutetcps.traefik.io"] || !names["tlsoptions.traefik.io"] {
 		t.Fatalf("table names = %v", names)
 	}
 }

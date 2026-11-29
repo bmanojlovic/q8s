@@ -175,6 +175,137 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 	}
 }
 
+// --- TLSOption API ---
+
+func (s *Server) handleTLSOptions(w http.ResponseWriter, r *http.Request, ns, name string) {
+	switch r.Method {
+	case http.MethodGet:
+		if name == "" {
+			respondList(w, r, s, func() []*traefik.TLSOption { return s.config.Store.TLSOptions(ns) }, tlsOptionsToTable,
+				func(items []traefik.TLSOption) *traefik.TLSOptionList {
+					return &traefik.TLSOptionList{TypeMeta: metav1.TypeMeta{APIVersion: traefik.APIVersion, Kind: "TLSOptionList"}, Items: items}
+				})
+			return
+		}
+		opt, err := s.config.Store.GetTLSOption(ns, name)
+		if err != nil {
+			s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+			return
+		}
+		if isTableRequest(r) {
+			encodeTable(w, tlsOptionsToTable([]*traefik.TLSOption{opt}, s.rv()))
+			return
+		}
+		encode(w, opt, http.StatusOK)
+	case http.MethodPost:
+		var opt traefik.TLSOption
+		if !s.decodeTraefikStrict(w, r, &opt) {
+			return
+		}
+		opt.APIVersion = traefik.APIVersion
+		opt.Kind = "TLSOption"
+		if !s.objectIdentityMatchesURL(w, &opt, ns, "") {
+			return
+		}
+		if err := validateName("namespace", opt.Namespace); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := validateName("name", opt.Name); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := validateTLSOption(&opt); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		created, err := s.config.Store.CreateTLSOption(&opt)
+		if err != nil {
+			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
+			return
+		}
+		s.generateTLSOptionConfig(created)
+		encode(w, created, http.StatusCreated)
+	case http.MethodPut:
+		var opt traefik.TLSOption
+		if !s.decodeTraefikStrict(w, r, &opt) {
+			return
+		}
+		opt.APIVersion = traefik.APIVersion
+		opt.Kind = "TLSOption"
+		if !s.objectIdentityMatchesURL(w, &opt, ns, name) {
+			return
+		}
+		if err := validateName("namespace", opt.Namespace); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := validateName("name", opt.Name); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := validateTLSOption(&opt); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		updated, err := s.config.Store.UpdateTLSOption(&opt)
+		if err != nil {
+			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
+			return
+		}
+		s.generateTLSOptionConfig(updated)
+		encode(w, updated, http.StatusOK)
+	case http.MethodPatch:
+		existing, err := s.config.Store.GetTLSOption(ns, name)
+		if err != nil {
+			s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+			return
+		}
+		patched, ok := s.patchTraefikObject(w, r, existing, ns, name, "tlsoption")
+		if !ok {
+			return
+		}
+		opt, ok := patched.(*traefik.TLSOption)
+		if !ok {
+			s.respondStatus(w, http.StatusInternalServerError, "InternalError", "unexpected patched TLSOption type")
+			return
+		}
+		opt.APIVersion = traefik.APIVersion
+		opt.Kind = "TLSOption"
+		if err := validateTLSOption(opt); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		updated, err := s.config.Store.UpdateTLSOption(opt)
+		if err != nil {
+			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
+			return
+		}
+		s.generateTLSOptionConfig(updated)
+		encode(w, updated, http.StatusOK)
+	case http.MethodDelete:
+		if name == "" {
+			s.deleteCollection(w,
+				func() []string {
+					var names []string
+					for _, opt := range s.config.Store.TLSOptions(ns) {
+						names = append(names, opt.Name)
+					}
+					return names
+				},
+				func(n string) error { return s.deleteTLSOptionByName(ns, n) })
+			return
+		}
+		if err := s.deleteTLSOptionByName(ns, name); err != nil {
+			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
+			return
+		}
+		encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
 // --- IngressRouteTCP API ---
 
 func (s *Server) handleIngressRouteTCPs(w http.ResponseWriter, r *http.Request, ns, name string) {
@@ -360,6 +491,8 @@ func (s *Server) patchTraefikObject(w http.ResponseWriter, r *http.Request, exis
 	switch kind {
 	case "middleware":
 		patched = &traefik.Middleware{}
+	case "tlsoption":
+		patched = &traefik.TLSOption{}
 	case "ingressroutetcp":
 		patched = &traefik.IngressRouteTCP{}
 	default:
@@ -412,6 +545,8 @@ func (s *Server) handleTraefikNamespaced(w http.ResponseWriter, r *http.Request)
 	switch resource {
 	case "middlewares":
 		s.handleMiddlewares(w, r, ns, name)
+	case "tlsoptions":
+		s.handleTLSOptions(w, r, ns, name)
 	case "ingressroutetcps":
 		s.handleIngressRouteTCPs(w, r, ns, name)
 	default:
@@ -425,6 +560,11 @@ func (s *Server) handleTraefikClusterList(w http.ResponseWriter, r *http.Request
 		respondList(w, r, s, s.config.Store.AllMiddlewares, middlewaresToTable,
 			func(items []traefik.Middleware) *traefik.MiddlewareList {
 				return &traefik.MiddlewareList{TypeMeta: metav1.TypeMeta{APIVersion: traefik.APIVersion, Kind: "MiddlewareList"}, Items: items}
+			})
+	case "tlsoptions":
+		respondList(w, r, s, s.config.Store.AllTLSOptions, tlsOptionsToTable,
+			func(items []traefik.TLSOption) *traefik.TLSOptionList {
+				return &traefik.TLSOptionList{TypeMeta: metav1.TypeMeta{APIVersion: traefik.APIVersion, Kind: "TLSOptionList"}, Items: items}
 			})
 	case "ingressroutetcps":
 		respondList(w, r, s, s.config.Store.AllIngressRouteTCPs, ingressRouteTCPsToTable,
@@ -458,6 +598,14 @@ type middlewareBody struct {
 	AddPrefix        *traefik.AddPrefix        `json:"addPrefix,omitempty"`
 }
 
+type tlsOptionDocument struct {
+	TLS tlsOptionConfig `json:"tls"`
+}
+
+type tlsOptionConfig struct {
+	Options map[string]traefik.TLSOptionSpec `json:"options"`
+}
+
 type tcpDocument struct {
 	TCP tcpConfig `json:"tcp"`
 }
@@ -486,6 +634,7 @@ type tcpRouterTLS struct {
 	Passthrough  bool             `json:"passthrough,omitempty"`
 	CertResolver string           `json:"certResolver,omitempty"`
 	Domains      []traefik.Domain `json:"domains,omitempty"`
+	Options      string           `json:"options,omitempty"`
 }
 
 type tcpService struct {
@@ -507,6 +656,14 @@ func middlewareFilename(ns, name string) string {
 
 func legacyMiddlewareFilename(ns, name string) string {
 	return names.LegacyHost(names.KindMiddlewareFile, ns, name)
+}
+
+func tlsOptionFilename(ns, name string) string {
+	return names.Host(names.KindTLSOptionFile, ns, name)
+}
+
+func legacyTLSOptionFilename(ns, name string) string {
+	return names.LegacyHost(names.KindTLSOptionFile, ns, name)
 }
 
 func tcpFilename(ns, name string) string {
@@ -551,6 +708,27 @@ func (s *Server) generateMiddlewareConfig(mw *traefik.Middleware) {
 	s.removeTraefikConfigFile(legacyMiddlewareFilename(mw.Namespace, mw.Name))
 }
 
+// generateTLSOptionConfig writes the file-provider config for one TLSOption.
+// The object key is <namespace>-<name>, the same form Traefik's Kubernetes
+// provider uses and the same form a route reference is written with.
+func (s *Server) generateTLSOptionConfig(opt *traefik.TLSOption) {
+	if s.config.TraefikDir == "" {
+		return
+	}
+	doc := tlsOptionDocument{TLS: tlsOptionConfig{
+		Options: map[string]traefik.TLSOptionSpec{
+			names.Host(names.KindTLSOptionKey, opt.Namespace, opt.Name): opt.Spec,
+		},
+	}}
+	content, err := yaml.Marshal(doc)
+	if err != nil {
+		fmt.Printf("traefik config: marshal tlsoption %s/%s: %v\n", opt.Namespace, opt.Name, err)
+		return
+	}
+	s.writeTraefikConfigFile(tlsOptionFilename(opt.Namespace, opt.Name), content)
+	s.removeTraefikConfigFile(legacyTLSOptionFilename(opt.Namespace, opt.Name))
+}
+
 // generateTCPConfig writes the file-provider config for one IngressRouteTCP:
 // one router and one load-balancer service per route, named <ns>_<name>_<i>
 // exactly like the Ingress router naming.
@@ -574,6 +752,13 @@ func (s *Server) generateTCPConfig(irt *traefik.IngressRouteTCP) {
 				Passthrough:  irt.Spec.TLS.Passthrough,
 				CertResolver: irt.Spec.TLS.CertResolver,
 				Domains:      irt.Spec.TLS.Domains,
+			}
+			if ref := irt.Spec.TLS.Options; ref != nil {
+				optNS := ref.Namespace
+				if optNS == "" {
+					optNS = irt.Namespace
+				}
+				router.TLS.Options = names.Host(names.KindTLSOptionKey, optNS, ref.Name)
 			}
 		}
 		doc.TCP.Routers[name] = router
@@ -668,6 +853,15 @@ func (s *Server) regenerateMiddlewareConfigs(ns string) {
 	}
 }
 
+func (s *Server) regenerateTLSOptionConfigs(ns string) {
+	if s.config.TraefikDir == "" {
+		return
+	}
+	for _, opt := range s.config.Store.TLSOptions(ns) {
+		s.generateTLSOptionConfig(opt)
+	}
+}
+
 func (s *Server) regenerateTCPConfigs(ns string) {
 	if s.config.TraefikDir == "" {
 		return
@@ -683,6 +877,15 @@ func (s *Server) deleteMiddlewareByName(ns, name string) error {
 	}
 	s.removeTraefikConfigFile(middlewareFilename(ns, name))
 	s.removeTraefikConfigFile(legacyMiddlewareFilename(ns, name))
+	return nil
+}
+
+func (s *Server) deleteTLSOptionByName(ns, name string) error {
+	if err := s.config.Store.DeleteTLSOption(ns, name); err != nil {
+		return err
+	}
+	s.removeTraefikConfigFile(tlsOptionFilename(ns, name))
+	s.removeTraefikConfigFile(legacyTLSOptionFilename(ns, name))
 	return nil
 }
 
@@ -708,6 +911,22 @@ func middlewaresToTable(items []*traefik.Middleware, rv string) *table {
 		t.Rows = append(t.Rows, tableRow{
 			Cells:  []interface{}{mw.Name, age(mw.CreationTimestamp.Time)},
 			Object: partialMeta{Kind: "Middleware", APIVersion: traefik.APIVersion, Metadata: mw.ObjectMeta},
+		})
+	}
+	return t
+}
+
+var tlsOptionColumns = []columnDef{
+	{Name: "Name", Type: "string", Format: "name", Description: "TLSOption name", Priority: 0},
+	{Name: "Age", Type: "string", Description: "Time since creation", Priority: 0},
+}
+
+func tlsOptionsToTable(items []*traefik.TLSOption, rv string) *table {
+	t := newTable(rv, tlsOptionColumns)
+	for _, opt := range items {
+		t.Rows = append(t.Rows, tableRow{
+			Cells:  []interface{}{opt.Name, age(opt.CreationTimestamp.Time)},
+			Object: partialMeta{Kind: "TLSOption", APIVersion: traefik.APIVersion, Metadata: opt.ObjectMeta},
 		})
 	}
 	return t

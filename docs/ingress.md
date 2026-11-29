@@ -7,8 +7,8 @@ q8s generates [Traefik file-provider](https://doc.traefik.io/traefik/providers/f
 1. **Traefik** attached to every namespace podman network (`q8s-{ns}`), so it can resolve and dial pods by their cluster DNS name
 2. Nothing published on the host for the common case: Traefik dials `<pod>.<ns>:<containerPort>` directly inside the namespace network. An explicit `hostPort` is still honored as a host-level publish and dialed on its host address.
 
-For `Middleware` and `IngressRouteTCP` objects, see
-[Traefik Middleware and IngressRouteTCP](traefik.md).
+For `Middleware`, `TLSOption` and `IngressRouteTCP` objects, see
+[Traefik Middleware, TLSOption and IngressRouteTCP](traefik.md).
 
 ## Traefik static config
 
@@ -117,6 +117,7 @@ Ingress (one per rule/path) gets the same settings.
 |---|---|---|
 | `traefik.ingress.kubernetes.io/router.entrypoints` | comma-separated names | `entryPoints:` list |
 | `traefik.ingress.kubernetes.io/router.middlewares` | comma-separated refs | `middlewares:` list, in the given order; a `@kubernetescrd` suffix becomes `@file` |
+| `traefik.ingress.kubernetes.io/router.tls.options` | one TLSOption ref | `tls:` block with `options:`; a `@kubernetescrd` suffix becomes `@file` |
 | `traefik.ingress.kubernetes.io/router.tls` | `"true"` / `"false"` | `"true"` adds a `tls` block even without `spec.tls` |
 | `traefik.ingress.kubernetes.io/router.tls.certresolver` | resolver name | `tls:` block with `certResolver:` (implies tls) |
 | `traefik.ingress.kubernetes.io/router.priority` | integer | `priority:` |
@@ -137,6 +138,7 @@ metadata:
     traefik.ingress.kubernetes.io/router.entrypoints: websecure
     traefik.ingress.kubernetes.io/router.middlewares: www-redirect@file,hsts@file
     traefik.ingress.kubernetes.io/router.tls.certresolver: le
+    traefik.ingress.kubernetes.io/router.tls.options: default-http1@kubernetescrd
     traefik.ingress.kubernetes.io/router.priority: "10"
 spec:
   rules:
@@ -165,6 +167,7 @@ http:
       priority: 10
       tls:
         certResolver: "le"
+        options: "default-http1@file"
 ```
 
 q8s can define the referenced middleware itself when it is a `Middleware`
@@ -189,8 +192,14 @@ renders as:
       middlewares: ["default-www-redirect@file", "default-hsts@file"]
 ```
 
-The referenced objects can then be ordinary `Middleware` resources in the
-same manifest set (see [Traefik Middleware and IngressRouteTCP](traefik.md)):
+The `router.tls.options` annotation follows the same rule: Traefik's
+Kubernetes provider names a TLSOption `<namespace>-<name>@kubernetescrd`, and
+q8s rewrites the suffix to `@file` because it serves TLSOption objects
+through the file provider. The value must be one reference, not a list.
+
+The referenced objects can then be ordinary `Middleware` or `TLSOption`
+resources in the same manifest set (see
+[Traefik Middleware, TLSOption and IngressRouteTCP](traefik.md)):
 
 ```yaml
 apiVersion: traefik.io/v1alpha1

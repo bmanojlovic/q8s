@@ -44,6 +44,7 @@ type snapshot struct {
 	Deployments         []*appsv1.Deployment            `json:"deployments,omitempty"`
 	Ingresses           []*networkingv1.Ingress         `json:"ingresses,omitempty"`
 	Middlewares         []*traefik.Middleware           `json:"middlewares,omitempty"`
+	TLSOptions          []*traefik.TLSOption            `json:"tlsOptions,omitempty"`
 	IngressRouteTCPs    []*traefik.IngressRouteTCP      `json:"ingressRouteTCPs,omitempty"`
 	Roles               []*rbacv1.Role                  `json:"roles,omitempty"`
 	RoleBindings        []*rbacv1.RoleBinding           `json:"roleBindings,omitempty"`
@@ -87,6 +88,7 @@ type Store struct {
 	deployments         map[types.NamespacedName]*appsv1.Deployment
 	ingresses           map[types.NamespacedName]*networkingv1.Ingress
 	middlewares         map[types.NamespacedName]*traefik.Middleware
+	tlsOptions          map[types.NamespacedName]*traefik.TLSOption
 	ingressRouteTCPs    map[types.NamespacedName]*traefik.IngressRouteTCP
 	roles               map[types.NamespacedName]*rbacv1.Role
 	roleBindings        map[types.NamespacedName]*rbacv1.RoleBinding
@@ -219,6 +221,7 @@ func newEmpty() *Store {
 		deployments:         make(map[types.NamespacedName]*appsv1.Deployment),
 		ingresses:           make(map[types.NamespacedName]*networkingv1.Ingress),
 		middlewares:         make(map[types.NamespacedName]*traefik.Middleware),
+		tlsOptions:          make(map[types.NamespacedName]*traefik.TLSOption),
 		ingressRouteTCPs:    make(map[types.NamespacedName]*traefik.IngressRouteTCP),
 		roles:               make(map[types.NamespacedName]*rbacv1.Role),
 		roleBindings:        make(map[types.NamespacedName]*rbacv1.RoleBinding),
@@ -457,6 +460,10 @@ func (s *Store) installSnapshotLocked(snap *snapshot) {
 	for _, irt := range snap.IngressRouteTCPs {
 		ingressRouteTCPs[types.NamespacedName{Namespace: irt.Namespace, Name: irt.Name}] = irt
 	}
+	tlsOptions := make(map[types.NamespacedName]*traefik.TLSOption, len(snap.TLSOptions))
+	for _, opt := range snap.TLSOptions {
+		tlsOptions[types.NamespacedName{Namespace: opt.Namespace, Name: opt.Name}] = opt
+	}
 	roles := make(map[types.NamespacedName]*rbacv1.Role, len(snap.Roles))
 	for _, role := range snap.Roles {
 		roles[types.NamespacedName{Namespace: role.Namespace, Name: role.Name}] = role
@@ -486,6 +493,7 @@ func (s *Store) installSnapshotLocked(snap *snapshot) {
 	s.deployments = deployments
 	s.ingresses = ingresses
 	s.middlewares = middlewares
+	s.tlsOptions = tlsOptions
 	s.ingressRouteTCPs = ingressRouteTCPs
 	s.roles = roles
 	s.roleBindings = roleBindings
@@ -943,6 +951,9 @@ func (s *Store) snapshot() snapshot {
 	for _, mw := range s.middlewares {
 		snap.Middlewares = append(snap.Middlewares, mw.DeepCopy())
 	}
+	for _, opt := range s.tlsOptions {
+		snap.TLSOptions = append(snap.TLSOptions, opt.DeepCopy())
+	}
 	for _, irt := range s.ingressRouteTCPs {
 		snap.IngressRouteTCPs = append(snap.IngressRouteTCPs, irt.DeepCopy())
 	}
@@ -1034,6 +1045,9 @@ func (s *Store) Namespaces() []*corev1.Namespace {
 		phantom(k.Namespace)
 	}
 	for k := range s.middlewares {
+		phantom(k.Namespace)
+	}
+	for k := range s.tlsOptions {
 		phantom(k.Namespace)
 	}
 	for k := range s.ingressRouteTCPs {
@@ -1193,6 +1207,11 @@ func (s *Store) purgeNamespaceLocked(name string) {
 			delete(s.middlewares, key)
 		}
 	}
+	for key := range s.tlsOptions {
+		if key.Namespace == name {
+			delete(s.tlsOptions, key)
+		}
+	}
 	for key := range s.ingressRouteTCPs {
 		if key.Namespace == name {
 			delete(s.ingressRouteTCPs, key)
@@ -1237,6 +1256,29 @@ func (s *Store) checkGeneratedNameCollisionLocked(kind, ns, name string) error {
 		if err := check("Middleware", key.Namespace, key.Name); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkTLSOptionKeyCollisionLocked refuses a TLSOption when flattening its
+// namespace and name with "-" would produce the same Traefik object key as a
+// TLSOption in another namespace. Like the Middleware key, the TLSOption key
+// stays <ns>-<name> so an Ingress or IngressRouteTCP can reference it the way
+// Traefik's Kubernetes provider names it.
+//
+// The caller must hold s.mu (it runs inside mutate with the create), which
+// keeps two concurrent creates from both passing the check.
+func (s *Store) checkTLSOptionKeyCollisionLocked(ns, name string) error {
+	flat := ns + "-" + name
+	for key := range s.tlsOptions {
+		if key.Namespace == "" || key.Namespace == ns {
+			continue
+		}
+		if key.Namespace+"-"+key.Name != flat {
+			continue
+		}
+		return fmt.Errorf(`TLSOption %q in namespace %q would share the generated name %q with TLSOption %q in namespace %q`,
+			name, ns, flat, key.Name, key.Namespace)
 	}
 	return nil
 }
@@ -3155,6 +3197,110 @@ func (s *Store) UpdateMiddleware(mw *traefik.Middleware) (*traefik.Middleware, e
 		mw.ResourceVersion = s.incRV()
 		s.middlewares[key] = mw
 		out = mw.DeepCopy()
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// --- TLSOptions ---
+
+// AllTLSOptions returns all TLSOptions across all namespaces.
+func (s *Store) AllTLSOptions() []*traefik.TLSOption {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make([]*traefik.TLSOption, 0, len(s.tlsOptions))
+	for _, opt := range s.tlsOptions {
+		result = append(result, opt.DeepCopy())
+	}
+	return result
+}
+
+// TLSOptions returns all TLSOptions in a namespace.
+func (s *Store) TLSOptions(ns string) []*traefik.TLSOption {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var result []*traefik.TLSOption
+	for key, opt := range s.tlsOptions {
+		if key.Namespace == ns {
+			result = append(result, opt.DeepCopy())
+		}
+	}
+	return result
+}
+
+// CreateTLSOption creates a TLSOption.
+func (s *Store) CreateTLSOption(opt *traefik.TLSOption) (*traefik.TLSOption, error) {
+	var out *traefik.TLSOption
+	err := s.mutate(func() (bool, error) {
+		key := types.NamespacedName{Namespace: opt.Namespace, Name: opt.Name}
+		if _, ok := s.tlsOptions[key]; ok {
+			return false, fmt.Errorf("tlsoption %q already exists in namespace %q", opt.Name, opt.Namespace)
+		}
+		if err := s.checkTLSOptionKeyCollisionLocked(opt.Namespace, opt.Name); err != nil {
+			return false, err
+		}
+		opt.ResourceVersion = s.incRV()
+		assignUID(opt)
+		if opt.Labels == nil {
+			opt.Labels = make(map[string]string)
+		}
+		if opt.CreationTimestamp.IsZero() {
+			opt.CreationTimestamp = metav1.Now()
+		}
+		s.tlsOptions[key] = opt
+		out = opt.DeepCopy()
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetTLSOption gets a TLSOption.
+func (s *Store) GetTLSOption(ns, name string) (*traefik.TLSOption, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	opt, ok := s.tlsOptions[types.NamespacedName{Namespace: ns, Name: name}]
+	if !ok {
+		return nil, fmt.Errorf("tlsoption %q not found in namespace %q", name, ns)
+	}
+	return opt.DeepCopy(), nil
+}
+
+// DeleteTLSOption deletes a TLSOption.
+func (s *Store) DeleteTLSOption(ns, name string) error {
+	return s.mutate(func() (bool, error) {
+		key := types.NamespacedName{Namespace: ns, Name: name}
+		if _, ok := s.tlsOptions[key]; !ok {
+			return false, fmt.Errorf("tlsoption %q not found in namespace %q", name, ns)
+		}
+		delete(s.tlsOptions, key)
+		// A delete is a write: it gets its own resourceVersion, as in Kubernetes.
+		s.incRV()
+		return true, nil
+	})
+}
+
+// UpdateTLSOption replaces a TLSOption in-place, preserving UID.
+func (s *Store) UpdateTLSOption(opt *traefik.TLSOption) (*traefik.TLSOption, error) {
+	var out *traefik.TLSOption
+	err := s.mutate(func() (bool, error) {
+		key := types.NamespacedName{Namespace: opt.Namespace, Name: opt.Name}
+		existing, ok := s.tlsOptions[key]
+		if !ok {
+			return false, fmt.Errorf("tlsoption %q not found in namespace %q", opt.Name, opt.Namespace)
+		}
+		opt.UID = existing.UID
+		if opt.CreationTimestamp.IsZero() {
+			opt.CreationTimestamp = existing.CreationTimestamp
+		}
+		opt.ResourceVersion = s.incRV()
+		s.tlsOptions[key] = opt
+		out = opt.DeepCopy()
 		return true, nil
 	})
 	if err != nil {

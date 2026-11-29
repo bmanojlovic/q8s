@@ -11,7 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
-// API group and version served for both kinds.
+// API group and version served for the CRD kinds.
 const (
 	Group      = "traefik.io"
 	Version    = "v1alpha1"
@@ -121,6 +121,37 @@ type MiddlewareList struct {
 	Items []Middleware `json:"items"`
 }
 
+// --- TLSOption ---
+
+// TLSOption is the CRD implementation of Traefik TLS options.
+type TLSOption struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec TLSOptionSpec `json:"spec,omitempty"`
+}
+
+// TLSOptionSpec holds the TLS options q8s renders into the file provider.
+// clientAuth is deliberately absent: it references Secrets, which are outside
+// the subset. The strict decoder rejects it as an unknown field.
+type TLSOptionSpec struct {
+	MinVersion               string   `json:"minVersion,omitempty"`
+	MaxVersion               string   `json:"maxVersion,omitempty"`
+	CipherSuites             []string `json:"cipherSuites,omitempty"`
+	CurvePreferences         []string `json:"curvePreferences,omitempty"`
+	ALPNProtocols            []string `json:"alpnProtocols,omitempty"`
+	SNIStrict                bool     `json:"sniStrict,omitempty"`
+	PreferServerCipherSuites bool     `json:"preferServerCipherSuites,omitempty"`
+}
+
+// TLSOptionList is the list kind of TLSOption.
+type TLSOptionList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+
+	Items []TLSOption `json:"items"`
+}
+
 // --- IngressRouteTCP ---
 
 // IngressRouteTCP is the CRD implementation of a Traefik TCP router.
@@ -158,9 +189,17 @@ type ProxyProtocol struct {
 
 // TLS defines the TLS configuration on a TCP route.
 type TLS struct {
-	Passthrough  bool     `json:"passthrough,omitempty"`
-	CertResolver string   `json:"certResolver,omitempty"`
-	Domains      []Domain `json:"domains,omitempty"`
+	Passthrough  bool          `json:"passthrough,omitempty"`
+	CertResolver string        `json:"certResolver,omitempty"`
+	Domains      []Domain      `json:"domains,omitempty"`
+	Options      *TLSOptionRef `json:"options,omitempty"`
+}
+
+// TLSOptionRef names a TLSOption. An empty namespace means the namespace of
+// the object that references it.
+type TLSOptionRef struct {
+	Name      string `json:"name"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // Domain holds a domain name with SANs.

@@ -439,7 +439,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/apis/networking.k8s.io/v1/namespaces/", s.handleNetworkingNamespaced)
 
 	// traefik.io/v1alpha1 cluster-wide lists
-	for _, res := range []string{"middlewares", "ingressroutetcps"} {
+	for _, res := range []string{"middlewares", "tlsoptions", "ingressroutetcps"} {
 		res := res
 		s.mux.HandleFunc("/apis/traefik.io/v1alpha1/"+res, func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet {

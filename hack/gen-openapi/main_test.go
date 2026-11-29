@@ -172,6 +172,26 @@ spec:
                       - type: integer
                       - type: string
                       x-kubernetes-int-or-string: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: tlsoptions.traefik.io
+spec:
+  group: traefik.io
+  names:
+    kind: TLSOption
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            properties:
+              minVersion:
+                type: string
 `
 
 func TestBuildCRDList(t *testing.T) {
@@ -190,14 +210,15 @@ func TestBuildCRDList(t *testing.T) {
 	if list.APIVersion != "apiextensions.k8s.io/v1" || list.Kind != "CustomResourceDefinitionList" {
 		t.Fatalf("unexpected type: %s %s", list.APIVersion, list.Kind)
 	}
-	if len(list.Items) != 2 {
-		t.Fatalf("got %d items, want 2", len(list.Items))
+	if len(list.Items) != 3 {
+		t.Fatalf("got %d items, want 3", len(list.Items))
 	}
 	names := []string{
 		nestedString(list.Items[0], "metadata", "name"),
 		nestedString(list.Items[1], "metadata", "name"),
+		nestedString(list.Items[2], "metadata", "name"),
 	}
-	want := []string{"ingressroutetcps.traefik.io", "middlewares.traefik.io"}
+	want := []string{"ingressroutetcps.traefik.io", "middlewares.traefik.io", "tlsoptions.traefik.io"}
 	for i := range want {
 		if names[i] != want[i] {
 			t.Fatalf("item %d = %q, want %q (items must be sorted)", i, names[i], want[i])
@@ -208,6 +229,9 @@ func TestBuildCRDList(t *testing.T) {
 	}
 	if got := nestedString(list.Items[1], "spec", "names", "kind"); got != "Middleware" {
 		t.Fatalf("second item kind = %q", got)
+	}
+	if got := nestedString(list.Items[2], "spec", "names", "kind"); got != "TLSOption" {
+		t.Fatalf("third item kind = %q", got)
 	}
 }
 
@@ -237,6 +261,8 @@ func TestAddCRDDefinitions(t *testing.T) {
 		"io.traefik.v1alpha1.MiddlewareList",
 		"io.traefik.v1alpha1.IngressRouteTCP",
 		"io.traefik.v1alpha1.IngressRouteTCPList",
+		"io.traefik.v1alpha1.TLSOption",
+		"io.traefik.v1alpha1.TLSOptionList",
 	} {
 		if _, ok := doc.Definitions[name]; !ok {
 			t.Errorf("missing definition %q", name)
@@ -275,6 +301,8 @@ func TestAddCRDDefinitionsFromList(t *testing.T) {
 		"io.traefik.v1alpha1.MiddlewareList",
 		"io.traefik.v1alpha1.IngressRouteTCP",
 		"io.traefik.v1alpha1.IngressRouteTCPList",
+		"io.traefik.v1alpha1.TLSOption",
+		"io.traefik.v1alpha1.TLSOptionList",
 	} {
 		if _, ok := doc.Definitions[name]; !ok {
 			t.Errorf("missing definition %q", name)

@@ -489,6 +489,10 @@ func (s *Server) PlanNewNamesRollback() NameMigrationPlan {
 			addTraefikFile("Middleware "+mw.Namespace+"/"+mw.Name,
 				names.Host(names.KindMiddlewareFile, mw.Namespace, mw.Name))
 		}
+		for _, opt := range s.config.Store.AllTLSOptions() {
+			addTraefikFile("TLSOption "+opt.Namespace+"/"+opt.Name,
+				names.Host(names.KindTLSOptionFile, opt.Namespace, opt.Name))
+		}
 		for _, irt := range s.config.Store.AllIngressRouteTCPs() {
 			addTraefikFile("IngressRouteTCP "+irt.Namespace+"/"+irt.Name,
 				names.Host(names.KindIngressRouteTCPFile, irt.Namespace, irt.Name))

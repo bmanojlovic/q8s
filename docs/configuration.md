@@ -146,8 +146,8 @@ Generated host names use `_` between the namespace and the object name and
 before a fixed kind suffix: a Pod `nginx-0` in `default` is
 `default_nginx-0`, a Job `batch` is `default_batch__job`, and a CronJob
 `nightly` is `default_nightly__cron`. The API Pod name of a Deployment replica
-stays `<deployment>-<index>`, and the Traefik Middleware object key stays
-`<namespace>-<name>` for manifest compatibility.
+stays `<deployment>-<index>`, and the Traefik Middleware and TLSOption
+object keys stay `<namespace>-<name>` for manifest compatibility.
 
 ### command and args
 

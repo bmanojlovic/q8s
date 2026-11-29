@@ -3065,6 +3065,10 @@ func (s *Server) cleanupNamespaceResources(ns string) []corev1.PodSpec {
 		s.removeTraefikConfigFile(middlewareFilename(mw.Namespace, mw.Name))
 		s.removeTraefikConfigFile(legacyMiddlewareFilename(mw.Namespace, mw.Name))
 	}
+	for _, opt := range s.config.Store.TLSOptions(ns) {
+		s.removeTraefikConfigFile(tlsOptionFilename(opt.Namespace, opt.Name))
+		s.removeTraefikConfigFile(legacyTLSOptionFilename(opt.Namespace, opt.Name))
+	}
 	for _, irt := range s.config.Store.IngressRouteTCPs(ns) {
 		s.removeTraefikConfigFile(tcpFilename(irt.Namespace, irt.Name))
 		s.removeTraefikConfigFile(legacyTCPFilename(irt.Namespace, irt.Name))
@@ -3941,6 +3945,7 @@ type traefikRouterOptions struct {
 	middlewares  []string
 	tls          bool
 	certResolver string
+	tlsOptions   string
 	priority     int
 	hasPriority  bool
 }
@@ -3964,6 +3969,9 @@ func parseTraefikRouterOptions(annotations map[string]string) traefikRouterOptio
 	}
 	if v, ok := annotations[annRouterTLSCertResolver]; ok && validateTraefikName(annRouterTLSCertResolver, v) == nil {
 		opts.certResolver = v
+	}
+	if v, ok := annotations[annRouterTLSOptions]; ok && validateTraefikTLSOptionRef(annRouterTLSOptions, v) == nil {
+		opts.tlsOptions = middlewareReferenceForFileProvider(v)
 	}
 	if v, ok := annotations[annRouterPriority]; ok {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
@@ -4126,12 +4134,17 @@ func (s *Server) generateTraefikConfig(ing *networkingv1.Ingress) {
 			routerOpts.writeRouterLines(&routers)
 			// A router-level tls block replaces the entrypoint's http.tls
 			// defaults, so "tls: {}" drops a configured certResolver. That
-			// is why the annotation's certResolver is repeated per router
-			// instead of relying on the entrypoint.
+			// is why the annotation's certResolver and TLS options are
+			// repeated per router instead of relying on the entrypoint.
 			switch {
-			case routerOpts.certResolver != "":
+			case routerOpts.certResolver != "" || routerOpts.tlsOptions != "":
 				routers.WriteString("      tls:\n")
-				routers.WriteString(fmt.Sprintf("        certResolver: %q\n", routerOpts.certResolver))
+				if routerOpts.certResolver != "" {
+					routers.WriteString(fmt.Sprintf("        certResolver: %q\n", routerOpts.certResolver))
+				}
+				if routerOpts.tlsOptions != "" {
+					routers.WriteString(fmt.Sprintf("        options: %q\n", routerOpts.tlsOptions))
+				}
 			case len(ing.Spec.TLS) > 0 || routerOpts.tls:
 				routers.WriteString("      tls: {}\n")
 			}
@@ -6673,11 +6686,12 @@ func backendHostPort(hostIP string, port int32) string {
 }
 
 // regenerateIngressConfigs rewrites the Traefik dynamic config for every
-// Ingress, IngressRouteTCP and Middleware in a namespace. Called whenever pod
-// or Service churn can change the backend set a selector resolves to (pod
-// create/delete, deployment scale/redeploy, Service create/update/delete) so
-// the servers list tracks reality the way Endpoints do. Middleware files have
-// no backends but are cheap to refresh and unchanged files are not rewritten.
+// Ingress, IngressRouteTCP, Middleware and TLSOption in a namespace. Called
+// whenever pod or Service churn can change the backend set a selector resolves
+// to (pod create/delete, deployment scale/redeploy, Service
+// create/update/delete) so the servers list tracks reality the way Endpoints
+// do. Middleware and TLSOption files have no backends but are cheap to refresh
+// and unchanged files are not rewritten.
 func (s *Server) regenerateIngressConfigs(ns string) {
 	if s.config.TraefikDir == "" {
 		return
@@ -6688,6 +6702,7 @@ func (s *Server) regenerateIngressConfigs(ns string) {
 	// TCP files have backends too, so they follow the same pod/Service churn.
 	s.regenerateTCPConfigs(ns)
 	s.regenerateMiddlewareConfigs(ns)
+	s.regenerateTLSOptionConfigs(ns)
 }
 
 // --- collection delete (deletecollection) ---

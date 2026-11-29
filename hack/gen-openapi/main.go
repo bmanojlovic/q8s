@@ -102,6 +102,7 @@ var extraDefinitions = []string{
 // schemas are already served so clients can plan objects of those kinds.
 var wantedCRDs = map[string]bool{
 	"middlewares.traefik.io":      true,
+	"tlsoptions.traefik.io":       true,
 	"ingressroutetcps.traefik.io": true,
 }
 

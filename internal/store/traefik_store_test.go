@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -141,5 +142,108 @@ func TestDeleteNamespaceWithResourcesRemovesTraefikKinds(t *testing.T) {
 	}
 	if _, err := st.GetIngressRouteTCP("other", "imaps"); err != nil {
 		t.Fatalf("other namespace IngressRouteTCP was purged: %v", err)
+	}
+}
+
+func makeTLSOption(ns, name string) *traefik.TLSOption {
+	return &traefik.TLSOption{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "traefik.io/v1alpha1", Kind: "TLSOption"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{"app": name}},
+		Spec: traefik.TLSOptionSpec{
+			MinVersion:    "VersionTLS12",
+			MaxVersion:    "VersionTLS13",
+			CipherSuites:  []string{"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+			ALPNProtocols: []string{"http/1.1"},
+		},
+	}
+}
+
+func TestTLSOptionPersistenceAndNamespacePurge(t *testing.T) {
+	file := filepath.Join(settledTempDir(t), "store.json")
+	st1, err := store.Load(file)
+	if err != nil {
+		t.Fatalf("Load (new file): %v", err)
+	}
+	t.Cleanup(st1.Close)
+	created, err := st1.CreateTLSOption(makeTLSOption("default", "http1"))
+	if err != nil {
+		t.Fatalf("CreateTLSOption: %v", err)
+	}
+	if created.UID == "" {
+		t.Fatal("UID not assigned")
+	}
+
+	st2 := reloadUntil(t, file, func(st *store.Store) bool {
+		_, err := st.GetTLSOption("default", "http1")
+		return err == nil
+	})
+	opt, err := st2.GetTLSOption("default", "http1")
+	if err != nil {
+		t.Fatalf("TLSOption not restored: %v", err)
+	}
+	if opt.Spec.MinVersion != "VersionTLS12" || len(opt.Spec.ALPNProtocols) != 1 || opt.Spec.ALPNProtocols[0] != "http/1.1" {
+		t.Fatalf("TLSOption spec not round-tripped: %+v", opt.Spec)
+	}
+	if opt.UID != created.UID || opt.ResourceVersion == "" || opt.Labels["app"] != "http1" {
+		t.Fatalf("TLSOption identity not round-tripped: %+v", opt.ObjectMeta)
+	}
+	if len(st2.TLSOptions("default")) != 1 || len(st2.AllTLSOptions()) != 1 {
+		t.Fatalf("TLSOption list = %d, all = %d", len(st2.TLSOptions("default")), len(st2.AllTLSOptions()))
+	}
+
+	updated := opt.DeepCopy()
+	updated.Spec.ALPNProtocols = []string{"h2", "http/1.1"}
+	got, err := st2.UpdateTLSOption(updated)
+	if err != nil {
+		t.Fatalf("UpdateTLSOption: %v", err)
+	}
+	if got.UID != opt.UID {
+		t.Fatalf("UpdateTLSOption changed UID: %q -> %q", opt.UID, got.UID)
+	}
+	if got.ResourceVersion == opt.ResourceVersion {
+		t.Fatal("UpdateTLSOption did not bump resourceVersion")
+	}
+
+	if _, err := st2.CreateTLSOption(makeTLSOption("default", "other")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.DeleteTLSOption("default", "other"); err != nil {
+		t.Fatalf("DeleteTLSOption: %v", err)
+	}
+	if _, err := st2.GetTLSOption("default", "other"); err == nil {
+		t.Fatal("deleted TLSOption is still present")
+	}
+
+	if _, err := st2.CreateTLSOption(makeTLSOption("other", "keep")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.DeleteNamespaceWithResources("default"); err != nil {
+		t.Fatalf("DeleteNamespaceWithResources: %v", err)
+	}
+	if _, err := st2.GetTLSOption("default", "http1"); err == nil {
+		t.Fatal("default TLSOption survived namespace purge")
+	}
+	if _, err := st2.GetTLSOption("other", "keep"); err != nil {
+		t.Fatalf("other namespace TLSOption was purged: %v", err)
+	}
+}
+
+func TestTLSOptionGeneratedNameCollision(t *testing.T) {
+	st := store.New()
+	if _, err := st.CreateTLSOption(makeTLSOption("team", "prod-db")); err != nil {
+		t.Fatalf("CreateTLSOption team/prod-db: %v", err)
+	}
+	_, err := st.CreateTLSOption(makeTLSOption("team-prod", "db"))
+	if err == nil {
+		t.Fatal("expected a TLSOption key collision")
+	}
+	if !strings.Contains(err.Error(), "would share the generated name") {
+		t.Fatalf("unexpected collision error: %v", err)
+	}
+	// A Middleware key lives in a different Traefik section, so the same
+	// flattened key is not a collision across the two kinds.
+	mw := makeMiddleware("team-prod", "db")
+	if _, err := st.CreateMiddleware(mw); err != nil {
+		t.Fatalf("CreateMiddleware after TLSOption: %v", err)
 	}
 }

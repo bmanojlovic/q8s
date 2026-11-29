@@ -214,6 +214,70 @@ func (in *MiddlewareList) DeepCopyObject() runtime.Object {
 	return in.DeepCopy()
 }
 
+// DeepCopy returns a deep copy of the TLSOption.
+func (in *TLSOption) DeepCopy() *TLSOption {
+	if in == nil {
+		return nil
+	}
+	out := new(TLSOption)
+	out.TypeMeta = in.TypeMeta
+	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
+	out.Spec = *in.Spec.DeepCopy()
+	return out
+}
+
+// DeepCopyObject implements runtime.Object.
+func (in *TLSOption) DeepCopyObject() runtime.Object {
+	if in == nil {
+		return nil
+	}
+	return in.DeepCopy()
+}
+
+// DeepCopy returns a deep copy of the TLSOptionSpec.
+func (in *TLSOptionSpec) DeepCopy() *TLSOptionSpec {
+	if in == nil {
+		return nil
+	}
+	out := new(TLSOptionSpec)
+	*out = *in
+	if in.CipherSuites != nil {
+		out.CipherSuites = append([]string(nil), in.CipherSuites...)
+	}
+	if in.CurvePreferences != nil {
+		out.CurvePreferences = append([]string(nil), in.CurvePreferences...)
+	}
+	if in.ALPNProtocols != nil {
+		out.ALPNProtocols = append([]string(nil), in.ALPNProtocols...)
+	}
+	return out
+}
+
+// DeepCopy returns a deep copy of the TLSOptionList.
+func (in *TLSOptionList) DeepCopy() *TLSOptionList {
+	if in == nil {
+		return nil
+	}
+	out := new(TLSOptionList)
+	out.TypeMeta = in.TypeMeta
+	in.ListMeta.DeepCopyInto(&out.ListMeta)
+	if in.Items != nil {
+		out.Items = make([]TLSOption, len(in.Items))
+		for i := range in.Items {
+			out.Items[i] = *in.Items[i].DeepCopy()
+		}
+	}
+	return out
+}
+
+// DeepCopyObject implements runtime.Object.
+func (in *TLSOptionList) DeepCopyObject() runtime.Object {
+	if in == nil {
+		return nil
+	}
+	return in.DeepCopy()
+}
+
 // DeepCopy returns a deep copy of the IngressRouteTCP.
 func (in *IngressRouteTCP) DeepCopy() *IngressRouteTCP {
 	if in == nil {
@@ -317,6 +381,16 @@ func (in *Domain) DeepCopy() *Domain {
 	return out
 }
 
+// DeepCopy returns a deep copy of the TLSOptionRef.
+func (in *TLSOptionRef) DeepCopy() *TLSOptionRef {
+	if in == nil {
+		return nil
+	}
+	out := new(TLSOptionRef)
+	*out = *in
+	return out
+}
+
 // DeepCopy returns a deep copy of the TLS block.
 func (in *TLS) DeepCopy() *TLS {
 	if in == nil {
@@ -324,6 +398,9 @@ func (in *TLS) DeepCopy() *TLS {
 	}
 	out := new(TLS)
 	*out = *in
+	if in.Options != nil {
+		out.Options = in.Options.DeepCopy()
+	}
 	if in.Domains != nil {
 		out.Domains = make([]Domain, len(in.Domains))
 		for i := range in.Domains {
@@ -361,8 +438,11 @@ func (in *IngressRouteTCPList) DeepCopyObject() runtime.Object {
 var (
 	_ runtime.Object = &Middleware{}
 	_ runtime.Object = &MiddlewareList{}
+	_ runtime.Object = &TLSOption{}
+	_ runtime.Object = &TLSOptionList{}
 	_ runtime.Object = &IngressRouteTCP{}
 	_ runtime.Object = &IngressRouteTCPList{}
 	_ metav1.Object  = &Middleware{}
+	_ metav1.Object  = &TLSOption{}
 	_ metav1.Object  = &IngressRouteTCP{}
 )

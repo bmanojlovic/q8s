@@ -1312,6 +1312,9 @@ func expectedLegacyArtifacts(env Env, st *store.Store) legacyArtifacts {
 	for _, mw := range st.AllMiddlewares() {
 		addFile(env.Dirs.Traefik, names.LegacyHost(names.KindMiddlewareFile, mw.Namespace, mw.Name), "")
 	}
+	for _, opt := range st.AllTLSOptions() {
+		addFile(env.Dirs.Traefik, names.LegacyHost(names.KindTLSOptionFile, opt.Namespace, opt.Name), "")
+	}
 	for _, irt := range st.AllIngressRouteTCPs() {
 		addFile(env.Dirs.Traefik, names.LegacyHost(names.KindIngressRouteTCPFile, irt.Namespace, irt.Name), "")
 	}

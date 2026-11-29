@@ -1,4 +1,4 @@
-# Traefik Middleware and IngressRouteTCP
+# Traefik Middleware, TLSOption and IngressRouteTCP
 
 q8s serves a subset of Traefik's own `traefik.io/v1alpha1` resources, so the
 same manifests that work on a real Kubernetes cluster with the Traefik
@@ -6,13 +6,15 @@ Kubernetes provider also work here:
 
 - `Middleware` for the HTTP middlewares needed by web front ends: IP
   allowlists, redirects, path rewriting and security headers.
+- `TLSOption` for TLS connection settings such as the minimum version and
+  the advertised ALPN protocols.
 - `IngressRouteTCP` for TCP entrypoints such as mail ports, including the
   PROXY protocol, TLS passthrough and TLS termination with a certificate
-  resolver.
+  resolver and optional TLS options.
 
-Both kinds are stored like any other q8s object, appear in discovery under
-`traefik.io/v1alpha1`, and are accepted by `kubectl`, the Python client and
-Terraform's `kubernetes_manifest`.
+All three kinds are stored like any other q8s object, appear in discovery
+under `traefik.io/v1alpha1`, and are accepted by `kubectl`, the Python client
+and Terraform's `kubernetes_manifest`.
 
 ## Traefik version
 
@@ -23,13 +25,14 @@ you run is the version you checked.
 
 ## Generated files
 
-q8s translates both kinds into [Traefik file-provider](https://doc.traefik.io/traefik/providers/file/)
+q8s translates these kinds into [Traefik file-provider](https://doc.traefik.io/traefik/providers/file/)
 configuration in the same directory as Ingress files (`TraefikDir`:
 `~/.local/share/q8s/traefik/`, or `/etc/q8s/traefik/` for rootful q8s):
 
 | Object | File | Traefik object name |
 |---|---|---|
 | `Middleware default/allow` | `middleware_default_allow.yaml` | `default-allow` |
+| `TLSOption default/http1` | `tlsoption_default_http1.yaml` | `default-http1` |
 | `IngressRouteTCP default/smtp` | `tcp_default_smtp.yaml` | `default_smtp_0`, `default_smtp_1`, ... |
 | `Ingress default/web` | `default_web.yaml` | `default_web_0`, `default_web_1`, ... |
 
@@ -181,6 +184,60 @@ spec:
 Path and regex fields may not contain control characters (anything below
 0x20 or 0x7f).
 
+## TLSOption
+
+```yaml
+apiVersion: traefik.io/v1alpha1
+kind: TLSOption
+metadata:
+  name: http1
+  namespace: default
+spec:
+  alpnProtocols:
+    - http/1.1
+  minVersion: VersionTLS12
+  maxVersion: VersionTLS13
+  cipherSuites:
+    - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+  curvePreferences:
+    - CURVEP256
+  sniStrict: true
+  preferServerCipherSuites: true
+```
+
+Supported fields:
+
+- `minVersion` and `maxVersion` must be one of `VersionTLS10`, `VersionTLS11`,
+  `VersionTLS12` or `VersionTLS13`.
+- `cipherSuites` and `curvePreferences` entries must match `^[A-Z0-9_]+$`.
+- `alpnProtocols` entries must be 1 to 255 bytes of printable ASCII without
+  spaces, backtick, quote or backslash. Examples are `h2`, `http/1.1` and
+  `acme-tls/1`.
+- `sniStrict` and `preferServerCipherSuites` are booleans. The latter is
+  deprecated upstream but accepted and rendered.
+
+`clientAuth` references Secrets and is outside the subset. It is rejected as an
+unknown field with HTTP 422, the same way an unsupported Middleware type is
+rejected.
+
+The file layout for the example is:
+
+```yaml
+tls:
+  options:
+    default-http1:
+      alpnProtocols:
+      - http/1.1
+      cipherSuites:
+      - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+      curvePreferences:
+      - CURVEP256
+      maxVersion: VersionTLS13
+      minVersion: VersionTLS12
+      preferServerCipherSuites: true
+      sniStrict: true
+```
+
 ## Ingress middleware references
 
 Traefik's Kubernetes provider names middlewares `<namespace>-<name>@kubernetescrd`.
@@ -248,13 +305,16 @@ Supported subset:
 - Each route must have exactly one `services` entry. `name` is a Service in
   the same namespace. `port` is the Service port number or its name.
   `proxyProtocol.version` is optional and must be 1 or 2.
-- `tls` may contain `passthrough`, `certResolver` and `domains`.
+- `tls` may contain `passthrough`, `certResolver`, `domains` and `options`.
   `certResolver` names a certificate resolver configured in Traefik's static
   configuration and follows the same name rules as an entrypoint. `domains`
   selects the names a certificate covers: each entry has a `main` domain and
   optional `sans`. Domain names must be valid DNS names, and a leading `*.`
-  wildcard is accepted for DNS-01 resolvers. `secretName`, `options` and
-  `store` are not supported and are rejected.
+  wildcard is accepted for DNS-01 resolvers. `options` is a `{name,
+  namespace}` reference to a TLSOption; the namespace defaults to the route's
+  own namespace. A reference to a TLSOption that does not exist is accepted,
+  as Traefik accepts it. `secretName` and `store` are not supported and are
+  rejected.
 
 A TLS-terminating router looks like this:
 
@@ -285,6 +345,34 @@ spec:
 A TLS-terminating router hands the backend a plain TCP stream, even though
 the client connection is encrypted. The `proxyProtocol` setting on a service
 works the same way for catch-all, passthrough and terminating routers.
+
+A TLS-terminating router can select a TLSOption:
+
+```yaml
+apiVersion: traefik.io/v1alpha1
+kind: IngressRouteTCP
+metadata:
+  name: app
+  namespace: demo
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: HostSNI(`app.example.com`)
+      services:
+        - name: app
+          port: 8443
+  tls:
+    certResolver: le
+    options:
+      name: http1
+      namespace: demo
+```
+
+The router renders `options: demo-http1` next to `certResolver`, using the same
+`<namespace>-<name>` key as the TLSOption file. `namespace` defaults to the
+route's namespace when omitted. q8s does not check that the referenced
+TLSOption exists; Traefik reports an unknown option itself.
 
 Two `IngressRouteTCP` objects that share an entrypoint conflict when either
 object has a catch-all route, or when they share a `HostSNI` host (compared
@@ -384,9 +472,9 @@ Deployment template with at most one replica can use it.
 
 ## Terraform
 
-`kubernetes_manifest` can create both kinds. The read-only CRD API serves
-their upstream schemas, and apply works through the normal create and patch
-paths.
+`kubernetes_manifest` can create all three kinds. The read-only CRD API
+serves their upstream schemas, and apply works through the normal create and
+patch paths.
 
 ```hcl
 terraform {
