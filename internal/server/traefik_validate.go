@@ -14,10 +14,58 @@ import (
 // httpTokenRE matches an HTTP header field name: RFC 7230 tchar.
 var httpTokenRE = regexp.MustCompile("^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$")
 
-// tcpCatchAllMatch is the only IngressRouteTCP rule q8s implements. A
-// catch-all HostSNI router owns its entrypoint, which is why entrypoint
-// conflicts between IngressRouteTCP objects are rejected.
+// tcpCatchAllMatch matches every TLS connection regardless of SNI. A
+// catch-all HostSNI router owns its entrypoint, which is why it conflicts
+// with any other IngressRouteTCP on the same entrypoint.
 const tcpCatchAllMatch = "HostSNI(`*`)"
+
+// parseHostSNIMatch parses HostSNI(`h1`) or HostSNI(`h1`, `h2`, ...) into its
+// literal hosts. The catch-all is handled by the caller. Anything else,
+// including an empty host, another operator and unterminated quoting, is an
+// error. The match is written verbatim to the Traefik YAML rule, so the
+// parser must not accept a backtick or newline inside a host.
+func parseHostSNIMatch(match string) ([]string, error) {
+	const prefix = "HostSNI(`"
+	const close = ")"
+	if !strings.HasPrefix(match, prefix) {
+		return nil, fmt.Errorf("expected HostSNI(`host1`, `host2`, ...)")
+	}
+	rest := match[len(prefix):]
+	var hosts []string
+	for {
+		end := strings.IndexByte(rest, '`')
+		if end < 0 {
+			return nil, fmt.Errorf("unterminated host")
+		}
+		host := rest[:end]
+		if host == "" {
+			return nil, fmt.Errorf("empty host")
+		}
+		hosts = append(hosts, host)
+		rest = rest[end+1:]
+		if rest == close {
+			return hosts, nil
+		}
+		if rest == "" || rest[0] != ',' {
+			return nil, fmt.Errorf("expected \", \" or %q after host %q", close, host)
+		}
+		rest = rest[1:]
+		for len(rest) > 0 && rest[0] == ' ' {
+			rest = rest[1:]
+		}
+		if rest == "" || rest[0] != '`' {
+			return nil, fmt.Errorf("missing host after comma")
+		}
+		rest = rest[1:]
+	}
+}
+
+// validateSNIHost checks one host from a HostSNI matcher. Traefik matches
+// HostSNI case-insensitively, so uppercase is validated in lower case; the
+// match itself is written to the rule verbatim.
+func validateSNIHost(value string) error {
+	return validateHost(strings.ToLower(value))
+}
 
 // validateMiddleware checks the supported Middleware subset. The API calls it
 // on create, update, patch and apply, so it is the single choke point.
@@ -264,9 +312,35 @@ func validateIngressRouteTCP(irt *traefik.IngressRouteTCP) error {
 	if len(irt.Spec.Routes) == 0 {
 		return fmt.Errorf("spec.routes is required and must contain at least one route")
 	}
+	if tls := irt.Spec.TLS; tls != nil {
+		if tls.CertResolver != "" && !traefikNameRE.MatchString(tls.CertResolver) {
+			return fmt.Errorf("spec.tls.certResolver value %q is invalid: must start with an alphanumeric character and contain only alphanumeric characters, '.', '_' or '-'", tls.CertResolver)
+		}
+		for i, domain := range tls.Domains {
+			if err := validateHost(domain.Main); err != nil {
+				return fmt.Errorf("spec.tls.domains[%d].main: %w", i, err)
+			}
+			for j, san := range domain.SANs {
+				if err := validateHost(san); err != nil {
+					return fmt.Errorf("spec.tls.domains[%d].sans[%d]: %w", i, j, err)
+				}
+			}
+		}
+	}
 	for i, route := range irt.Spec.Routes {
 		if route.Match != tcpCatchAllMatch {
-			return fmt.Errorf("spec.routes[%d].match %q is not supported: only the catch-all HostSNI(`*`) matcher is supported on an IngressRouteTCP", i, route.Match)
+			hosts, err := parseHostSNIMatch(route.Match)
+			if err != nil {
+				return fmt.Errorf("spec.routes[%d].match %q is not supported: only HostSNI(`*`) or HostSNI(`host1`, `host2`, ...) with literal hosts is supported: %s", i, route.Match, err.Error())
+			}
+			for _, host := range hosts {
+				if err := validateSNIHost(host); err != nil {
+					return fmt.Errorf("spec.routes[%d].match %q: %w", i, route.Match, err)
+				}
+			}
+			if irt.Spec.TLS == nil {
+				return fmt.Errorf("spec.routes[%d].match %q requires spec.tls: Traefik cannot read SNI from a plain TCP stream", i, route.Match)
+			}
 		}
 		if len(route.Services) != 1 {
 			return fmt.Errorf("spec.routes[%d].services must contain exactly one service, got %d", i, len(route.Services))
@@ -292,22 +366,60 @@ func validateIngressRouteTCP(irt *traefik.IngressRouteTCP) error {
 	return nil
 }
 
+// ingressRouteTCPHosts returns the literal HostSNI hosts of an
+// IngressRouteTCP and whether it has a catch-all route.
+func ingressRouteTCPHosts(irt *traefik.IngressRouteTCP) (hosts []string, catchAll bool) {
+	for _, route := range irt.Spec.Routes {
+		if route.Match == tcpCatchAllMatch {
+			catchAll = true
+			continue
+		}
+		parsed, err := parseHostSNIMatch(route.Match)
+		if err != nil {
+			continue
+		}
+		hosts = append(hosts, parsed...)
+	}
+	return hosts, catchAll
+}
+
 // ingressRouteTCPConflict returns an error when another IngressRouteTCP (in any
-// namespace) already owns one of obj's entrypoints. A catch-all HostSNI route
-// occupies the whole entrypoint, so two of them would silently shadow each
-// other in Traefik's TCP router table.
+// namespace) already owns one of obj's entrypoints for the same traffic. A
+// catch-all HostSNI route occupies the whole entrypoint, and two routers that
+// list the same HostSNI host would shadow each other in Traefik's TCP router
+// table.
 func (s *Server) ingressRouteTCPConflict(obj *traefik.IngressRouteTCP) error {
+	objHosts, objCatchAll := ingressRouteTCPHosts(obj)
 	for _, other := range s.config.Store.AllIngressRouteTCPs() {
 		if other.Namespace == obj.Namespace && other.Name == obj.Name {
 			continue
 		}
-		for _, entryPoint := range obj.Spec.EntryPoints {
-			for _, used := range other.Spec.EntryPoints {
-				if entryPoint == used {
-					return fmt.Errorf("entryPoint %q is already used by IngressRouteTCP %s/%s", entryPoint, other.Namespace, other.Name)
+		entryPoint := sharedEntryPoint(obj.Spec.EntryPoints, other.Spec.EntryPoints)
+		if entryPoint == "" {
+			continue
+		}
+		otherHosts, otherCatchAll := ingressRouteTCPHosts(other)
+		if objCatchAll || otherCatchAll {
+			return fmt.Errorf("entryPoint %q is already used by IngressRouteTCP %s/%s (catch-all)", entryPoint, other.Namespace, other.Name)
+		}
+		for _, host := range objHosts {
+			for _, used := range otherHosts {
+				if strings.EqualFold(host, used) {
+					return fmt.Errorf("entryPoint %q is already used by IngressRouteTCP %s/%s for host %q", entryPoint, other.Namespace, other.Name, host)
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func sharedEntryPoint(a, b []string) string {
+	for _, entryPoint := range a {
+		for _, used := range b {
+			if entryPoint == used {
+				return entryPoint
+			}
+		}
+	}
+	return ""
 }

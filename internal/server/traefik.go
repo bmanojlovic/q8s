@@ -483,7 +483,9 @@ type tcpRouter struct {
 }
 
 type tcpRouterTLS struct {
-	Passthrough bool `json:"passthrough,omitempty"`
+	Passthrough  bool             `json:"passthrough,omitempty"`
+	CertResolver string           `json:"certResolver,omitempty"`
+	Domains      []traefik.Domain `json:"domains,omitempty"`
 }
 
 type tcpService struct {
@@ -568,7 +570,11 @@ func (s *Server) generateTCPConfig(irt *traefik.IngressRouteTCP) {
 			Service:     name,
 		}
 		if irt.Spec.TLS != nil {
-			router.TLS = &tcpRouterTLS{Passthrough: irt.Spec.TLS.Passthrough}
+			router.TLS = &tcpRouterTLS{
+				Passthrough:  irt.Spec.TLS.Passthrough,
+				CertResolver: irt.Spec.TLS.CertResolver,
+				Domains:      irt.Spec.TLS.Domains,
+			}
 		}
 		doc.TCP.Routers[name] = router
 

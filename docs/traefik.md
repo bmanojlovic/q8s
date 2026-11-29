@@ -7,7 +7,8 @@ Kubernetes provider also work here:
 - `Middleware` for the HTTP middlewares needed by web front ends: IP
   allowlists, redirects, path rewriting and security headers.
 - `IngressRouteTCP` for TCP entrypoints such as mail ports, including the
-  PROXY protocol and TLS passthrough.
+  PROXY protocol, TLS passthrough and TLS termination with a certificate
+  resolver.
 
 Both kinds are stored like any other q8s object, appear in discovery under
 `traefik.io/v1alpha1`, and are accepted by `kubectl`, the Python client and
@@ -233,20 +234,65 @@ Supported subset:
 
 - `entryPoints` is required and must contain valid Traefik entrypoint names
   (`^[A-Za-z0-9][A-Za-z0-9._-]*$`).
-- `routes` must contain at least one route. `match` must be exactly
-  ``HostSNI(`*`)``; other matchers are rejected with HTTP 422 because q8s
-  only renders the catch-all TCP router.
+- `routes` must contain at least one route. `match` is either exactly
+  ``HostSNI(`*`)`` or a literal host list such as
+  ``HostSNI(`app.example.com`)`` or
+  ``HostSNI(`app.example.com`, `mail.example.com`)``. Hosts are separated by
+  a comma and optional spaces. Operators such as `&&` and `||`,
+  `HostSNIRegexp`, `ClientIP`, other quoting and an empty host list are
+  rejected with HTTP 422. The match is written verbatim to the generated
+  Traefik rule.
+- A route with host matchers requires `tls` to be set, because Traefik cannot
+  read the SNI from a plain TCP stream. The catch-all matcher does not need
+  TLS.
 - Each route must have exactly one `services` entry. `name` is a Service in
   the same namespace. `port` is the Service port number or its name.
   `proxyProtocol.version` is optional and must be 1 or 2.
-- `tls` is optional and may only contain `passthrough`. Any other TLS field
-  is rejected.
+- `tls` may contain `passthrough`, `certResolver` and `domains`.
+  `certResolver` names a certificate resolver configured in Traefik's static
+  configuration and follows the same name rules as an entrypoint. `domains`
+  selects the names a certificate covers: each entry has a `main` domain and
+  optional `sans`. Domain names must be valid DNS names, and a leading `*.`
+  wildcard is accepted for DNS-01 resolvers. `secretName`, `options` and
+  `store` are not supported and are rejected.
 
-A catch-all `HostSNI(`*`)` router owns its entrypoint. Creating or updating
-an `IngressRouteTCP` that reuses an entrypoint already used by another
-`IngressRouteTCP` in any namespace returns HTTP 409 Conflict.
+A TLS-terminating router looks like this:
 
-The file layout for the example above is:
+```yaml
+apiVersion: traefik.io/v1alpha1
+kind: IngressRouteTCP
+metadata:
+  name: app
+  namespace: demo
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: HostSNI(`app.example.com`)
+      services:
+        - name: app
+          port: 8443
+          proxyProtocol:
+            version: 2
+  tls:
+    certResolver: le
+    domains:
+      - main: app.example.com
+        sans:
+          - www.example.com
+```
+
+A TLS-terminating router hands the backend a plain TCP stream, even though
+the client connection is encrypted. The `proxyProtocol` setting on a service
+works the same way for catch-all, passthrough and terminating routers.
+
+Two `IngressRouteTCP` objects that share an entrypoint conflict when either
+object has a catch-all route, or when they share a `HostSNI` host (compared
+case-insensitively). The API returns HTTP 409 Conflict and names the
+entrypoint, the other object and the host or `catch-all`. Different hosts on
+the same entrypoint do not conflict.
+
+The file layout for the catch-all example is:
 
 ```yaml
 tcp:

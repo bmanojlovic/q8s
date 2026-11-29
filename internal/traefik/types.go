@@ -158,7 +158,15 @@ type ProxyProtocol struct {
 
 // TLS defines the TLS configuration on a TCP route.
 type TLS struct {
-	Passthrough bool `json:"passthrough,omitempty"`
+	Passthrough  bool     `json:"passthrough,omitempty"`
+	CertResolver string   `json:"certResolver,omitempty"`
+	Domains      []Domain `json:"domains,omitempty"`
+}
+
+// Domain holds a domain name with SANs.
+type Domain struct {
+	Main string   `json:"main,omitempty"`
+	SANs []string `json:"sans,omitempty"`
 }
 
 // IngressRouteTCPList is the list kind of IngressRouteTCP.

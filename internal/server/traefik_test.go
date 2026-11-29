@@ -45,6 +45,20 @@ func tcpSpec(entryPoint, svcName string, port interface{}) map[string]interface{
 	}
 }
 
+func tcpHostSpec(entryPoint, match string) map[string]interface{} {
+	return map[string]interface{}{
+		"entryPoints": []interface{}{entryPoint},
+		"routes": []interface{}{map[string]interface{}{
+			"match": match,
+			"services": []interface{}{map[string]interface{}{
+				"name": "app",
+				"port": 8443,
+			}},
+		}},
+		"tls": map[string]interface{}{"certResolver": "le"},
+	}
+}
+
 func getWithAccept(t *testing.T, url, accept string) *http.Response {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, url, nil)
@@ -373,6 +387,199 @@ func TestIngressRouteTCPEntryPointConflict(t *testing.T) {
 	resp.Body.Close()
 }
 
+func TestIngressRouteTCPHostSNITermination(t *testing.T) {
+	ts, dir := ingressTestServer(t)
+	collection := ts.URL + "/apis/traefik.io/v1alpha1/namespaces/demo/ingressroutetcps"
+
+	spec := map[string]interface{}{
+		"entryPoints": []interface{}{"websecure"},
+		"routes": []interface{}{map[string]interface{}{
+			"match": "HostSNI(`app.example.com`)",
+			"services": []interface{}{map[string]interface{}{
+				"name":          "app",
+				"port":          8443,
+				"proxyProtocol": map[string]interface{}{"version": 2},
+			}},
+		}},
+		"tls": map[string]interface{}{
+			"certResolver": "le",
+			"domains": []interface{}{map[string]interface{}{
+				"main": "app.example.com",
+				"sans": []interface{}{"www.example.com", "*.example.com"},
+			}},
+		},
+	}
+	resp := post(t, collection, ingressRouteTCPObject("demo", "app", spec))
+	assertStatus(t, resp, http.StatusCreated)
+	resp.Body.Close()
+
+	want := `tcp:
+  routers:
+    demo_app_0:
+      entryPoints:
+      - websecure
+      rule: HostSNI(` + "`app.example.com`" + `)
+      service: demo_app_0
+      tls:
+        certResolver: le
+        domains:
+        - main: app.example.com
+          sans:
+          - www.example.com
+          - '*.example.com'
+  serversTransports:
+    demo_app_0:
+      proxyProtocol:
+        version: 2
+  services:
+    demo_app_0:
+      loadBalancer:
+        servers: []
+        serversTransport: demo_app_0
+`
+	if got := readTraefikFile(t, dir, "tcp_demo_app.yaml"); got != want {
+		t.Fatalf("rendered TCP file:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestIngressRouteTCPTLSAndHostValidation(t *testing.T) {
+	ts, _ := ingressTestServer(t)
+	collection := ts.URL + "/apis/traefik.io/v1alpha1/namespaces/default/ingressroutetcps"
+
+	withHost := func(match string, withTLS bool) map[string]interface{} {
+		spec := tcpHostSpec("websecure", match)
+		if !withTLS {
+			delete(spec, "tls")
+		}
+		return spec
+	}
+	withTLS := func(tls map[string]interface{}) map[string]interface{} {
+		spec := withHost("HostSNI(`app.example.com`)", false)
+		spec["tls"] = tls
+		return spec
+	}
+
+	cases := []struct {
+		name string
+		spec map[string]interface{}
+	}{
+		{"bad-cert-resolver", withTLS(map[string]interface{}{"certResolver": "bad resolver"})},
+		{"bad-domain-main", withTLS(map[string]interface{}{
+			"certResolver": "le",
+			"domains":      []interface{}{map[string]interface{}{"main": "under_score.example.com"}},
+		})},
+		{"empty-domain-main", withTLS(map[string]interface{}{
+			"certResolver": "le",
+			"domains":      []interface{}{map[string]interface{}{"main": ""}},
+		})},
+		{"bad-domain-san", withTLS(map[string]interface{}{
+			"certResolver": "le",
+			"domains": []interface{}{map[string]interface{}{
+				"main": "app.example.com",
+				"sans": []interface{}{"bad host"},
+			}},
+		})},
+		{"host-sni-backtick", withHost("HostSNI(`app`.example.com`)", true)},
+		{"host-sni-newline", withHost("HostSNI(`app.example.com\n`)", true)},
+		{"host-sni-regexp", withHost("HostSNIRegexp(`app.example.com`)", true)},
+		{"host-sni-client-ip", withHost("HostSNI(`a.example.com`) && ClientIP(`192.0.2.1`)", true)},
+		{"host-sni-empty-list", withHost("HostSNI()", true)},
+		{"host-sni-no-tls", withHost("HostSNI(`app.example.com`)", false)},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name := fmt.Sprintf("bad-host-%d", i)
+			resp := post(t, collection, ingressRouteTCPObject("default", name, tc.spec))
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusUnprocessableEntity {
+				body := decodeBody(t, resp)
+				t.Fatalf("status = %d, want 422: %v", resp.StatusCode, body)
+			}
+			body := decodeBody(t, resp)
+			if body["reason"] != "Invalid" {
+				t.Fatalf("reason = %v", body["reason"])
+			}
+		})
+	}
+}
+
+func TestIngressRouteTCPHostSNIConflicts(t *testing.T) {
+	postHost := func(t *testing.T, collection, name, match string) *http.Response {
+		t.Helper()
+		return post(t, collection, ingressRouteTCPObject("default", name, tcpHostSpec("websecure", match)))
+	}
+
+	t.Run("catch-all versus host", func(t *testing.T) {
+		ts, _ := ingressTestServer(t)
+		collection := ts.URL + "/apis/traefik.io/v1alpha1/namespaces/default/ingressroutetcps"
+
+		resp := post(t, collection, ingressRouteTCPObject("default", "catchall", tcpSpec("websecure", "app", 8443)))
+		assertStatus(t, resp, http.StatusCreated)
+		resp.Body.Close()
+
+		resp = postHost(t, collection, "app", "HostSNI(`app.example.com`)")
+		assertStatus(t, resp, http.StatusConflict)
+		body := decodeBody(t, resp)
+		if body["reason"] != "Conflict" || !strings.Contains(fmt.Sprint(body["message"]), "catch-all") {
+			t.Fatalf("conflict response = %v", body)
+		}
+	})
+
+	t.Run("different hosts", func(t *testing.T) {
+		ts, _ := ingressTestServer(t)
+		collection := ts.URL + "/apis/traefik.io/v1alpha1/namespaces/default/ingressroutetcps"
+
+		resp := postHost(t, collection, "app", "HostSNI(`app.example.com`)")
+		assertStatus(t, resp, http.StatusCreated)
+		resp.Body.Close()
+		resp = postHost(t, collection, "mail", "HostSNI(`mail.example.com`)")
+		assertStatus(t, resp, http.StatusCreated)
+		resp.Body.Close()
+	})
+
+	t.Run("same host", func(t *testing.T) {
+		ts, _ := ingressTestServer(t)
+		collection := ts.URL + "/apis/traefik.io/v1alpha1/namespaces/default/ingressroutetcps"
+
+		resp := postHost(t, collection, "app", "HostSNI(`app.example.com`)")
+		assertStatus(t, resp, http.StatusCreated)
+		resp.Body.Close()
+		resp = postHost(t, collection, "app-again", "HostSNI(`app.example.com`, `mail.example.com`)")
+		assertStatus(t, resp, http.StatusConflict)
+		body := decodeBody(t, resp)
+		if body["reason"] != "Conflict" || !strings.Contains(fmt.Sprint(body["message"]), "app.example.com") {
+			t.Fatalf("conflict response = %v", body)
+		}
+	})
+
+	t.Run("same host different case", func(t *testing.T) {
+		ts, _ := ingressTestServer(t)
+		collection := ts.URL + "/apis/traefik.io/v1alpha1/namespaces/default/ingressroutetcps"
+
+		resp := postHost(t, collection, "app", "HostSNI(`app.example.com`)")
+		assertStatus(t, resp, http.StatusCreated)
+		resp.Body.Close()
+		resp = postHost(t, collection, "app-upper", "HostSNI(`APP.EXAMPLE.COM`)")
+		assertStatus(t, resp, http.StatusConflict)
+		resp.Body.Close()
+	})
+
+	t.Run("different entrypoints", func(t *testing.T) {
+		ts, _ := ingressTestServer(t)
+		collection := ts.URL + "/apis/traefik.io/v1alpha1/namespaces/default/ingressroutetcps"
+
+		resp := postHost(t, collection, "app", "HostSNI(`app.example.com`)")
+		assertStatus(t, resp, http.StatusCreated)
+		resp.Body.Close()
+
+		spec := tcpHostSpec("othersecure", "HostSNI(`app.example.com`)")
+		resp = post(t, collection, ingressRouteTCPObject("default", "app-other", spec))
+		assertStatus(t, resp, http.StatusCreated)
+		resp.Body.Close()
+	})
+}
+
 func TestApplyMiddlewareCreateAndUpdate(t *testing.T) {
 	ts, dir := ingressTestServer(t)
 	url := ts.URL + "/apis/traefik.io/v1alpha1/namespaces/default/middlewares/applied"
@@ -601,7 +808,7 @@ func TestTraefikAPIRejectsInvalidObjects(t *testing.T) {
 		{"tcp-bad-port-name", "IngressRouteTCP", tcpSpec("smtp", "stalwart", "Bad Port")},
 		{"tcp-proxy-version-3", "IngressRouteTCP", withProxy(3)},
 		{"tcp-proxy-version-0", "IngressRouteTCP", withProxy(0)},
-		{"tcp-tls-extra-field", "IngressRouteTCP", withTLS(map[string]interface{}{"passthrough": true, "certResolver": "le"})},
+		{"tcp-tls-extra-field", "IngressRouteTCP", withTLS(map[string]interface{}{"passthrough": true, "secretName": "tls"})},
 		{"tcp-route-extra-field", "IngressRouteTCP", withRouteField("priority", 10)},
 	}
 

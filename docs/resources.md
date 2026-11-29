@@ -114,7 +114,7 @@ its Roles and RoleBindings. See [RBAC and user identities](rbac.md).
 | Resource | kubectl verbs | Notes |
 |---|---|---|
 | `middlewares` | get, list, create, update, patch, delete | HTTP `ipAllowList`, `redirectRegex`, `redirectScheme`, `headers`, `replacePath`, `replacePathRegex`, `stripPrefix`, `stripPrefixRegex` and `addPrefix` subsets; one type per object, rendered as a Traefik file-provider middleware |
-| `ingressroutetcps` | get, list, create, update, patch, delete | Catch-all `HostSNI(`*`)` TCP routers with optional PROXY protocol and TLS passthrough; an entrypoint may be owned by only one object |
+| `ingressroutetcps` | get, list, create, update, patch, delete | `HostSNI` TCP routers (catch-all or literal host lists) with optional PROXY protocol, TLS passthrough or TLS termination via `certResolver` and `domains`; objects conflict on the same entrypoint when either is catch-all or they share a host |
 
 See [Traefik Middleware and IngressRouteTCP](traefik.md) for the supported
 subset, generated files and the `@kubernetescrd` to `@file` middleware

@@ -304,6 +304,19 @@ func (in *ProxyProtocol) DeepCopy() *ProxyProtocol {
 	return out
 }
 
+// DeepCopy returns a deep copy of the Domain.
+func (in *Domain) DeepCopy() *Domain {
+	if in == nil {
+		return nil
+	}
+	out := new(Domain)
+	*out = *in
+	if in.SANs != nil {
+		out.SANs = append([]string(nil), in.SANs...)
+	}
+	return out
+}
+
 // DeepCopy returns a deep copy of the TLS block.
 func (in *TLS) DeepCopy() *TLS {
 	if in == nil {
@@ -311,6 +324,12 @@ func (in *TLS) DeepCopy() *TLS {
 	}
 	out := new(TLS)
 	*out = *in
+	if in.Domains != nil {
+		out.Domains = make([]Domain, len(in.Domains))
+		for i := range in.Domains {
+			out.Domains[i] = *in.Domains[i].DeepCopy()
+		}
+	}
 	return out
 }
 
