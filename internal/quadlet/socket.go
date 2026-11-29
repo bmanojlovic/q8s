@@ -14,14 +14,17 @@ import (
 
 // AnnotationSocketActivation asks q8s to hand the pod's container listening
 // sockets from systemd instead of letting the process bind them itself.
-// Format: "name=port,name=IPv4:port,name=[IPv6]:port".
+// Format: "name=port,name=IPv4:port,name=[IPv6]:port", where each listen
+// address may be followed by /tcp or /udp. No suffix means tcp.
 const AnnotationSocketActivation = "q8s.io/socket-activation"
 
 // SocketEntry is one listen socket: Addr is empty for "all addresses".
+// Proto is "TCP" or "UDP"; an empty Proto means TCP.
 type SocketEntry struct {
-	Name string
-	Addr string
-	Port int32
+	Name  string
+	Addr  string
+	Port  int32
+	Proto string
 }
 
 // socketNameRE matches an entry name; it is also used as FileDescriptorName,
@@ -58,16 +61,29 @@ func ParseSocketActivation(annotations map[string]string) ([]SocketEntry, error)
 			return nil, fmt.Errorf("annotation %s: duplicate socket name %q", AnnotationSocketActivation, name)
 		}
 		names[name] = true
-		addr, port, err := parseSocketListen(spec)
+		listenSpec := spec
+		proto := "TCP"
+		if i := strings.LastIndexByte(spec, '/'); i >= 0 {
+			listenSpec = spec[:i]
+			switch strings.ToLower(spec[i+1:]) {
+			case "tcp":
+				proto = "TCP"
+			case "udp":
+				proto = "UDP"
+			default:
+				return nil, fmt.Errorf("annotation %s: entry %q: protocol %q must be tcp or udp", AnnotationSocketActivation, item, spec[i+1:])
+			}
+		}
+		addr, port, err := parseSocketListen(listenSpec)
 		if err != nil {
 			return nil, fmt.Errorf("annotation %s: entry %q: %w", AnnotationSocketActivation, item, err)
 		}
-		key := fmt.Sprintf("%s:%d", addr, port)
+		key := fmt.Sprintf("%s:%d/%s", addr, port, proto)
 		if listens[key] {
 			return nil, fmt.Errorf("annotation %s: duplicate listen address %q", AnnotationSocketActivation, item)
 		}
 		listens[key] = true
-		entries = append(entries, SocketEntry{Name: name, Addr: addr, Port: port})
+		entries = append(entries, SocketEntry{Name: name, Addr: addr, Port: port, Proto: proto})
 	}
 	return entries, nil
 }
@@ -124,17 +140,29 @@ func ValidateSocketActivation(pod *corev1.Pod) error {
 	if len(entries) == 0 {
 		return nil
 	}
-	hostPorts := make(map[int32]bool)
+	type listenKey struct {
+		port  int32
+		proto string
+	}
+	hostPorts := make(map[listenKey]bool)
 	for _, c := range append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...) {
 		for _, p := range c.Ports {
 			if p.HostPort != 0 {
-				hostPorts[p.HostPort] = true
+				proto := "TCP"
+				if p.Protocol != "" {
+					proto = strings.ToUpper(string(p.Protocol))
+				}
+				hostPorts[listenKey{port: p.HostPort, proto: proto}] = true
 			}
 		}
 	}
 	for _, e := range entries {
-		if hostPorts[e.Port] {
-			return fmt.Errorf("annotation %s: socket %q port %d collides with a hostPort", AnnotationSocketActivation, e.Name, e.Port)
+		proto := e.Proto
+		if proto == "" {
+			proto = "TCP"
+		}
+		if hostPorts[listenKey{port: e.Port, proto: proto}] {
+			return fmt.Errorf("annotation %s: socket %q port %d/%s collides with a hostPort", AnnotationSocketActivation, e.Name, e.Port, proto)
 		}
 	}
 	return nil
@@ -175,6 +203,10 @@ func SocketUnits(ns, podName string, entries []SocketEntry) (map[string][]byte, 
 		if e.Addr != "" {
 			listen = net.JoinHostPort(e.Addr, listen)
 		}
+		listenDirective := "ListenStream"
+		if strings.EqualFold(e.Proto, "UDP") {
+			listenDirective = "ListenDatagram"
+		}
 
 		var b strings.Builder
 		b.WriteString("[Unit]\n")
@@ -182,7 +214,7 @@ func SocketUnits(ns, podName string, entries []SocketEntry) (map[string][]byte, 
 		b.WriteString(fmt.Sprintf("X-Q8s-Namespace=%s\n", ns))
 		b.WriteString(fmt.Sprintf("X-Q8s-Pod=%s\n", podName))
 		b.WriteString("\n[Socket]\n")
-		b.WriteString(fmt.Sprintf("ListenStream=%s\n", listen))
+		b.WriteString(fmt.Sprintf("%s=%s\n", listenDirective, listen))
 		b.WriteString(fmt.Sprintf("FileDescriptorName=%s\n", e.Name))
 		b.WriteString(fmt.Sprintf("Service=%s\n", names.Host(names.KindPodService, ns, podName)))
 		b.WriteString("\n[Install]\n")

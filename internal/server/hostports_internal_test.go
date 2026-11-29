@@ -65,7 +65,11 @@ func hostPortDeploymentBody(ns, name, image string, replicas int, annotations ma
 }
 
 func hostPortNodePortServiceBody(ns, name string, port, nodePort int) map[string]interface{} {
-	svcPort := map[string]interface{}{"port": port, "targetPort": port, "protocol": "TCP"}
+	return hostPortNodePortServiceBodyProtocol(ns, name, port, nodePort, "TCP")
+}
+
+func hostPortNodePortServiceBodyProtocol(ns, name string, port, nodePort int, protocol string) map[string]interface{} {
+	svcPort := map[string]interface{}{"port": port, "targetPort": port, "protocol": protocol}
 	if nodePort != 0 {
 		svcPort["nodePort"] = nodePort
 	}
@@ -230,6 +234,119 @@ func TestSocketCollisionBetweenPods(t *testing.T) {
 			raw := hostPortRequireStatus(t, resp, tc.wantStatus)
 			if tc.wantMessage != "" && !strings.Contains(raw, tc.wantMessage) {
 				t.Errorf("message %q does not contain %q", raw, tc.wantMessage)
+			}
+		})
+	}
+}
+
+func TestUDPSocketCollisionBetweenPods(t *testing.T) {
+	cases := []struct {
+		name        string
+		first       map[string]string
+		second      map[string]string
+		wantStatus  int
+		wantMessage string
+	}{
+		{
+			name:       "UDP socket and TCP socket on the same port do not collide",
+			first:      map[string]string{quadlet.AnnotationSocketActivation: "ice=3478/udp"},
+			second:     map[string]string{quadlet.AnnotationSocketActivation: "turn=3478/tcp"},
+			wantStatus: http.StatusCreated,
+		},
+		{
+			name:       "TCP socket and UDP socket on the same port do not collide",
+			first:      map[string]string{quadlet.AnnotationSocketActivation: "turn=3478"},
+			second:     map[string]string{quadlet.AnnotationSocketActivation: "ice=3478/udp"},
+			wantStatus: http.StatusCreated,
+		},
+		{
+			name:        "UDP socket and UDP socket on the same port collide",
+			first:       map[string]string{quadlet.AnnotationSocketActivation: "ice=3478/udp"},
+			second:      map[string]string{quadlet.AnnotationSocketActivation: "ice2=3478/udp"},
+			wantStatus:  http.StatusConflict,
+			wantMessage: "socket port 3478/UDP collides with socket port of Pod a/first",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ts, _ := hostPortTestServer(t)
+			first := hostPortPodBody("a", "first", tc.first, nil)
+			hostPortRequireStatus(t, netTestRequest(t, http.MethodPost, ts.URL+"/api/v1/namespaces/a/pods", first), http.StatusCreated)
+			netTestCreateNamespace(t, ts, "b")
+
+			second := hostPortPodBody("b", "second", tc.second, nil)
+			resp := netTestRequest(t, http.MethodPost, ts.URL+"/api/v1/namespaces/b/pods", second)
+			raw := hostPortRequireStatus(t, resp, tc.wantStatus)
+			if tc.wantMessage != "" && !strings.Contains(raw, tc.wantMessage) {
+				t.Errorf("message %q does not contain %q", raw, tc.wantMessage)
+			}
+		})
+	}
+}
+
+func TestUDPSocketAndNodePortService(t *testing.T) {
+	cases := []struct {
+		name         string
+		protocol     string
+		serviceFirst bool
+		wantStatus   int
+		wantMessage  string
+	}{
+		{
+			name:        "UDP nodePort collides with a UDP socket",
+			protocol:    "UDP",
+			wantStatus:  http.StatusConflict,
+			wantMessage: "nodePort 30080/UDP collides with socket port of Pod default/traefik",
+		},
+		{
+			name:       "TCP nodePort does not collide with a UDP socket",
+			protocol:   "TCP",
+			wantStatus: http.StatusCreated,
+		},
+		{
+			name:         "UDP socket collides with an existing UDP nodePort",
+			protocol:     "UDP",
+			serviceFirst: true,
+			wantStatus:   http.StatusConflict,
+			wantMessage:  "socket port 30080/UDP collides with nodePort of Service default/np",
+		},
+		{
+			name:         "UDP socket does not collide with an existing TCP nodePort",
+			protocol:     "TCP",
+			serviceFirst: true,
+			wantStatus:   http.StatusCreated,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ts, st := hostPortTestServer(t)
+			pod := hostPortPodBody("default", "traefik", map[string]string{
+				quadlet.AnnotationSocketActivation: "ice=30080/udp",
+			}, nil)
+			svc := hostPortNodePortServiceBodyProtocol("default", "np", 80, 30080, tc.protocol)
+			podURL := ts.URL + "/api/v1/namespaces/default/pods"
+			svcURL := ts.URL + "/api/v1/namespaces/default/services"
+
+			if tc.serviceFirst {
+				hostPortRequireStatus(t, netTestRequest(t, http.MethodPost, svcURL, svc), http.StatusCreated)
+				resp := netTestRequest(t, http.MethodPost, podURL, pod)
+				raw := hostPortRequireStatus(t, resp, tc.wantStatus)
+				if tc.wantMessage != "" && !strings.Contains(raw, tc.wantMessage) {
+					t.Errorf("message %q does not contain %q", raw, tc.wantMessage)
+				}
+				return
+			}
+
+			hostPortRequireStatus(t, netTestRequest(t, http.MethodPost, podURL, pod), http.StatusCreated)
+			resp := netTestRequest(t, http.MethodPost, svcURL, svc)
+			raw := hostPortRequireStatus(t, resp, tc.wantStatus)
+			if tc.wantMessage != "" && !strings.Contains(raw, tc.wantMessage) {
+				t.Errorf("message %q does not contain %q", raw, tc.wantMessage)
+			}
+			if tc.wantStatus == http.StatusConflict {
+				if _, err := st.GetService("default", "np"); err == nil {
+					t.Error("the conflicting Service was left in the store")
+				}
 			}
 		})
 	}

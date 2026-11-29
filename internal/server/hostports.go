@@ -51,8 +51,9 @@ func normalizeHostPortProto(proto corev1.Protocol) string {
 }
 
 // hostPortClaimsForWorkload builds the claims of a Pod or Deployment pod
-// template. Socket activation entries are always TCP (ListenStream); every
-// hostPort uses the port's protocol and host IP.
+// template. A socket activation entry claims its port with the entry's
+// protocol, TCP for ListenStream and UDP for ListenDatagram; every hostPort
+// uses the port's protocol and host IP.
 func hostPortClaimsForWorkload(owner string, spec *corev1.PodSpec, annotations map[string]string) []hostPortClaim {
 	var claims []hostPortClaim
 	entries, err := quadlet.ParseSocketActivation(annotations)
@@ -61,7 +62,7 @@ func hostPortClaimsForWorkload(owner string, spec *corev1.PodSpec, annotations m
 			claims = append(claims, hostPortClaim{
 				Port:  entry.Port,
 				Addr:  normalizeHostPortAddr(entry.Addr),
-				Proto: "TCP",
+				Proto: entry.Proto,
 				Owner: owner,
 				Kind:  "socket",
 			})

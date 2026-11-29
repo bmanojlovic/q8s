@@ -132,7 +132,7 @@ func (s *Server) deployPodSockets(pod *corev1.Pod, podName string) bool {
 	}
 	for _, unit := range socketUnitNames(files) {
 		if _, ok := changed[unit]; ok {
-			// The ListenStream= line changed: a plain start is a no-op on an
+			// The listen directive changed: a plain start is a no-op on an
 			// already active socket, so restart it to rebind.
 			if err := mgr.RestartUnit(unit); err != nil {
 				fmt.Printf("restart socket %s: %v\n", unit, err)

@@ -315,6 +315,20 @@ systemd then owns the sockets and passes them to Traefik, so Traefik needs no
 `hostPort` for those entrypoints. The entrypoints must still be named the
 same way in Traefik's static configuration.
 
+A listen address may end in `/udp` to create a datagram socket. Without a
+suffix the socket is TCP, so the example above is unchanged. For a UDP
+entrypoint such as an ICE listener:
+
+```yaml
+metadata:
+  annotations:
+    q8s.io/socket-activation: "ice=10000/udp"
+```
+
+UDP and TCP on the same port are separate claims: `turn=3478/udp` and
+`turntcp=3478` can be in one annotation, and a UDP socket does not collide
+with a TCP `hostPort` or `nodePort` on the same port.
+
 A socket port is exclusive on the host. q8s refuses (`409 Conflict`) a Pod,
 Deployment or Service whose socket port, `hostPort` or `nodePort` overlaps
 another object's socket port. Two claims overlap when they use the same port

@@ -22,23 +22,66 @@ func TestParseSocketActivation(t *testing.T) {
 			name:  "all addresses",
 			value: "web=80,websecure=443",
 			want: []quadlet.SocketEntry{
-				{Name: "web", Port: 80},
-				{Name: "websecure", Port: 443},
+				{Name: "web", Port: 80, Proto: "TCP"},
+				{Name: "websecure", Port: 443, Proto: "TCP"},
 			},
 		},
 		{
 			name:  "IPv4 address and whitespace",
 			value: " web=127.0.0.1:8080 , websecure=443 ",
 			want: []quadlet.SocketEntry{
-				{Name: "web", Addr: "127.0.0.1", Port: 8080},
-				{Name: "websecure", Port: 443},
+				{Name: "web", Addr: "127.0.0.1", Port: 8080, Proto: "TCP"},
+				{Name: "websecure", Port: 443, Proto: "TCP"},
 			},
 		},
 		{
 			name:  "IPv6 address",
 			value: "web=[::1]:8080",
 			want: []quadlet.SocketEntry{
-				{Name: "web", Addr: "::1", Port: 8080},
+				{Name: "web", Addr: "::1", Port: 8080, Proto: "TCP"},
+			},
+		},
+		{
+			name:  "UDP suffix",
+			value: "ice=10000/udp",
+			want: []quadlet.SocketEntry{
+				{Name: "ice", Port: 10000, Proto: "UDP"},
+			},
+		},
+		{
+			name:  "uppercase UDP suffix",
+			value: "ice=10000/UDP",
+			want: []quadlet.SocketEntry{
+				{Name: "ice", Port: 10000, Proto: "UDP"},
+			},
+		},
+		{
+			name:  "TCP suffix",
+			value: "web=80/tcp",
+			want: []quadlet.SocketEntry{
+				{Name: "web", Port: 80, Proto: "TCP"},
+			},
+		},
+		{
+			name:  "IPv4 with UDP suffix",
+			value: "turn=203.0.113.10:3478/udp",
+			want: []quadlet.SocketEntry{
+				{Name: "turn", Addr: "203.0.113.10", Port: 3478, Proto: "UDP"},
+			},
+		},
+		{
+			name:  "IPv6 with UDP suffix",
+			value: "dns=[2001:db8::1]:53/udp",
+			want: []quadlet.SocketEntry{
+				{Name: "dns", Addr: "2001:db8::1", Port: 53, Proto: "UDP"},
+			},
+		},
+		{
+			name:  "same port TCP and UDP",
+			value: "turn=3478/udp,turntcp=3478",
+			want: []quadlet.SocketEntry{
+				{Name: "turn", Port: 3478, Proto: "UDP"},
+				{Name: "turntcp", Port: 3478, Proto: "TCP"},
 			},
 		},
 		{name: "empty value", value: "", wantErr: true},
@@ -50,6 +93,11 @@ func TestParseSocketActivation(t *testing.T) {
 		{name: "name too long", value: longName + "=80", wantErr: true},
 		{name: "duplicate name", value: "web=80,web=81", wantErr: true},
 		{name: "duplicate listen", value: "a=80,b=80", wantErr: true},
+		{name: "duplicate UDP listen", value: "a=3478/udp,b=3478/udp", wantErr: true},
+		{name: "unsupported suffix", value: "web=80/sctp", wantErr: true},
+		{name: "empty suffix", value: "web=80/", wantErr: true},
+		{name: "bare slash", value: "web=/", wantErr: true},
+		{name: "suffix with extra slash", value: "web=80/udp/x", wantErr: true},
 		{name: "port zero", value: "web=0", wantErr: true},
 		{name: "port too high", value: "web=65536", wantErr: true},
 		{name: "port not a number", value: "web=http", wantErr: true},
@@ -101,6 +149,26 @@ func TestValidateSocketActivationRejectsHostPort(t *testing.T) {
 	}
 }
 
+func TestValidateSocketActivationComparesProtocol(t *testing.T) {
+	pod := simplePod("default", "sfu", "sfu:v1")
+	pod.Annotations = map[string]string{quadlet.AnnotationSocketActivation: "ice=10000/udp"}
+	pod.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 10000, HostPort: 10000, Protocol: corev1.ProtocolTCP}}
+	if err := quadlet.ValidateSocketActivation(pod); err != nil {
+		t.Fatalf("UDP socket against a TCP hostPort: %v", err)
+	}
+
+	// An unset hostPort protocol means TCP, as in Kubernetes.
+	pod.Spec.Containers[0].Ports[0].Protocol = ""
+	if err := quadlet.ValidateSocketActivation(pod); err != nil {
+		t.Fatalf("UDP socket against an unset hostPort protocol: %v", err)
+	}
+
+	pod.Spec.Containers[0].Ports[0].Protocol = corev1.ProtocolUDP
+	if err := quadlet.ValidateSocketActivation(pod); err == nil {
+		t.Fatal("expected error when a UDP socket port equals a UDP hostPort")
+	}
+}
+
 func TestSocketUnitsExactOutput(t *testing.T) {
 	files, err := quadlet.SocketUnits("ingress", "traefik", []quadlet.SocketEntry{
 		{Name: "web", Port: 80},
@@ -137,6 +205,40 @@ WantedBy=sockets.target
 		if got := string(files[filename]); !strings.Contains(got, want) {
 			t.Errorf("%s missing %q:\n%s", filename, want, got)
 		}
+	}
+}
+
+func TestSocketUnitsUDPExactOutput(t *testing.T) {
+	files, err := quadlet.SocketUnits("media", "sfu", []quadlet.SocketEntry{
+		{Name: "ice", Port: 10000, Proto: "UDP"},
+		{Name: "turn", Addr: "203.0.113.10", Port: 3478, Proto: "UDP"},
+	})
+	if err != nil {
+		t.Fatalf("SocketUnits: %v", err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("expected 2 files, got %d: %v", len(files), keys(files))
+	}
+
+	wantIce := `[Unit]
+Description=q8s socket ice for pod media/sfu
+X-Q8s-Namespace=media
+X-Q8s-Pod=sfu
+
+[Socket]
+ListenDatagram=10000
+FileDescriptorName=ice
+Service=media_sfu.service
+
+[Install]
+WantedBy=sockets.target
+`
+	if got := string(files["media_sfu_ice.socket"]); got != wantIce {
+		t.Errorf("ice socket unit = %q, want %q", got, wantIce)
+	}
+	wantTurn := "ListenDatagram=203.0.113.10:3478\n"
+	if got := string(files["media_sfu_turn.socket"]); !strings.Contains(got, wantTurn) {
+		t.Errorf("turn socket unit missing %q:\n%s", wantTurn, got)
 	}
 }
 
