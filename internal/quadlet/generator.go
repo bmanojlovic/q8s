@@ -350,7 +350,7 @@ func detectCgroupControllers() {
 // Service name straight to this container.
 // pvcMap maps PVC claim names to their full objects so that volume mounts
 // can inspect storageClassName and annotations. A nil map is safe and falls
-// back to the default (named volume with :Z).
+// back to the default (named volume with :z).
 //
 // This is the single-container shape q8s has always produced. A pod with
 // more than one container is rendered by PodUnits instead, which keeps the
@@ -483,7 +483,7 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 						}
 						b.WriteString(line)
 					} else {
-						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "Z", userNS)))
+						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 					}
 				case vol.ConfigMap != nil:
 					if err := validateRefName("configMap.name", vol.ConfigMap.Name); err != nil {
@@ -636,7 +636,7 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 						}
 						b.WriteString(line)
 					} else {
-						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "Z", userNS)))
+						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 					}
 				case vol.ConfigMap != nil:
 					if err := validateRefName("configMap.name", vol.ConfigMap.Name); err != nil {
@@ -835,13 +835,15 @@ func cronToCalendars(cron string) []string {
 
 // Storage class constants recognised by q8s.
 const (
-	// StorageClassStandard creates a podman named volume with exclusive
-	// SELinux relabelling (:Z). This is the default when no storageClassName
-	// is set.
+	// StorageClassStandard creates a podman named volume with shared
+	// SELinux relabelling (:z). This is the default when no storageClassName
+	// is set. As in Kubernetes, several pods on the node may mount the same
+	// claim; a private label (:Z) would let each new pod relabel the volume
+	// to its own MCS pair and lock the others out.
 	StorageClassStandard = "standard"
 
-	// StorageClassShared creates a podman named volume with shared
-	// SELinux relabelling (:z), allowing multiple containers to access it.
+	// StorageClassShared is kept for existing claims; it renders the same
+	// shared relabelling (:z) as StorageClassStandard.
 	StorageClassShared = "standard-shared"
 
 	// StorageClassHostPath bind-mounts a host directory into the container.
@@ -1144,13 +1146,13 @@ func volumeOptions(readOnly bool, relabel string, userNS bool) string {
 
 // pvcVolumeDirective returns the Volume= value for a PVC-backed volume mount.
 // It inspects the PVC's storageClassName and annotations to decide between a
-// named-volume reference (with :Z or :z) and a hostpath bind mount, and adds
+// named-volume reference (always :z) and a hostpath bind mount, and adds
 // the ro option when readOnly is set.
 func pvcVolumeDirective(ns string, pvc *corev1.PersistentVolumeClaim, mountPath string, readOnly, userNS bool) (string, error) {
 	class := pvcStorageClass(pvc)
 	switch class {
 	case StorageClassStandard:
-		return fmt.Sprintf("Volume=%s.volume:%s%s\n", effectivePVCFileBase(pvc), mountPath, volumeOptions(readOnly, "Z", userNS)), nil
+		return fmt.Sprintf("Volume=%s.volume:%s%s\n", effectivePVCFileBase(pvc), mountPath, volumeOptions(readOnly, "z", userNS)), nil
 	case StorageClassShared:
 		return fmt.Sprintf("Volume=%s.volume:%s%s\n", effectivePVCFileBase(pvc), mountPath, volumeOptions(readOnly, "z", userNS)), nil
 	case StorageClassHostPath:

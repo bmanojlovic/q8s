@@ -56,7 +56,7 @@ func TestLegacyPVCKeepsItsVolumeName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Container: %v", err)
 	}
-	if want := "Volume=team-data.volume:/data:Z\n"; !strings.Contains(string(rendered), want) {
+	if want := "Volume=team-data.volume:/data:z\n"; !strings.Contains(string(rendered), want) {
 		t.Fatalf("legacy claim rendered a different mount:\n%s\nwant %q", rendered, want)
 	}
 
@@ -71,7 +71,7 @@ func TestLegacyPVCKeepsItsVolumeName(t *testing.T) {
 	if member := string(files["team_app_sidecar.container"]); strings.Contains(member, "Volume=") {
 		t.Fatalf("sidecar without the mount got a volume line:\n%s", member)
 	}
-	if main := string(files["team_app_app.container"]); !strings.Contains(main, "Volume=team-data.volume:/data:Z") {
+	if main := string(files["team_app_app.container"]); !strings.Contains(main, "Volume=team-data.volume:/data:z") {
 		t.Fatalf("multi-container pod lost the legacy mount:\n%s", main)
 	}
 }

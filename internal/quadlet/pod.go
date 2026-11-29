@@ -487,8 +487,8 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 					}
 					b.WriteString(line)
 				} else {
-					// PVC not found in map - fall back to named volume with :Z
-					b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "Z", userNS)))
+					// PVC not found in map - fall back to named volume with :z
+					b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 				}
 			case vol.ConfigMap != nil:
 				if err := validateRefName("configMap.name", vol.ConfigMap.Name); err != nil {

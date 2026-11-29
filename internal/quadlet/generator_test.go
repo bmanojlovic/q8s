@@ -198,8 +198,8 @@ func TestContainerPVCVolume(t *testing.T) {
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}
 	out := mustContainer(t, pod, "")
 
-	// Without a PVC map the fallback adds :Z (SELinux exclusive relabel).
-	assertContains(t, out, "Volume=default_my-pvc.volume:/data:Z")
+	// Without a PVC map the fallback adds :z (SELinux shared relabel).
+	assertContains(t, out, "Volume=default_my-pvc.volume:/data:z")
 }
 
 func TestContainerConfigMapVolume(t *testing.T) {
@@ -1151,7 +1151,7 @@ func TestJobContainerReadOnlyPVC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("JobContainer: %v", err)
 	}
-	assertContains(t, string(b), "Volume=ns_my-pvc.volume:/data:ro,Z")
+	assertContains(t, string(b), "Volume=ns_my-pvc.volume:/data:ro,z")
 }
 
 func TestJobContainerNoContainersError(t *testing.T) {
@@ -1469,7 +1469,7 @@ func TestContainerPVCStandardClass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Container: %v", err)
 	}
-	assertContains(t, string(b), "Volume=default_my-pvc.volume:/data:Z")
+	assertContains(t, string(b), "Volume=default_my-pvc.volume:/data:z")
 }
 
 func TestContainerPVCSharedClass(t *testing.T) {
@@ -1580,8 +1580,8 @@ func TestContainerPVCVolumeSourceReadOnly(t *testing.T) {
 		readOnly bool
 		want     string
 	}{
-		{"read-only", true, "Volume=default_my-pvc.volume:/data:ro,Z"},
-		{"read-write", false, "Volume=default_my-pvc.volume:/data:Z"},
+		{"read-only", true, "Volume=default_my-pvc.volume:/data:ro,z"},
+		{"read-write", false, "Volume=default_my-pvc.volume:/data:z"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := simplePod("default", "app", "myimage")
@@ -1613,7 +1613,7 @@ func TestContainerPVCFallbackReadOnly(t *testing.T) {
 	}}
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: "/data"}}
 	out := mustContainer(t, pod, "")
-	assertContains(t, out, "Volume=default_my-pvc.volume:/data:ro,Z")
+	assertContains(t, out, "Volume=default_my-pvc.volume:/data:ro,z")
 }
 
 func TestContainerPVCUnknownClassReadOnly(t *testing.T) {
@@ -1730,7 +1730,7 @@ func TestContainerPVCHostpathMissingAnnotation(t *testing.T) {
 }
 
 func TestContainerPVCDefaultClassWhenNil(t *testing.T) {
-	// StorageClassName nil → treated as "standard" → :Z
+	// StorageClassName nil → treated as "standard" → :z
 	pvcMap := map[string]*corev1.PersistentVolumeClaim{
 		"my-pvc": {
 			ObjectMeta: metav1.ObjectMeta{Name: "my-pvc", Namespace: "default"},
@@ -1746,7 +1746,7 @@ func TestContainerPVCDefaultClassWhenNil(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Container: %v", err)
 	}
-	assertContains(t, string(b), "Volume=default_my-pvc.volume:/data:Z")
+	assertContains(t, string(b), "Volume=default_my-pvc.volume:/data:z")
 }
 
 // --- Network ---

@@ -144,8 +144,8 @@ reference rewrite.
 
 | Class | Volume type | SELinux | Use case |
 |---|---|---|---|
-| `standard` (default) | Podman named volume | `:Z` (exclusive) | Single-pod volumes |
-| `standard-shared` | Podman named volume | `:z` (shared) | Multiple pods sharing a volume |
+| `standard` (default) | Podman named volume | `:z` (shared) | Volumes for one or more pods |
+| `standard-shared` | Podman named volume | `:z` (shared) | Same as `standard`, kept for existing claims |
 | `hostpath` | Bind mount from host | `:Z` (exclusive) | Pre-existing host directories |
 
 PVCs bind immediately at creation (`status.phase: Bound`) — the backing

@@ -187,11 +187,13 @@ PVCs can specify a `storageClassName` to control how volumes are mounted:
 
 | storageClassName | Quadlet Volume= | SELinux |
 |---|---|---|
-| `standard` (default) | `ns_name.volume:/mount:Z` | Exclusive relabel |
+| `standard` (default) | `ns_name.volume:/mount:z` | Shared relabel |
 | `standard-shared` | `ns_name.volume:/mount:z` | Shared relabel |
 | `hostpath` | `/host/path:/mount:Z` | Exclusive relabel |
 
 The `hostpath` class reads the host directory from the `q8s.io/host-path` annotation on the PVC. No `.volume` file is generated for hostpath PVCs. An optional `q8s.io/selinux-label` annotation selects the relabel mode for the host directory: `private` (default) emits `:Z`, `shared` emits `:z`, and any other value is rejected.
+
+Named volumes use the shared label so that several pods can mount one claim, as Kubernetes allows for a ReadWriteOnce claim on one node. With the private label each pod that started relabelled the volume to its own SELinux categories, and the pods already running could no longer open files on it. A pod created before this change keeps `:Z` until its unit is rendered again, for example by `kubectl rollout restart`.
 
 Deleting a `standard` or `standard-shared` PVC (or its namespace) stops the generated volume unit first and then removes only its `.volume` quadlet file. The Podman volume `{namespace}_{name}` and its data are kept, because q8s never deletes PVC data automatically. A claim created before this release keeps its old `{namespace}-{name}` volume name and `.volume` file, which `spec.volumeName` records. A single PVC delete leaves the volume unit running while a stored Pod, Deployment, Job or CronJob still mounts the claim, since the container unit depends on the volume unit. Remove the volume by hand when the data is no longer needed: `podman volume rm <spec.volumeName>`. `q8s doctor` reports such a leftover as `data of deleted PVC` and prints that command. A `hostpath` claim has no Podman volume; deleting it only removes the claim and stops no unit.
 
