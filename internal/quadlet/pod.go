@@ -3,7 +3,6 @@ package quadlet
 import (
 	"fmt"
 	"net"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -495,19 +494,18 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 				if err := validateRefName("configMap.name", vol.ConfigMap.Name); err != nil {
 					return err
 				}
-				if r.configDir != "" {
-					cmPath := fmt.Sprintf("%s/%s/%s", r.configDir, pod.Namespace, vol.ConfigMap.Name)
-					b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", cmPath, vm.MountPath, volumeOptions(true, "z", userNS)))
+				if err := validateProjectedVolumeName(&vol); err != nil {
+					return err
 				}
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.podName, &vol, vm.MountPath, userNS)
 			case vol.Secret != nil:
 				if err := validateRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 					return err
 				}
-				if r.configDir != "" {
-					secretDir := filepath.Join(filepath.Dir(r.configDir), "secrets")
-					secPath := filepath.Join(secretDir, pod.Namespace, vol.Secret.SecretName)
-					b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", secPath, vm.MountPath, volumeOptions(true, "z", userNS)))
+				if err := validateProjectedVolumeName(&vol); err != nil {
+					return err
 				}
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.podName, &vol, vm.MountPath, userNS)
 			default:
 				if err := validateRefName("volume.name", vol.Name); err != nil {
 					return err

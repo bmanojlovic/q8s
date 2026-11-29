@@ -601,6 +601,9 @@ func cmdServe() {
 	// after their source secrets/configmaps are restored, so quadlet
 	// ExecStart --env-file targets exist. Before sd_notify(READY). tic-1507.
 	srv.RestoreEnvFiles()
+	// Projected Secret/ConfigMap volume directories live below the tmpfs
+	// runtime directory too, so rebuild them before READY.
+	srv.RestoreProjectedVolumes()
 	ensureNamespaceNetworks(d.quadletDir, mgr, st)
 	srv.ReconcileQuadlets()
 	srv.StartPodsWaitingForClaims()
@@ -677,14 +680,38 @@ func restoreSecretFiles(secretDir string, st *store.Store) {
 	if secretDir == "" {
 		return
 	}
+	// The base and namespace directories stay 0700: only the per-object
+	// directory below them is traversable by a non-root container user.
+	if err := os.MkdirAll(secretDir, 0700); err != nil {
+		fmt.Printf("restore secrets: mkdir %s: %v\n", secretDir, err)
+		return
+	}
+	if err := os.Chmod(secretDir, 0700); err != nil {
+		fmt.Printf("restore secrets: chmod %s: %v\n", secretDir, err)
+	}
 	for _, sec := range st.AllSecrets() {
-		dir := secretDir + "/" + sec.Namespace + "/" + sec.Name
-		if err := os.MkdirAll(dir, 0700); err != nil {
+		nsDir := filepath.Join(secretDir, sec.Namespace)
+		if err := os.MkdirAll(nsDir, 0700); err != nil {
 			fmt.Printf("restore secret %s/%s: mkdir: %v\n", sec.Namespace, sec.Name, err)
 			continue
 		}
+		if err := os.Chmod(nsDir, 0700); err != nil {
+			fmt.Printf("restore secret %s/%s: chmod namespace dir: %v\n", sec.Namespace, sec.Name, err)
+		}
+		dir := filepath.Join(nsDir, sec.Name)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			fmt.Printf("restore secret %s/%s: mkdir: %v\n", sec.Namespace, sec.Name, err)
+			continue
+		}
+		// MkdirAll does not fix an existing directory left 0700 by an older
+		// q8s, so set the mode explicitly.
+		if err := os.Chmod(dir, 0755); err != nil {
+			fmt.Printf("restore secret %s/%s: chmod: %v\n", sec.Namespace, sec.Name, err)
+		}
 		for key, val := range sec.Data {
-			if err := fsutil.WriteFileAtomic(dir+"/"+key, val, 0600); err != nil {
+			// WriteFileAtomic rewrites the file even when its content is
+			// unchanged, which is what updates the file mode on restore.
+			if err := fsutil.WriteFileAtomic(filepath.Join(dir, key), val, 0644); err != nil {
 				fmt.Printf("restore secret %s/%s key %s: %v\n", sec.Namespace, sec.Name, key, err)
 			}
 		}

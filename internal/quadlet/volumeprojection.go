@@ -1,0 +1,202 @@
+package quadlet
+
+import (
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+)
+
+// defaultProjectedVolumeMode is the file mode Kubernetes applies to a Secret
+// or ConfigMap volume when neither items[].mode nor defaultMode says
+// otherwise. It is also the mode that lets a volume keep the shared object
+// directory (API default 420).
+const defaultProjectedVolumeMode os.FileMode = 0644
+
+// ProjectedVolumeItem is one file a projected per-workload volume writes.
+type ProjectedVolumeItem struct {
+	// Key is the Secret or ConfigMap data key.
+	Key string
+	// Path is the relative path below the projected directory.
+	Path string
+	// Mode is the file mode: the item mode, else defaultMode, else 0644.
+	Mode os.FileMode
+}
+
+// volumeProjectionSource returns the items and defaultMode of a Secret or
+// ConfigMap volume source. ok is false for every other volume type.
+func volumeProjectionSource(vol *corev1.Volume) (items []corev1.KeyToPath, defaultMode *int32, ok bool) {
+	if vol == nil {
+		return nil, nil, false
+	}
+	switch {
+	case vol.Secret != nil:
+		return vol.Secret.Items, vol.Secret.DefaultMode, true
+	case vol.ConfigMap != nil:
+		return vol.ConfigMap.Items, vol.ConfigMap.DefaultMode, true
+	default:
+		return nil, nil, false
+	}
+}
+
+// volumeProjectedMode returns the effective mode of a projected volume: its
+// defaultMode, else 0644.
+func volumeProjectedMode(vol *corev1.Volume) os.FileMode {
+	_, defaultMode, _ := volumeProjectionSource(vol)
+	if defaultMode != nil {
+		return os.FileMode(*defaultMode) & 0777
+	}
+	return defaultProjectedVolumeMode
+}
+
+// VolumeUsesProjection reports whether a Secret or ConfigMap volume needs its
+// own projected directory: it lists items, or its effective defaultMode is
+// not 0644, or an item carries a mode. A plain volume keeps the shared
+// per-object directory so existing Volume= lines and mounted pods do not
+// change.
+func VolumeUsesProjection(vol *corev1.Volume) bool {
+	items, defaultMode, ok := volumeProjectionSource(vol)
+	if !ok {
+		return false
+	}
+	if len(items) > 0 {
+		return true
+	}
+	if defaultMode != nil && os.FileMode(*defaultMode)&0777 != defaultProjectedVolumeMode {
+		return true
+	}
+	return false
+}
+
+// VolumeHostDir returns the host directory a Secret or ConfigMap volume is
+// bind-mounted from, and whether that directory is the projected per-workload
+// one. It is the single place that decides shared versus projected, so the
+// pod, Job and CronJob renderers and the server that writes the files agree.
+//
+// The shared directory keeps its historic path:
+//
+//	<configDir>/<namespace>/<object>
+//	<secretDir>/<namespace>/<object>
+//
+// A projected volume lives at:
+//
+//	<base>/<namespace>/_vol/<workload>/<volume name>
+//
+// where base is configDir for ConfigMaps and the sibling secrets directory
+// for Secrets, and workload is the generated pod/instance/job/cronjob name
+// the rendered unit belongs to.
+func VolumeHostDir(configDir, namespace, workload string, vol *corev1.Volume) (string, bool) {
+	_, _, ok := volumeProjectionSource(vol)
+	if !ok || configDir == "" {
+		return "", false
+	}
+	base := configDir
+	name := ""
+	if vol.Secret != nil {
+		base = filepath.Join(filepath.Dir(configDir), "secrets")
+		name = vol.Secret.SecretName
+	} else {
+		name = vol.ConfigMap.Name
+	}
+	if name == "" {
+		return "", false
+	}
+	if !VolumeUsesProjection(vol) || workload == "" {
+		if vol.Secret == nil {
+			// Keep the historic ConfigMap rendering byte-identical, including
+			// any trailing slash in configDir.
+			return fmt.Sprintf("%s/%s/%s", base, namespace, name), false
+		}
+		return filepath.Join(base, namespace, name), false
+	}
+	// namespace, workload and the volume name are path elements: refuse
+	// anything that is not a plain label rather than build a path that
+	// could leave the workload's directory.
+	if validateRefName("namespace", namespace) != nil || !safePathElement(workload) || validateRefName("volume.name", vol.Name) != nil {
+		return "", false
+	}
+	return filepath.Join(base, namespace, "_vol", workload, vol.Name), true
+}
+
+// ProjectedVolumeDefaultMode returns the effective file mode of a projected
+// volume: its defaultMode, else 0644.
+func ProjectedVolumeDefaultMode(vol *corev1.Volume) os.FileMode {
+	return volumeProjectedMode(vol)
+}
+
+// ProjectedVolumeItems returns the files a projected volume materializes, in
+// item order. The caller must only use it when VolumeUsesProjection is true;
+// the result is empty otherwise.
+func ProjectedVolumeItems(vol *corev1.Volume) []ProjectedVolumeItem {
+	items, _, ok := volumeProjectionSource(vol)
+	if !ok {
+		return nil
+	}
+	mode := volumeProjectedMode(vol)
+	out := make([]ProjectedVolumeItem, 0, len(items))
+	for _, item := range items {
+		itemMode := mode
+		if item.Mode != nil {
+			itemMode = os.FileMode(*item.Mode) & 0777
+		}
+		out = append(out, ProjectedVolumeItem{Key: item.Key, Path: item.Path, Mode: itemMode})
+	}
+	return out
+}
+
+// ProjectedVolumeItemPath validates an items[].path and returns its cleaned
+// relative form. Kubernetes rejects an empty or absolute path and any path
+// that escapes the volume directory; the writer refuses them too, because a
+// stored object can predate admission validation.
+func ProjectedVolumeItemPath(value string) (string, error) {
+	if value == "" {
+		return "", fmt.Errorf("items[].path must not be empty")
+	}
+	if filepath.IsAbs(value) || strings.HasPrefix(value, "/") {
+		return "", fmt.Errorf("items[].path %q must be relative", value)
+	}
+	for _, part := range strings.Split(value, "/") {
+		if part == ".." {
+			return "", fmt.Errorf("items[].path %q must not contain a .. element", value)
+		}
+	}
+	cleaned := path.Clean(value)
+	if cleaned == "." || cleaned == "" || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("items[].path %q is invalid", value)
+	}
+	return cleaned, nil
+}
+
+// writeVolumeSourceLine emits the bind mount for a Secret or ConfigMap
+// volume. Shared volumes keep their historic directory; projected volumes
+// point at the per-workload directory. Both come from VolumeHostDir.
+func writeVolumeSourceLine(b *strings.Builder, configDir, namespace, workload string, vol *corev1.Volume, mountPath string, userNS bool) {
+	dir, _ := VolumeHostDir(configDir, namespace, workload, vol)
+	if dir == "" {
+		return
+	}
+	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", dir, mountPath, volumeOptions(true, "z", userNS)))
+}
+
+// safePathElementRE matches a generated workload name (it may carry the "_"
+// and "__job" parts of the generated names): one path element, never "." or
+// "..", no separator.
+var safePathElementRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+func safePathElement(value string) bool {
+	return len(value) <= 253 && safePathElementRE.MatchString(value) && !strings.Contains(value, "..")
+}
+
+// validateProjectedVolumeName refuses a Secret or ConfigMap volume whose name
+// cannot be a path element of its projected directory. The renderers call it
+// so such a volume fails the render instead of silently losing its mount.
+func validateProjectedVolumeName(vol *corev1.Volume) error {
+	if !VolumeUsesProjection(vol) {
+		return nil
+	}
+	return validateRefName("volume.name", vol.Name)
+}

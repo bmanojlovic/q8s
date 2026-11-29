@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -490,19 +489,18 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 					if err := validateRefName("configMap.name", vol.ConfigMap.Name); err != nil {
 						return nil, err
 					}
-					if configDir != "" {
-						cmPath := fmt.Sprintf("%s/%s/%s", configDir, ns, vol.ConfigMap.Name)
-						b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", cmPath, vm.MountPath, volumeOptions(true, "z", userNS)))
+					if err := validateProjectedVolumeName(&vol); err != nil {
+						return nil, err
 					}
+					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, userNS)
 				case vol.Secret != nil:
 					if err := validateRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 						return nil, err
 					}
-					if configDir != "" {
-						secretDir := filepath.Join(filepath.Dir(configDir), "secrets")
-						secPath := filepath.Join(secretDir, ns, vol.Secret.SecretName)
-						b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", secPath, vm.MountPath, volumeOptions(true, "z", userNS)))
+					if err := validateProjectedVolumeName(&vol); err != nil {
+						return nil, err
 					}
+					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, userNS)
 				default:
 					if err := validateRefName("volume.name", vol.Name); err != nil {
 						return nil, err
@@ -644,19 +642,18 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 					if err := validateRefName("configMap.name", vol.ConfigMap.Name); err != nil {
 						return nil, err
 					}
-					if configDir != "" {
-						cmPath := fmt.Sprintf("%s/%s/%s", configDir, ns, vol.ConfigMap.Name)
-						b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", cmPath, vm.MountPath, volumeOptions(true, "z", userNS)))
+					if err := validateProjectedVolumeName(&vol); err != nil {
+						return nil, err
 					}
+					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, userNS)
 				case vol.Secret != nil:
 					if err := validateRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 						return nil, err
 					}
-					if configDir != "" {
-						secretDir := filepath.Join(filepath.Dir(configDir), "secrets")
-						secPath := filepath.Join(secretDir, ns, vol.Secret.SecretName)
-						b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", secPath, vm.MountPath, volumeOptions(true, "z", userNS)))
+					if err := validateProjectedVolumeName(&vol); err != nil {
+						return nil, err
 					}
+					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, userNS)
 				default:
 					if err := validateRefName("volume.name", vol.Name); err != nil {
 						return nil, err

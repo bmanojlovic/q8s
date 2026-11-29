@@ -158,11 +158,48 @@ func validateVolumes(spec *corev1.PodSpec) error {
 		return nil
 	}
 	for i, vol := range spec.Volumes {
+		// The volume name becomes a host path element (emptyDir volumes and
+		// projected Secret/ConfigMap directories), so it must be a safe label
+		// as in Kubernetes: "../x" would otherwise write outside the
+		// workload's own directory.
+		if err := validateName(fmt.Sprintf("spec.volumes[%d].name", i), vol.Name); err != nil {
+			return err
+		}
 		typ := volumeSourceType(vol)
 		switch typ {
 		case "persistentVolumeClaim", "configMap", "secret", "emptyDir":
 		default:
 			return fmt.Errorf("spec.volumes[%d]: Unsupported value: %s: q8s supports persistentVolumeClaim, configMap, secret and emptyDir volumes", i, typ)
+		}
+		switch {
+		case vol.Secret != nil:
+			if err := validateVolumeProjection(fmt.Sprintf("spec.volumes[%d].secret", i), vol.Secret.DefaultMode, vol.Secret.Items); err != nil {
+				return err
+			}
+		case vol.ConfigMap != nil:
+			if err := validateVolumeProjection(fmt.Sprintf("spec.volumes[%d].configMap", i), vol.ConfigMap.DefaultMode, vol.ConfigMap.Items); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validateVolumeProjection rejects items and modes that cannot be materialized
+// as files below a projected per-workload directory. Kubernetes rejects the
+// same shapes. The generator and the file writer would otherwise refuse them
+// later, after the object was already accepted.
+func validateVolumeProjection(field string, defaultMode *int32, items []corev1.KeyToPath) error {
+	if defaultMode != nil && (*defaultMode < 0 || *defaultMode > 0777) {
+		return fmt.Errorf("%s.defaultMode: Invalid value: %d: must be between 0 and 0777", field, *defaultMode)
+	}
+	for j, item := range items {
+		itemField := fmt.Sprintf("%s.items[%d]", field, j)
+		if _, err := quadlet.ProjectedVolumeItemPath(item.Path); err != nil {
+			return fmt.Errorf("%s.path: Invalid value: %q: %v", itemField, item.Path, err)
+		}
+		if item.Mode != nil && (*item.Mode < 0 || *item.Mode > 0777) {
+			return fmt.Errorf("%s.mode: Invalid value: %d: must be between 0 and 0777", itemField, *item.Mode)
 		}
 	}
 	return nil

@@ -1917,6 +1917,7 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 			return
 		}
 		s.writeConfigMapFiles(created)
+		s.refreshProjectedVolumes("ConfigMap", created.Namespace, created.Name)
 		// Release the ConfigMap lock before refreshing CronJobs: objlock.go
 		// orders CronJob before ConfigMap, so the refresh must not run under
 		// this lock. The shared Namespace lock is still held.
@@ -1960,6 +1961,7 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 			return
 		}
 		s.writeConfigMapFiles(updated)
+		s.refreshProjectedVolumes("ConfigMap", updated.Namespace, updated.Name)
 		// See the POST branch: unlock before the CronJob refresh.
 		s.unlockAndRefreshCronJobs(unlock, ns, "", updated.Name)
 		encode(w, updated, http.StatusOK)
@@ -2031,6 +2033,7 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 			return
 		}
 		s.writeConfigMapFiles(updated)
+		s.refreshProjectedVolumes("ConfigMap", updated.Namespace, updated.Name)
 		// See the POST branch: unlock before the CronJob refresh.
 		s.unlockAndRefreshCronJobs(unlock, ns, "", updated.Name)
 		encode(w, updated, http.StatusOK)
@@ -2125,6 +2128,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 			return
 		}
 		s.writeSecretFiles(created)
+		s.refreshProjectedVolumes("Secret", created.Namespace, created.Name)
 		// Release the Secret lock before refreshing CronJobs: objlock.go
 		// orders CronJob before Secret, so the refresh must not run under
 		// this lock. The shared Namespace lock is still held.
@@ -2203,6 +2207,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		}
 		s.removeStaleSecretFiles(updated)
 		s.writeSecretFiles(updated)
+		s.refreshProjectedVolumes("Secret", updated.Namespace, updated.Name)
 		// See the POST branch: unlock before the CronJob refresh.
 		s.unlockAndRefreshCronJobs(unlock, ns, updated.Name, "")
 		encode(w, updated, http.StatusOK)
@@ -4873,6 +4878,7 @@ func (s *Server) disableUnit(name string) error {
 
 func (s *Server) removePodQuadlet(pod *corev1.Pod) {
 	s.removeEnvFile(pod.Namespace, pod.Name)
+	s.removeProjectedVolumes(pod.Namespace, pod.Name)
 	if s.config.QuadletDir == "" {
 		return
 	}
@@ -5130,6 +5136,7 @@ func (s *Server) stopJobUnit(job *batchv1.Job) {
 
 func (s *Server) removeJobQuadlet(job *batchv1.Job) {
 	s.removeEnvFile(job.Namespace, quadlet.JobEnvBaseName(job.Name))
+	s.removeProjectedVolumes(job.Namespace, quadlet.JobEnvBaseName(job.Name))
 	if s.config.QuadletDir == "" {
 		return
 	}
@@ -5239,6 +5246,7 @@ func (s *Server) setCronTimerEnabled(cj *batchv1.CronJob) {
 
 func (s *Server) removeCronJobQuadlets(cj *batchv1.CronJob) {
 	s.removeEnvFile(cj.Namespace, quadlet.CronJobEnvBaseName(cj.Name))
+	s.removeProjectedVolumes(cj.Namespace, quadlet.CronJobEnvBaseName(cj.Name))
 	quadletDir := s.config.QuadletDir
 	if quadletDir == "" {
 		return
@@ -5782,6 +5790,7 @@ func (s *Server) removeDeploymentQuadlets(dep *appsv1.Deployment) {
 		instanceName := quadlet.DeploymentInstanceName(dep.Name, i)
 		s.removePodSockets(dep.Namespace, instanceName)
 		s.removeEnvFile(dep.Namespace, instanceName)
+		s.removeProjectedVolumes(dep.Namespace, instanceName)
 		if s.config.QuadletDir == "" {
 			continue
 		}
@@ -5806,6 +5815,7 @@ func (s *Server) scaleDeployment(dep *appsv1.Deployment, oldR, newR int32) {
 		s.stopPodByName(dep.Namespace, instanceName, dep.Spec.Template.Spec.Containers)
 		s.removePodSockets(dep.Namespace, instanceName)
 		s.removeEnvFile(dep.Namespace, instanceName)
+		s.removeProjectedVolumes(dep.Namespace, instanceName)
 		s.reloadAfterRemove(podQuadletPaths(s.config.QuadletDir, dep.Namespace, instanceName, dep.Spec.Template.Spec.Containers)...)
 		// Remove the store pod immediately too. The reconcile loop would
 		// eventually prune it once the container disappears, but until then
@@ -6050,7 +6060,7 @@ func (s *Server) writeConfigMapFiles(cm *corev1.ConfigMap) {
 		return
 	}
 	dir := filepath.Join(s.config.ConfigDir, cm.Namespace, cm.Name)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := ensureDir(dir, 0755); err != nil {
 		fmt.Printf("configmap dir %s: %v\n", dir, err)
 		return
 	}
@@ -6114,14 +6124,18 @@ func (s *Server) writeSecretFiles(sec *corev1.Secret) {
 		return
 	}
 	dir := filepath.Join(secretDir, sec.Namespace, sec.Name)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := ensureSecretParents(secretDir, sec.Namespace); err != nil {
+		fmt.Printf("secret dir %s/%s: %v\n", sec.Namespace, sec.Name, err)
+		return
+	}
+	if err := ensureDir(dir, 0755); err != nil {
 		fmt.Printf("secret dir %s: %v\n", dir, err)
 		return
 	}
 	// Data is the single source of truth — StringData is folded into it by
 	// normalizeSecret before the object is ever stored.
 	for k, v := range sec.Data {
-		if err := fsutil.WriteFileAtomic(filepath.Join(dir, k), v, 0600); err != nil {
+		if err := fsutil.WriteFileAtomic(filepath.Join(dir, k), v, 0644); err != nil {
 			fmt.Printf("write secret %s/%s/%s: %v\n", sec.Namespace, sec.Name, k, err)
 		}
 	}
@@ -6185,6 +6199,7 @@ func (s *Server) resolveEnvFrom(pod *corev1.Pod) (*corev1.Pod, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	s.writeWorkloadProjectedVolumes(pod.Namespace, pod.Name, &copied.Spec)
 	return copied, envFile, nil
 }
 
@@ -6199,6 +6214,7 @@ func (s *Server) resolvedJobEnv(job *batchv1.Job) (*batchv1.Job, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
+	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), &resolved.Spec.Template.Spec)
 	return resolved, envFile, nil
 }
 
@@ -6213,6 +6229,7 @@ func (s *Server) resolvedCronJobEnv(cj *batchv1.CronJob) (*batchv1.CronJob, stri
 	if err != nil {
 		return nil, "", err
 	}
+	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), &resolved.Spec.JobTemplate.Spec.Template.Spec)
 	return resolved, envFile, nil
 }
 

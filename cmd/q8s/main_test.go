@@ -239,6 +239,52 @@ func TestRestoreSecretFilesWritesContent(t *testing.T) {
 	}
 }
 
+// TestRestoreSecretFilesSetsModesEvenWhenUnchanged proves a restart fixes the
+// directory and file modes of a Secret written by an older q8s, even when the
+// content is already correct.
+func TestRestoreSecretFilesSetsModesEvenWhenUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	st := store.New()
+	if _, err := st.CreateSecret(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "creds", Namespace: "default"},
+		Data:       map[string][]byte{"user": []byte("alice")},
+	}); err != nil {
+		t.Fatalf("CreateSecret: %v", err)
+	}
+
+	nsDir := filepath.Join(dir, "default")
+	objDir := filepath.Join(nsDir, "creds")
+	if err := os.MkdirAll(objDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(nsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(objDir, "user"), []byte("alice"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	restoreSecretFiles(dir, st)
+
+	for path, want := range map[string]os.FileMode{
+		dir:                           0700,
+		nsDir:                         0700,
+		objDir:                        0755,
+		filepath.Join(objDir, "user"): 0644,
+	} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("%s mode = %o, want %o", path, got, want)
+		}
+	}
+}
+
 // TestRestoreLegacySecretSelfHealsOnLoad is the tic-c627 end-to-end check: a
 // secret persisted before the tic-b31a fix keeps its content only in
 // stringData. A bare restart (store.Load -> restoreSecretFiles) must write
