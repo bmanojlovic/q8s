@@ -9,78 +9,38 @@ import (
 // envLine renders one systemd Environment= line. Values are left unquoted
 // when that is safe, so existing units keep byte-identical output (and their
 // template hash stays the same); a value containing whitespace, a double
-// quote, a backslash or a percent sign is emitted as one double-quoted word
-// with the characters systemd would otherwise interpret escaped. A control
-// character cannot be represented in a one-line unit directive, so it is an
-// error that names the variable.
+// quote, a backslash, a percent sign or a dollar sign is emitted as one
+// double-quoted word with the characters systemd would otherwise interpret
+// escaped. A control character (a newline in a multi-line value, for example)
+// is written as a C escape inside the quotes, so it stays on one unit line
+// and reaches the container unchanged; only NUL, which no unit value can
+// carry, is an error.
 func envLine(name, value string) (string, error) {
-	return unitAssignmentLine("Environment", name, value, false)
+	return unitAssignmentLine("Environment", name, value)
 }
 
 // unitAssignmentLine renders one "Directive=name=value" unit-file line
 // shared by Environment= and Annotation=. Unquoted values keep the historic
 // Environment= output byte-identical; whitespace, a double quote, a
-// backslash or a percent sign forces one double-quoted word with those
-// characters escaped.
-//
-// escapeControls selects the annotation rules: control characters are legal
-// in a Kubernetes annotation value, so they force quoting and are written as
-// C escapes inside the quotes. With escapeControls false (Environment=) a
-// control character stays an error naming the variable, as before.
-func unitAssignmentLine(directive, name, value string, escapeControls bool) (string, error) {
-	if !escapeControls {
-		for _, r := range value {
-			if r < 0x20 || r == 0x7f {
-				return "", fmt.Errorf("environment variable %q value must not contain control characters (found %q)", name, r)
-			}
-		}
+// backslash, a percent sign, a dollar sign or a control character forces one
+// double-quoted word with those characters escaped (see escapeQuotedWord).
+// The value is otherwise free-form: a newline becomes \n rather than an
+// error, while NUL is rejected because it cannot be represented at all.
+func unitAssignmentLine(directive, name, value string) (string, error) {
+	if strings.IndexByte(value, 0) >= 0 {
+		return "", fmt.Errorf("%s %s value must not contain a NUL byte", directive, name)
 	}
 
 	needsQuoting := strings.IndexFunc(value, func(r rune) bool {
-		if escapeControls && (r < 0x20 || r == 0x7f) {
+		if r < 0x20 || r == 0x7f {
 			return true
 		}
-		return unicode.IsSpace(r) || r == '"' || r == '\\' || r == '%'
+		return unicode.IsSpace(r) || r == '"' || r == '\\' || r == '%' || r == '$'
 	}) >= 0
 	if !needsQuoting {
 		return fmt.Sprintf("%s=%s=%s\n", directive, name, value), nil
 	}
-
-	var b strings.Builder
-	b.WriteString(directive)
-	b.WriteString(`="`)
-	b.WriteString(name)
-	b.WriteByte('=')
-	for _, r := range value {
-		// systemd expands %-specifiers in unit files, so a literal percent
-		// must be doubled; backslashes and quotes are C-escaped inside the
-		// double quotes.
-		switch {
-		case r == '"' || r == '\\':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case r == '%':
-			b.WriteByte('%')
-			b.WriteRune(r)
-		case escapeControls && (r < 0x20 || r == 0x7f):
-			// A control character would end or split the directive line if
-			// written raw, so keep it inside the quotes as a C escape.
-			switch r {
-			case '\n':
-				b.WriteString(`\n`)
-			case '\t':
-				b.WriteString(`\t`)
-			case '\r':
-				b.WriteString(`\r`)
-			default:
-				fmt.Fprintf(&b, `\x%02x`, r)
-			}
-		default:
-			b.WriteRune(r)
-		}
-	}
-	b.WriteString("\"\n")
-	return b.String(), nil
+	return fmt.Sprintf("%s=\"%s=%s\"\n", directive, name, escapeQuotedWord(value, true)), nil
 }
 
 // EnvLine is the exported form of envLine, for other systemd unit-file

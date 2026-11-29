@@ -1,6 +1,7 @@
 package quadlet
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -30,6 +31,17 @@ func TestEnvLine(t *testing.T) {
 			want:    `Environment="MIXED=a b\\c\"d%%e"` + "\n",
 		},
 		{name: "equals in value", varName: "ARGS", value: "a=b c=d", want: `Environment="ARGS=a=b c=d"` + "\n"},
+		{name: "dollar", varName: "HOME_VAR", value: "$HOME", want: `Environment="HOME_VAR=$$HOME"` + "\n"},
+		{name: "dollar braces", varName: "BRACED", value: "${X}", want: `Environment="BRACED=$${X}"` + "\n"},
+		{name: "newline", varName: "MULTI", value: "one\ntwo", want: `Environment="MULTI=one\ntwo"` + "\n"},
+		{name: "cr and tab", varName: "ODD", value: "a\rb\tc", want: `Environment="ODD=a\rb\tc"` + "\n"},
+		{name: "other control", varName: "CTRL", value: "a\x01b\x7fc", want: `Environment="CTRL=a\x01b\x7fc"` + "\n"},
+		{
+			name:    "PEM-like block",
+			varName: "TLS_KEY",
+			value:   "-----BEGIN KEY-----\nMIIB\n-----END KEY-----",
+			want:    `Environment="TLS_KEY=-----BEGIN KEY-----\nMIIB\n-----END KEY-----"` + "\n",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -44,29 +56,16 @@ func TestEnvLine(t *testing.T) {
 	}
 }
 
-func TestEnvLineRejectsControlCharacters(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		value string
-	}{
-		{name: "newline", value: "one\ntwo"},
-		{name: "carriage return", value: "one\rtwo"},
-		{name: "tab", value: "one\ttwo"},
-		{name: "NUL", value: "one\x00two"},
-		{name: "DEL", value: "one\x7ftwo"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := envLine("BAD_VAR", tc.value)
-			if err == nil {
-				t.Fatal("expected an error for a control character in the value")
-			}
-			if !strings.Contains(err.Error(), "BAD_VAR") {
-				t.Errorf("error %q should name the variable", err)
-			}
-			if !strings.Contains(err.Error(), "control character") {
-				t.Errorf("error %q should mention control characters", err)
-			}
-		})
+func TestEnvLineRejectsNUL(t *testing.T) {
+	_, err := envLine("BAD_VAR", "one\x00two")
+	if err == nil {
+		t.Fatal("expected an error for a NUL byte in the value")
+	}
+	if !strings.Contains(err.Error(), "BAD_VAR") {
+		t.Errorf("error %q should name the variable", err)
+	}
+	if !strings.Contains(err.Error(), "NUL") {
+		t.Errorf("error %q should mention the NUL byte", err)
 	}
 }
 
@@ -87,6 +86,13 @@ func TestEnvLineRoundTrip(t *testing.T) {
 		`\`,
 		`"`,
 		`%`,
+		"$HOME",
+		"${X}",
+		"one\ntwo",
+		"a\rb\tc",
+		"a\x01b\x7fc",
+		"-----BEGIN KEY-----\nMIIB\n-----END KEY-----",
+		"100% and $var",
 	} {
 		line, err := envLine("VAR", value)
 		if err != nil {
@@ -129,7 +135,33 @@ func parseSystemdEnvLine(t *testing.T, line string) (string, string) {
 			if i >= len(rest) {
 				t.Fatalf("dangling backslash in %q", line)
 			}
-			cur.WriteByte(rest[i])
+			switch rest[i] {
+			case 'n':
+				cur.WriteByte('\n')
+			case 'r':
+				cur.WriteByte('\r')
+			case 't':
+				cur.WriteByte('\t')
+			case 'x':
+				if i+2 >= len(rest) {
+					t.Fatalf("short \\x escape in %q", line)
+				}
+				v, err := strconv.ParseUint(rest[i+1:i+3], 16, 8)
+				if err != nil {
+					t.Fatalf("bad \\x escape in %q: %v", line, err)
+				}
+				cur.WriteByte(byte(v))
+				i += 2
+			default:
+				cur.WriteByte(rest[i])
+			}
+			hasToken = true
+		case c == '$':
+			if i+1 >= len(rest) || rest[i+1] != '$' {
+				t.Fatalf("single $ variable reference in %q", line)
+			}
+			cur.WriteByte('$')
+			i++
 			hasToken = true
 		case c == '%':
 			if i+1 >= len(rest) || rest[i+1] != '%' {

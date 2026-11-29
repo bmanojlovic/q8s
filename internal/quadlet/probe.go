@@ -113,12 +113,16 @@ func probeHealthCmd(c corev1.Container, p *corev1.Probe, kind string) (string, e
 // 5.4 and 6 both store the array exactly as ["CMD", <command...>]. A
 // one-element command is the exception: podman runs it through /bin/sh
 // (CMD-SHELL), so such an image needs a shell.
+//
+// The command is passed verbatim, newlines included; only NUL is rejected,
+// because no argv string can carry it. healthCmdLine doubles '$' and '%' so
+// systemd expands neither on the host.
 func execProbeHealthCmd(kind string, exec *corev1.ExecAction) (string, error) {
 	if len(exec.Command) == 0 {
 		return "", fmt.Errorf("%s: exec probe has an empty command", kind)
 	}
 	for _, part := range exec.Command {
-		if err := noControlChars(kind+" command", part); err != nil {
+		if err := noNULBytes(kind+" command", part); err != nil {
 			return "", err
 		}
 	}

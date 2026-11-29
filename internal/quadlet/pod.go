@@ -627,7 +627,7 @@ func writeTemplateAnnotations(b *strings.Builder, pod *corev1.Pod) error {
 		if err := validateAnnotationKey(k); err != nil {
 			return err
 		}
-		line, err := unitAssignmentLine("Annotation", k, pod.Annotations[k], true)
+		line, err := unitAssignmentLine("Annotation", k, pod.Annotations[k])
 		if err != nil {
 			return err
 		}

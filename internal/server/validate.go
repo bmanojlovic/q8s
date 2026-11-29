@@ -613,6 +613,9 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec) error {
 	if err := validateVolumes(spec); err != nil {
 		return err
 	}
+	if err := validatePodExecStrings(kind, spec); err != nil {
+		return err
+	}
 	return validatePodProbes(kind, spec)
 }
 
@@ -649,6 +652,26 @@ func validatePodProbes(kind string, spec *corev1.PodSpec) error {
 	for i := range spec.Containers {
 		c := spec.Containers[i]
 		if err := quadlet.ValidateProbes(c); err != nil {
+			return fmt.Errorf("%s: container %q: %w", kind, c.Name, err)
+		}
+	}
+	return nil
+}
+
+// validatePodExecStrings rejects a NUL byte in a container's free-form exec
+// strings: command and args elements, literal env values and exec probe
+// commands. It reuses quadlet.ValidateCommandArgsEnv, the same rule the
+// generator applies, so a NUL fails with 422 at the API instead of being
+// stored and then failing to render. Called by validatePodSpecShape, so every
+// kind (Pod, Deployment, Job, CronJob) gets it on create, update and patch.
+// Newlines and every other character are legal there and passed verbatim.
+func validatePodExecStrings(kind string, spec *corev1.PodSpec) error {
+	if spec == nil {
+		return nil
+	}
+	for i := range spec.Containers {
+		c := spec.Containers[i]
+		if err := quadlet.ValidateCommandArgsEnv(c); err != nil {
 			return fmt.Errorf("%s: container %q: %w", kind, c.Name, err)
 		}
 	}

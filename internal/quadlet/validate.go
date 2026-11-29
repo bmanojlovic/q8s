@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -110,14 +111,71 @@ func validatePath(kind, value string) error {
 	return nil
 }
 
-// noControlChars rejects newlines, carriage returns, and NUL bytes — the
-// characters that let a value break out of a single "Key=Value" line.
-// Used for fields (command/arg elements, env values) that are otherwise
-// meant to be free-form.
+// noControlChars rejects newlines, carriage returns, and NUL bytes - the
+// characters that let a value break out of a single "Key=Value" line. It is
+// for fields that must stay on one line and are not free-form argv or env
+// values: paths, header values, labels and generated health check commands.
+// Free-form argv and env values use noNULBytes and are escaped instead.
 func noControlChars(kind, value string) error {
 	for _, r := range value {
 		if r == '\n' || r == '\r' || r == 0 {
 			return fmt.Errorf("%s must not contain control characters", kind)
+		}
+	}
+	return nil
+}
+
+// noNULBytes rejects a NUL byte, the one byte q8s cannot pass to a container
+// at all: an argv string, a systemd unit value and an EnvironmentFile value
+// all end at it, and JSON would encode it as a value podman cannot carry.
+// Every other character, newlines included, is legal in command, args, env
+// values and exec probe commands and is escaped by the renderer, so it
+// reaches the container verbatim.
+func noNULBytes(kind, value string) error {
+	if strings.IndexByte(value, 0) >= 0 {
+		return fmt.Errorf("%s must not contain a NUL byte", kind)
+	}
+	return nil
+}
+
+// ValidateCommandArgsEnv rejects a NUL byte in any free-form exec string of a
+// container: command and args elements, literal env values and exec probe
+// commands. The API calls it from validatePodSpecShape (through
+// internal/server), the same way validatePodProbes reuses ValidateProbes, so
+// a Pod, Deployment, Job or CronJob with a NUL is refused with 422 instead of
+// being stored and then failing to render. Everything else in these fields is
+// passed through to the container verbatim, newlines included.
+func ValidateCommandArgsEnv(c corev1.Container) error {
+	for _, part := range c.Command {
+		if err := noNULBytes("command", part); err != nil {
+			return err
+		}
+	}
+	for _, part := range c.Args {
+		if err := noNULBytes("args", part); err != nil {
+			return err
+		}
+	}
+	for _, env := range c.Env {
+		if err := noNULBytes("env "+env.Name, env.Value); err != nil {
+			return err
+		}
+	}
+	for _, item := range []struct {
+		kind  string
+		probe *corev1.Probe
+	}{
+		{"livenessProbe", c.LivenessProbe},
+		{"readinessProbe", c.ReadinessProbe},
+		{"startupProbe", c.StartupProbe},
+	} {
+		if item.probe == nil || item.probe.Exec == nil {
+			continue
+		}
+		for _, part := range item.probe.Exec.Command {
+			if err := noNULBytes(item.kind+" command", part); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

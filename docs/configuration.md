@@ -163,6 +163,17 @@ the entrypoint is overridden. With only `args`, the image ENTRYPOINT stays.
 With neither, the image defaults are unchanged. A container that sets
 `command` renders differently from v0.8.x and restarts once on upgrade.
 
+`command`, `args` and `env[].value` are passed to the container exactly as
+written, newlines included, so a multi-line `sh -c` script is a normal
+manifest. `$(VAR)` references are not expanded; the container sees that text
+literally. The only character q8s refuses in these fields is a NUL byte
+(422), because no unit file, argv array or environment file can carry it.
+
+A value taken from a Secret through `env[].valueFrom.secretKeyRef` or
+`envFrom` is the exception: it goes through podman's `--env-file`, which reads
+one line per variable, so a Secret value with a newline is refused when the
+pod is rendered.
+
 Pod labels become `Label=` lines after the labels q8s sets. A label key under
 `io.kubernetes.`, `io.podman.`, `io.containers.`, `PODMAN_` or `q8s.io/`, or
 the key `app.kubernetes.io/managed-by`, is rejected with 422.

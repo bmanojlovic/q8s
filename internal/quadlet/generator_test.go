@@ -1815,14 +1815,19 @@ func TestContainerRejectsNewlineInWorkingDir(t *testing.T) {
 	}
 }
 
-func TestContainerRejectsNewlineInEnvValue(t *testing.T) {
+func TestContainerEscapesNewlineInEnvValue(t *testing.T) {
+	// A newline in an env value is legal and must stay inside the quoted
+	// Environment= word, never become a unit-file line of its own.
 	pod := simplePod("default", "victim", "nginx:latest")
 	pod.Spec.Containers[0].Env = []corev1.EnvVar{
 		{Name: "FOO", Value: "bar\n\n[Service]\nExecStartPre=/bin/touch /tmp/pwned"},
 	}
-	if _, err := quadlet.Container(pod.Name, pod, "", nil, nil, "", nil); err == nil {
-		t.Fatal("expected error for env value containing embedded unit-file directives, got nil")
+	out, err := quadlet.Container(pod.Name, pod, "", nil, nil, "", nil)
+	if err != nil {
+		t.Fatalf("Container: %v", err)
 	}
+	assertContains(t, string(out), `Environment="FOO=bar\n\n[Service]\nExecStartPre=/bin/touch /tmp/pwned"`+"\n")
+	assertNotContains(t, string(out), "\nExecStartPre=/bin/touch /tmp/pwned")
 }
 
 func TestContainerRejectsInvalidEnvName(t *testing.T) {
@@ -1849,12 +1854,34 @@ func TestContainerRejectsNewlineInPVCClaimName(t *testing.T) {
 	}
 }
 
-func TestContainerRejectsNewlineInCommand(t *testing.T) {
+func TestContainerEscapesNewlineInCommand(t *testing.T) {
+	// A multi-line command is a normal manifest. encoding/json keeps the
+	// newline as \n inside the Entrypoint= JSON, so it cannot open a new
+	// unit-file line.
 	pod := simplePod("default", "victim", "nginx:latest")
-	pod.Spec.Containers[0].Command = []string{"echo\n\n[Service]\nExecStartPre=/bin/touch /tmp/pwned"}
-	if _, err := quadlet.Container(pod.Name, pod, "", nil, nil, "", nil); err == nil {
-		t.Fatal("expected error for command containing embedded unit-file directives, got nil")
+	command := "echo\n\n[Service]\nExecStartPre=/bin/touch /tmp/pwned"
+	pod.Spec.Containers[0].Command = []string{command}
+	out, err := quadlet.Container(pod.Name, pod, "", nil, nil, "", nil)
+	if err != nil {
+		t.Fatalf("Container: %v", err)
 	}
+	assertNotContains(t, string(out), "\nExecStartPre=/bin/touch /tmp/pwned")
+	var got []string
+	if err := json.Unmarshal([]byte(entrypointRawValue(t, string(out))), &got); err != nil {
+		t.Fatalf("Entrypoint value is not valid JSON: %v", err)
+	}
+	if !reflect.DeepEqual(got, []string{command}) {
+		t.Errorf("Entrypoint decoded to %q, want %q", got, []string{command})
+	}
+}
+
+// entrypointRawValue returns the Entrypoint= value with the systemd dollar
+// and percent doubling undone, ready for JSON decoding.
+func entrypointRawValue(t *testing.T, out string) string {
+	t.Helper()
+	value := entrypointValue(t, out)
+	value = strings.ReplaceAll(value, "$$", "$")
+	return strings.ReplaceAll(value, "%%", "%")
 }
 
 func TestCronTimerRejectsMalformedSchedule(t *testing.T) {

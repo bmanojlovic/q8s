@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -1195,14 +1196,18 @@ func Network(name string) ([]byte, error) {
 // written as Exec=. When only args are set the image ENTRYPOINT stays and the
 // output is byte-identical to what q8s rendered before command was honored
 // separately. Containers that set neither keep emitting nothing, as before.
+//
+// command and args are passed to the container verbatim, newlines included: a
+// multi-line sh -c script is a normal manifest. Only NUL is rejected, because
+// no argv string can carry it.
 func writeCommandAndArgs(b *strings.Builder, c corev1.Container) error {
 	for _, part := range c.Command {
-		if err := noControlChars("command", part); err != nil {
+		if err := noNULBytes("command", part); err != nil {
 			return err
 		}
 	}
 	for _, part := range c.Args {
-		if err := noControlChars("args", part); err != nil {
+		if err := noNULBytes("args", part); err != nil {
 			return err
 		}
 	}
@@ -1232,9 +1237,11 @@ func writeCommandAndArgs(b *strings.Builder, c corev1.Container) error {
 
 // jsonArgv encodes args as a JSON array without HTML escaping, which keeps
 // "&&" and friends readable in the generated unit. The result is still valid
-// JSON that quadlet or podman decodes back into the exact argv. Callers have
-// already rejected control characters, so the encoded value cannot contain a
-// raw newline that would break the unit line.
+// JSON that quadlet or podman decodes back into the exact argv. encoding/json
+// escapes control characters, backslashes and quotes, so the encoded value
+// stays on one unit line: a newline in an argument survives as the two-byte
+// JSON escape \n. NUL is the one byte callers reject beforehand, since no
+// argv string can carry it.
 func jsonArgv(kind string, args []string) (string, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -1245,30 +1252,90 @@ func jsonArgv(kind string, args []string) (string, error) {
 	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
-// escapeUnitSpecifiers doubles literal percent signs so systemd does not
-// expand them as specifiers in the ExecStart quadlet generates from
-// Entrypoint=. Only the JSON Entrypoint= value needs it: Exec= keeps the
-// historic shellJoin output so containers that set only args render
-// byte-identically, and changing their percent handling would restart them.
+// escapeUnitSpecifiers doubles the characters systemd would otherwise expand
+// in the ExecStart quadlet generates from the JSON Entrypoint= value: '$'
+// starts a variable reference and '%' a specifier. Doubling makes systemd
+// leave them as one literal character. Exec= goes through shellJoin, which
+// does the same for the quoted words it writes, and healthCmdLine does it for
+// the JSON health commands.
 func escapeUnitSpecifiers(value string) string {
+	value = strings.ReplaceAll(value, "$", "$$")
 	return strings.ReplaceAll(value, "%", "%%")
 }
 
 // shellJoin joins command parts for use in Exec= directives.
-// Parts containing spaces or special characters are quoted.
+//
+// Each part is one ExecStart word. A part with nothing systemd interprets is
+// written as-is, byte-identically to what q8s emitted before, so existing
+// units keep their template hash. A part containing whitespace, a control
+// character, a quote, a backslash, '$', '%', a backtick or '!' is written as
+// one double-quoted word. quadlet C-unescapes such a word and re-escapes it
+// for ExecStart, so escapeQuotedWord writes the C escapes and doubles '$' and
+// '%'; systemd then sees the original bytes as one argument.
 func shellJoin(parts []string) string {
 	var out strings.Builder
 	for i, p := range parts {
 		if i > 0 {
 			out.WriteByte(' ')
 		}
-		if strings.ContainsAny(p, " \t\n\"'\\$`!") {
-			out.WriteByte('"')
-			out.WriteString(strings.ReplaceAll(p, `"`, `\"`))
-			out.WriteByte('"')
-		} else {
+		if !execPartNeedsQuoting(p) {
 			out.WriteString(p)
+			continue
 		}
+		out.WriteByte('"')
+		out.WriteString(escapeQuotedWord(p, true))
+		out.WriteByte('"')
 	}
 	return out.String()
+}
+
+// execPartNeedsQuoting reports whether one Exec= part has to be written as a
+// double-quoted word. Whitespace would split it into several arguments, a
+// control character would end the unit line, and the remaining characters are
+// the ones systemd (or quadlet's Exec= parser) treats specially.
+func execPartNeedsQuoting(part string) bool {
+	return strings.IndexFunc(part, func(r rune) bool {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return true
+		}
+		return strings.ContainsRune("\"'\\$%`!", r)
+	}) >= 0
+}
+
+// escapeQuotedWord escapes value for one double-quoted unit-file word. Quadlet
+// reads a double-quoted Exec= word or Environment= value with C unescaping,
+// then re-escapes it for ExecStart, so this is what keeps the value on one
+// unit line and unchanged once systemd has parsed it:
+//
+//   - backslash and double quote are C-escaped (\\ and \");
+//   - newline, carriage return and tab become \n, \r and \t and any other
+//     control character becomes \xHH;
+//   - with escapeSpecifiers, '$' and '%' are doubled so systemd expands
+//     neither a variable nor a specifier (they collapse back to one character).
+func escapeQuotedWord(value string, escapeSpecifiers bool) string {
+	var b strings.Builder
+	for _, r := range value {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case escapeSpecifiers && (r == '$' || r == '%'):
+			b.WriteRune(r)
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+			switch r {
+			case '\n':
+				b.WriteString(`\n`)
+			case '\t':
+				b.WriteString(`\t`)
+			case '\r':
+				b.WriteString(`\r`)
+			default:
+				fmt.Fprintf(&b, `\x%02x`, r)
+			}
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

@@ -258,6 +258,17 @@ func TestDeploymentTemplateAnnotations(t *testing.T) {
 		assertContains(t, string(out), "Annotation=keep=v")
 	})
 
+	t.Run("dollar is doubled", func(t *testing.T) {
+		// systemd would expand $HOME / ${X} in the ExecStart quadlet builds
+		// from Annotation=, so a literal dollar is written as $$.
+		pod := deploymentOwnedPod(map[string]string{"ref": "$HOME ${X}"})
+		out, err := quadlet.Container("app-0", pod, "", nil, nil, "", nil)
+		if err != nil {
+			t.Fatalf("Container: %v", err)
+		}
+		assertContains(t, string(out), `Annotation="ref=$$HOME $${X}"`+"\n")
+	})
+
 	t.Run("control characters are escaped", func(t *testing.T) {
 		pod := deploymentOwnedPod(map[string]string{
 			"multi": "line1\nline2\ttab",
