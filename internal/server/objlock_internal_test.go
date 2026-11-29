@@ -480,6 +480,11 @@ func TestNamespaceDeleteRacingPodCreateLeavesNoUnit(t *testing.T) {
 
 	key := objectLockKey("Namespace", "", "team")
 	releaseBody := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseBody) }) }
+	// A failed wait below must not leave the create blocked in its body:
+	// the test server's Close would then wait for it forever.
+	t.Cleanup(release)
 	started := make(chan struct{})
 	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/namespaces/team/pods", &gatedReader{started: started, release: releaseBody, data: objectLockPodBodyInNamespace("late", "team")})
 	if err != nil {
@@ -511,7 +516,7 @@ func TestNamespaceDeleteRacingPodCreateLeavesNoUnit(t *testing.T) {
 	}()
 	waitForObjectLockRefs(t, srv, key, 2)
 
-	close(releaseBody)
+	release()
 	create := <-createResult
 	if create.err != nil {
 		t.Fatalf("pod create: %v", create.err)
@@ -581,7 +586,9 @@ type objectLockResult struct {
 
 func waitForObjectLockRefs(t *testing.T, srv *Server, key string, want int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	// Generous: emulated CI runners (arm64 under qemu) can take seconds to
+	// get a request as far as the lock.
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if srv.objLocks.refs(key) >= want {
 			return
