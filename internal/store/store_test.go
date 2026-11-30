@@ -1559,3 +1559,72 @@ func TestLastStateSurvivesTheNextRun(t *testing.T) {
 		t.Fatalf("lastState started=%v finished=%v, want started %v and a finish time", last.StartedAt, last.FinishedAt, run1)
 	}
 }
+
+func TestUpdatePodContainerPhasesInitContainers(t *testing.T) {
+	st := newStore(t)
+	_, err := st.CreatePod(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
+			InitContainers: []corev1.Container{
+				{Name: "first", Image: "busybox:1.36"},
+				{Name: "second", Image: "busybox:1.36"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+
+	st.UpdatePodContainerPhases("default", "demo", corev1.PodPending,
+		map[string]store.ContainerSyncState{"demo-app": {Phase: corev1.PodPending}},
+		map[string]store.ContainerSyncState{
+			"first":  {Phase: corev1.PodSucceeded, Seen: true, StartedAt: time.Now()},
+			"second": {Phase: corev1.PodRunning, Seen: true, StartedAt: time.Now()},
+		})
+	got, err := st.GetPod("default", "demo")
+	if err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	if len(got.Status.InitContainerStatuses) != 2 {
+		t.Fatalf("initContainerStatuses = %d, want 2", len(got.Status.InitContainerStatuses))
+	}
+	if got.Status.InitContainerStatuses[0].Name != "first" || got.Status.InitContainerStatuses[1].Name != "second" {
+		t.Fatalf("init statuses not in spec order: %+v", got.Status.InitContainerStatuses)
+	}
+	if got.Status.InitContainerStatuses[0].State.Terminated == nil ||
+		got.Status.InitContainerStatuses[0].State.Terminated.ExitCode != 0 {
+		t.Errorf("first init status = %+v, want terminated exit 0", got.Status.InitContainerStatuses[0].State)
+	}
+	if got.Status.InitContainerStatuses[1].State.Running == nil {
+		t.Errorf("second init status = %+v, want running", got.Status.InitContainerStatuses[1].State)
+	}
+	if conditionTrue(got, corev1.PodInitialized) {
+		t.Error("Initialized must stay False while an init container has not completed")
+	}
+
+	st.UpdatePodContainerPhases("default", "demo", corev1.PodRunning,
+		map[string]store.ContainerSyncState{"demo-app": {Phase: corev1.PodRunning, Seen: true}},
+		map[string]store.ContainerSyncState{
+			"first":  {Phase: corev1.PodSucceeded, Seen: true},
+			"second": {Phase: corev1.PodSucceeded, Seen: true},
+		})
+	got, _ = st.GetPod("default", "demo")
+	if !conditionTrue(got, corev1.PodInitialized) {
+		t.Error("Initialized must be True once every plain init container completed")
+	}
+	for _, cs := range got.Status.InitContainerStatuses {
+		if !cs.Ready {
+			t.Errorf("init container %s Ready = false after completion", cs.Name)
+		}
+	}
+}
+
+func conditionTrue(pod *corev1.Pod, kind corev1.PodConditionType) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == kind {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}

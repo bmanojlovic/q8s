@@ -50,6 +50,36 @@ func LastUsableIPv4(cidr string) (string, error) {
 	return last.String(), nil
 }
 
+// IsPodShape reports whether a pod spec renders as a Podman pod: more than
+// one app container, or any init container. A pod with init containers always
+// needs the .pod shape, even with a single app container, so the init units
+// can order before the app container service.
+func IsPodShape(spec *corev1.PodSpec) bool {
+	if spec == nil {
+		return false
+	}
+	return len(spec.Containers) > 1 || len(spec.InitContainers) > 0
+}
+
+// IsNativeSidecar reports whether an init container is a Kubernetes native
+// sidecar. It is started in spec order like an init container, but a native
+// sidecar keeps running for the pod's lifetime and is restarted when it
+// exits.
+func IsNativeSidecar(c corev1.Container) bool {
+	return c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways
+}
+
+// AllContainers returns the pod's init containers in spec order followed by
+// its app containers.
+func AllContainers(spec *corev1.PodSpec) []corev1.Container {
+	if spec == nil {
+		return nil
+	}
+	containers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Containers))
+	containers = append(containers, spec.InitContainers...)
+	return append(containers, spec.Containers...)
+}
+
 // containerRender carries everything needed to render one .container unit.
 // The same helper serves both shapes: a standalone single-container pod
 // (standalone=true, no Pod= reference, network and published ports on the
@@ -69,14 +99,31 @@ type containerRender struct {
 	envFile        string
 	standalone     bool
 	workload       WorkloadMount
+	// oneshot marks a plain init container: the unit runs to completion and
+	// the next init or app container starts from its active(RemainAfterExit)
+	// state. nativeSidecar marks an init container with restartPolicy Always:
+	// it renders like an app container and keeps running.
+	oneshot       bool
+	nativeSidecar bool
+	// requires is the last plain init container service before this unit;
+	// it must have completed before this unit starts. wants lists the native
+	// sidecar services before this unit: they must have started, but their
+	// restarts must not restart this unit, so they are Wants=, not Requires=.
+	// startAfter lists the services a plain init container starts once it
+	// has completed (see writeInitOrdering).
+	requires   string
+	wants      []string
+	startAfter []string
 }
 
-// PodUnits renders the quadlet files for a multi-container pod: one
-// <ns>_<pod>.pod holding the pod-level settings and one
-// <ns>_<pod>_<container>.container per spec container. The returned map is
-// keyed by filename (the caller writes each file into the quadlet dir).
-// Single-container pods must keep using Container, whose output is
-// byte-identical to q8s before pods existed.
+// PodUnits renders the quadlet files for a Podman pod: one <ns>_<pod>.pod
+// holding the pod-level settings and one <ns>_<pod>_<container>.container per
+// spec container. A pod with any init container uses this shape too, even with
+// a single app container, because the init units must order before the app
+// container service. The returned map is keyed by filename (the caller writes
+// each file into the quadlet dir). Pods without init containers and a single
+// app container must keep using Container, whose output is byte-identical to
+// q8s before pods existed.
 func PodUnits(name string, pod *corev1.Pod, configDir string, serviceAliases []string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, networks []NetworkAttachment, workload ...WorkloadMount) (map[string][]byte, error) {
 	if err := validateRefName("pod name", name); err != nil {
 		return nil, err
@@ -102,6 +149,55 @@ func PodUnits(name string, pod *corev1.Pod, configDir string, serviceAliases []s
 	files := map[string][]byte{
 		podFile: withTemplateHash(podContent),
 	}
+	// Init containers render first, in spec order. Each plain init unit
+	// Requires the one before it, and the app containers Require the last
+	// init service, so systemd reproduces the one-at-a-time init sequence.
+	lastInit := ""
+	var sidecars []string
+	var allServices []string
+	for _, c := range AllContainers(&pod.Spec) {
+		allServices = append(allServices, names.Host(names.KindPodContainerService, pod.Namespace, name, c.Name))
+	}
+	for i, c := range pod.Spec.InitContainers {
+		if err := validateRefName("container name", c.Name); err != nil {
+			return nil, err
+		}
+		filename := names.Host(names.KindPodContainerFile, pod.Namespace, name, c.Name)
+		if _, exists := files[filename]; exists {
+			return nil, fmt.Errorf("pod %s/%s has duplicate container name %q", pod.Namespace, name, c.Name)
+		}
+		sidecar := IsNativeSidecar(c)
+		content, err := renderContainer(containerRender{
+			pod:            pod,
+			container:      c,
+			containerName:  podContainerName(pod.Namespace, name, c.Name),
+			podUnit:        podFile,
+			containerLabel: c.Name,
+			podName:        name,
+			configDir:      configDir,
+			serviceAliases: serviceAliases,
+			networks:       networks,
+			pvcMap:         pvcMap,
+			envFile:        envFile,
+			standalone:     false,
+			workload:       workloadMount,
+			oneshot:        !sidecar,
+			nativeSidecar:  sidecar,
+			requires:       lastInit,
+			wants:          append([]string(nil), sidecars...),
+			startAfter:     allServices[i+1:],
+		})
+		if err != nil {
+			return nil, err
+		}
+		files[filename] = withTemplateHash(content)
+		if sidecar {
+			sidecars = append(sidecars, allServices[i])
+		} else {
+			lastInit = allServices[i]
+		}
+	}
+
 	for _, c := range pod.Spec.Containers {
 		if err := validateRefName("container name", c.Name); err != nil {
 			return nil, err
@@ -124,6 +220,8 @@ func PodUnits(name string, pod *corev1.Pod, configDir string, serviceAliases []s
 			envFile:        envFile,
 			standalone:     false,
 			workload:       workloadMount,
+			requires:       lastInit,
+			wants:          sidecars,
 		})
 		if err != nil {
 			return nil, err
@@ -142,6 +240,13 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 	b.WriteString("[Pod]\n")
 	podName := podBaseName(pod.Namespace, name)
 	b.WriteString(fmt.Sprintf("PodName=%s\n", podName))
+	// Quadlet pods stop when their last container exits. An init container
+	// is the only container of the pod until it finishes, so with the
+	// default a failed init stopped the pod before systemd could retry it,
+	// and a successful one could stop it before the app container started.
+	if len(pod.Spec.InitContainers) > 0 {
+		b.WriteString("ExitPolicy=continue\n")
+	}
 
 	// The pod owns the user namespace, not its member containers: podman
 	// rejects UserNS= on a container that joins a pod, and members inherit
@@ -169,7 +274,7 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 	}
 
 	// Every container's hostPort is a pod-level publish.
-	for _, c := range pod.Spec.Containers {
+	for _, c := range AllContainers(&pod.Spec) {
 		writePublishPorts(&b, c.Ports)
 	}
 
@@ -363,7 +468,14 @@ func renderContainer(r containerRender) ([]byte, error) {
 		return nil, err
 	}
 
-	if err := writeHealthCheck(&b, c); err != nil {
+	if r.oneshot {
+		// A plain init container runs once to completion; Kubernetes rejects
+		// probes there, and a podman health check would need the container
+		// to stay alive.
+		if c.LivenessProbe != nil || c.ReadinessProbe != nil || c.StartupProbe != nil {
+			return nil, fmt.Errorf("container %q: probes are not supported on init containers", c.Name)
+		}
+	} else if err := writeHealthCheck(&b, c); err != nil {
 		return nil, err
 	}
 
@@ -376,6 +488,8 @@ func renderContainer(r containerRender) ([]byte, error) {
 	// work - a missing unit here is a harmless no-op. See tic-1507.
 	b.WriteString("Wants=q8s-api.service\n")
 	b.WriteString("After=q8s-api.service\n")
+
+	writeInitOrdering(&b, r)
 
 	// Socket activation: the pod's .socket units hand it listening fds via
 	// LISTEN_FDS. Podman only passes those through when the socket unit is
@@ -400,8 +514,31 @@ func renderContainer(r containerRender) ([]byte, error) {
 	// defaulting - but that normalization happens at the API boundary
 	// (handler POST/PATCH); the generator treats empty defensively the same
 	// way.
-	switch pod.Spec.RestartPolicy {
-	case corev1.RestartPolicyNever:
+	switch {
+	case r.oneshot:
+		// Oneshot is systemd's run-to-completion service type. Quadlet drops
+		// the -d and --sdnotify flags for it by itself. RemainAfterExit keeps
+		// the unit active so the next init or app service can order after it.
+		b.WriteString("\n[Service]\n")
+		b.WriteString("Type=oneshot\n")
+		b.WriteString("RemainAfterExit=yes\n")
+		writeInitStartPost(&b, r.startAfter)
+		if pod.Spec.RestartPolicy == corev1.RestartPolicyNever {
+			b.WriteString("Restart=no\n")
+		} else {
+			b.WriteString("Restart=on-failure\n")
+		}
+		b.WriteString("RestartSec=5\n")
+	case r.nativeSidecar:
+		// A native sidecar is an init container that keeps running: render it
+		// like an app container with Restart=always, regardless of the pod's
+		// restartPolicy.
+		b.WriteString("StartLimitBurst=5\n")
+		b.WriteString("StartLimitIntervalSec=60\n")
+		b.WriteString("\n[Service]\n")
+		b.WriteString("Restart=always\n")
+		b.WriteString("RestartSec=5\n")
+	case pod.Spec.RestartPolicy == corev1.RestartPolicyNever:
 		b.WriteString("\n[Service]\n")
 		b.WriteString("Restart=no\n")
 	default: // Always, OnFailure, empty (API defaulting) - restart
@@ -531,7 +668,7 @@ func podShmSize(pod *corev1.Pod) (size int64, found bool) {
 		if vol.EmptyDir == nil || vol.EmptyDir.Medium != corev1.StorageMediumMemory {
 			continue
 		}
-		for _, c := range pod.Spec.Containers {
+		for _, c := range AllContainers(&pod.Spec) {
 			for _, vm := range c.VolumeMounts {
 				if vm.Name != vol.Name || vm.MountPath != "/dev/shm" {
 					continue
@@ -632,4 +769,40 @@ func writeTemplateAnnotations(b *strings.Builder, pod *corev1.Pod) error {
 		b.WriteString(line)
 	}
 	return nil
+}
+
+// writeInitOrdering emits the [Unit] lines that order a pod member after the
+// init containers before it. Init containers run one at a time before the app
+// containers:
+//   - Requires= plus After= on the last plain init container, so this unit
+//     does not start until it has completed, and not at all if it failed.
+//   - Wants= plus After= on every native sidecar before it: this unit waits
+//     until the sidecar has started. Requires= would be wrong here, because
+//     systemd also restarts the dependents of a Requires= unit when that
+//     unit restarts itself, and in Kubernetes a sidecar restart does not
+//     restart the app containers.
+func writeInitOrdering(b *strings.Builder, r containerRender) {
+	if r.requires != "" {
+		b.WriteString(fmt.Sprintf("Requires=%s\n", r.requires))
+		b.WriteString(fmt.Sprintf("After=%s\n", r.requires))
+	}
+	for _, unit := range r.wants {
+		b.WriteString(fmt.Sprintf("Wants=%s\n", unit))
+		b.WriteString(fmt.Sprintf("After=%s\n", unit))
+	}
+}
+
+// writeInitStartPost makes a completed plain init container start the pod
+// members after it. When an init container fails, the start jobs of the
+// units that Require it fail too and systemd does not queue them again after
+// its Restart=on-failure retry succeeds, so without this the app containers
+// would stay down although init finished. When the first attempt succeeds
+// the start jobs are already queued and this is a no-op. MANAGERPID is set
+// only for services of a user manager, which selects systemctl --user on a
+// rootless host; $$ is systemd's escape for a literal $.
+func writeInitStartPost(b *strings.Builder, services []string) {
+	if len(services) == 0 {
+		return
+	}
+	b.WriteString(fmt.Sprintf("ExecStartPost=/bin/sh -c 'exec systemctl $${MANAGERPID:+--user} start --no-block %s'\n", strings.Join(services, " ")))
 }

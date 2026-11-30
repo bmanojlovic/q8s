@@ -13,6 +13,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"q8s/internal/quadlet"
 )
 
 // isTableRequest returns true when kubectl (or any client) wants a Table response.
@@ -131,6 +132,12 @@ func podStatus(p *corev1.Pod) string {
 	if p.DeletionTimestamp != nil {
 		return "Terminating"
 	}
+	// Init containers have their own STATUS prefix, as in kubectl. Once all of
+	// them finished (Initialized), the pod status falls through to the app
+	// containers below.
+	if init := initStatusCell(p); init != "" {
+		return init
+	}
 	// Crash detection: if the container has restarted and last terminated with error
 	for _, cs := range p.Status.ContainerStatuses {
 		if cs.RestartCount > 0 && cs.LastTerminationState.Terminated != nil &&
@@ -156,6 +163,66 @@ func podStatus(p *corev1.Pod) string {
 		return string(p.Status.Phase)
 	}
 	return "Pending"
+}
+
+// initStatusCell returns kubectl's Init:N/M, Init:Error or
+// Init:CrashLoopBackOff status for a pod whose init containers are still
+// running or failed. It returns "" once every init container has finished
+// (plain init container completed, native sidecar started), or when the pod
+// has no init containers.
+func initStatusCell(p *corev1.Pod) string {
+	if len(p.Spec.InitContainers) == 0 {
+		return ""
+	}
+	statuses := make(map[string]corev1.ContainerStatus, len(p.Status.InitContainerStatuses))
+	for _, cs := range p.Status.InitContainerStatuses {
+		statuses[cs.Name] = cs
+	}
+	completed := 0
+	failed := false
+	crashLoop := false
+	for _, c := range p.Spec.InitContainers {
+		cs, ok := statuses[c.Name]
+		if !ok {
+			continue
+		}
+		if last := cs.LastTerminationState.Terminated; last != nil && last.ExitCode != 0 && cs.RestartCount > 0 {
+			crashLoop = true
+		}
+		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
+			failed = true
+			if cs.RestartCount > 0 {
+				crashLoop = true
+			}
+		}
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
+			crashLoop = true
+		}
+		if initContainerFinished(c, cs) {
+			completed++
+		}
+	}
+	switch {
+	case crashLoop:
+		return "Init:CrashLoopBackOff"
+	case failed:
+		return "Init:Error"
+	case completed < len(p.Spec.InitContainers):
+		return fmt.Sprintf("Init:%d/%d", completed, len(p.Spec.InitContainers))
+	default:
+		return ""
+	}
+}
+
+// initContainerFinished reports whether an init container no longer blocks the
+// pod: a plain init container must have terminated with exit code 0, a native
+// sidecar only has to have started.
+func initContainerFinished(c corev1.Container, cs corev1.ContainerStatus) bool {
+	if quadlet.IsNativeSidecar(c) {
+		return cs.Started != nil && *cs.Started ||
+			cs.State.Running != nil || cs.State.Terminated != nil
+	}
+	return cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0
 }
 
 // --- Service table ---

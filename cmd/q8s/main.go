@@ -864,7 +864,11 @@ func reconcilePodmanPods(st *store.Store, mgr *systemd.Manager) map[string][]pod
 		// have been removed by --rm while crash-looping, but the deployment
 		// still owns it and systemd will keep restarting it.
 		if mgr != nil {
-			unitName := names.Host(names.KindPodService, pod.Namespace, pod.Name)
+			unitKind := names.KindPodService
+			if quadlet.IsPodShape(&pod.Spec) {
+				unitKind = names.KindPodUnit
+			}
+			unitName := names.Host(unitKind, pod.Namespace, pod.Name)
 			if state, err := mgr.UnitState(unitName); err == nil && state != nil {
 				continue
 			}
@@ -921,18 +925,22 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager) map[string][]podman.Co
 	live := reconcilePodmanPods(st, mgr)
 	for _, pod := range st.AllPods() {
 		infos := live[pod.Namespace+"/"+pod.Name]
-		if len(pod.Spec.Containers) > 1 {
-			// A multi-container pod runs as a Podman pod: one systemd
-			// service per member container. Derive the pod phase from the
-			// set of members, and fall back to the pod's own service state
-			// when Podman hasn't reported any container yet.
-			phase, states := podmanContainerStates(pod, infos)
-			if len(infos) == 0 {
-				if state, err := mgr.UnitState(names.Host(names.KindPodService, pod.Namespace, pod.Name)); err == nil && state != nil {
-					phase = unitPhase(pod, state, infos)
-				}
+		if quadlet.IsPodShape(&pod.Spec) {
+			// A Podman pod: one systemd service per container (init
+			// containers included). Plain init containers are run by quadlet
+			// with --rm and are not in the Podman listing once finished, so
+			// their state comes from their systemd unit; native sidecars are
+			// observed from Podman like app containers.
+			initStates := initContainerStates(pod, infos, mgr.UnitState)
+			phase, states := podShapeStates(pod, infos, initStates)
+			if complete, _ := initProgress(pod, initStates); complete && len(infos) == 0 {
+				// Every init container finished but Podman reports no app
+				// container: derive the app phase from the app container
+				// units instead, so a restartPolicy Never pod still reaches
+				// Succeeded after its --rm container disappeared.
+				phase, states = appContainerStatesFromUnits(pod, mgr.UnitState)
 			}
-			st.UpdatePodContainerPhases(pod.Namespace, pod.Name, phase, states)
+			st.UpdatePodContainerPhases(pod.Namespace, pod.Name, phase, states, initStates)
 			continue
 		}
 		health := ""
@@ -1289,6 +1297,188 @@ func podmanContainerStates(pod *corev1.Pod, infos []podman.ContainerInfo) (corev
 	default:
 		return corev1.PodPending, states
 	}
+}
+
+// initContainerStates derives the observation of every init container of a
+// pod in spec order. A native sidecar is matched in the Podman listing like an
+// app container and takes its restart count from its systemd unit; a plain
+// init container is derived from its systemd unit only, because quadlet runs
+// it with --rm and a finished container is gone from the listing.
+func initContainerStates(pod *corev1.Pod, infos []podman.ContainerInfo, unitState func(string) (*systemd.UnitState, error)) map[string]store.ContainerSyncState {
+	byName := make(map[string]podman.ContainerInfo, len(infos))
+	for _, ci := range infos {
+		if name := ci.ContainerName(); name != "" {
+			byName[name] = ci
+		}
+	}
+	states := make(map[string]store.ContainerSyncState, len(pod.Spec.InitContainers))
+	for _, c := range pod.Spec.InitContainers {
+		var unit *systemd.UnitState
+		if unitState != nil {
+			if state, err := unitState(names.Host(names.KindPodContainerService, pod.Namespace, pod.Name, c.Name)); err == nil {
+				unit = state
+			}
+		}
+		if quadlet.IsNativeSidecar(c) {
+			ci, ok := byName[c.Name]
+			if !ok {
+				states[c.Name] = store.ContainerSyncState{Phase: corev1.PodPending}
+				continue
+			}
+			obs := podmanContainerSyncState(ci)
+			if unit != nil {
+				obs.RestartCount = unit.NRestarts
+			}
+			states[c.Name] = obs
+			continue
+		}
+		states[c.Name] = plainInitContainerState(unit)
+	}
+	return states
+}
+
+// plainInitContainerState maps a plain init container's systemd unit to a
+// container observation. Quadlet runs the unit as Type=oneshot with
+// RemainAfterExit=yes: activating means it is running, active means it
+// completed successfully, and failed carries the exit status. An inactive
+// unit that never ran is still pending.
+func plainInitContainerState(unit *systemd.UnitState) store.ContainerSyncState {
+	if unit == nil {
+		return store.ContainerSyncState{Phase: corev1.PodPending}
+	}
+	obs := store.ContainerSyncState{
+		Phase:        corev1.PodPending,
+		StartedAt:    unit.MainStart,
+		RestartCount: unit.NRestarts,
+	}
+	switch unit.Active {
+	case "activating":
+		obs.Phase = corev1.PodRunning
+		obs.Seen = true
+	case "active":
+		obs.Phase = corev1.PodSucceeded
+		obs.Seen = true
+	case "failed":
+		obs.Phase = corev1.PodFailed
+		obs.ExitCode = unit.ExitCode
+		obs.Seen = true
+	case "inactive":
+		if unit.MainStart.IsZero() {
+			return obs
+		}
+		switch unit.Result {
+		case "success":
+			obs.Phase = corev1.PodSucceeded
+		case "exit-code", "signal", "core-dump", "watchdog", "timeout":
+			obs.Phase = corev1.PodFailed
+			obs.ExitCode = unit.ExitCode
+		default:
+			return obs
+		}
+		obs.Seen = true
+	}
+	return obs
+}
+
+// initProgress reports whether the pod finished initializing and whether a
+// plain init container failed. A plain init container counts as finished when
+// it terminated with exit 0; a native sidecar counts as finished once it has
+// started, matching Kubernetes, where the next init or app container starts as
+// soon as the sidecar is up.
+func initProgress(pod *corev1.Pod, states map[string]store.ContainerSyncState) (complete, failed bool) {
+	if len(pod.Spec.InitContainers) == 0 {
+		return true, false
+	}
+	previous := make(map[string]corev1.ContainerStatus, len(pod.Status.InitContainerStatuses))
+	for _, cs := range pod.Status.InitContainerStatuses {
+		previous[cs.Name] = cs
+	}
+	complete = true
+	for _, c := range pod.Spec.InitContainers {
+		obs := states[c.Name]
+		if quadlet.IsNativeSidecar(c) {
+			started := obs.Seen || obs.Phase == corev1.PodRunning ||
+				obs.Phase == corev1.PodSucceeded || obs.Phase == corev1.PodFailed
+			if !started {
+				if cs, ok := previous[c.Name]; ok && cs.Started != nil && *cs.Started {
+					started = true
+				}
+			}
+			if !started {
+				complete = false
+			}
+			continue
+		}
+		switch obs.Phase {
+		case corev1.PodSucceeded:
+		case corev1.PodFailed:
+			failed = true
+			complete = false
+		default:
+			complete = false
+		}
+	}
+	return complete, failed
+}
+
+// appContainerStatesFromUnits derives the app container observation from
+// their systemd units when Podman reports no container. It is the Podman pod
+// equivalent of the single-container unit-state path, needed because quadlet
+// runs restartPolicy Never containers with --rm: a finished container is gone
+// from the listing, and only the unit still says how the run ended.
+func appContainerStatesFromUnits(pod *corev1.Pod, unitState func(string) (*systemd.UnitState, error)) (corev1.PodPhase, map[string]store.ContainerSyncState) {
+	states := make(map[string]store.ContainerSyncState, len(pod.Spec.Containers))
+	running, succeeded, failed := 0, 0, 0
+	for _, c := range pod.Spec.Containers {
+		obs := store.ContainerSyncState{Phase: corev1.PodPending}
+		if unitState != nil {
+			if unit, err := unitState(names.Host(names.KindPodContainerService, pod.Namespace, pod.Name, c.Name)); err == nil && unit != nil {
+				obs = store.ContainerSyncState{
+					Phase:        unitPhase(pod, unit, nil),
+					StartedAt:    unit.MainStart,
+					ExitCode:     unit.ExitCode,
+					Seen:         !unit.MainStart.IsZero(),
+					RestartCount: unit.NRestarts,
+				}
+			}
+		}
+		states[c.Name] = obs
+		switch obs.Phase {
+		case corev1.PodRunning:
+			running++
+		case corev1.PodSucceeded:
+			succeeded++
+		case corev1.PodFailed:
+			failed++
+		}
+	}
+	n := len(pod.Spec.Containers)
+	switch {
+	case n > 0 && running == n:
+		return corev1.PodRunning, states
+	case n > 0 && succeeded == n:
+		return corev1.PodSucceeded, states
+	case failed > 0:
+		return corev1.PodFailed, states
+	default:
+		return corev1.PodPending, states
+	}
+}
+
+// podShapeStates combines the app container observation with init progress.
+// The pod stays Pending while any init container has not finished, and a
+// failed plain init container makes the pod Failed only when restartPolicy
+// Never means systemd will not retry it.
+func podShapeStates(pod *corev1.Pod, infos []podman.ContainerInfo, initStates map[string]store.ContainerSyncState) (corev1.PodPhase, map[string]store.ContainerSyncState) {
+	phase, states := podmanContainerStates(pod, infos)
+	complete, failed := initProgress(pod, initStates)
+	if complete {
+		return phase, states
+	}
+	if failed && pod.Spec.RestartPolicy == corev1.RestartPolicyNever {
+		return corev1.PodFailed, states
+	}
+	return corev1.PodPending, states
 }
 
 func podmanStateToPhase(state string, exitCode int) corev1.PodPhase {

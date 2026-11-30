@@ -113,11 +113,11 @@ func GeneratedNames(obj interface{}) []GeneratedName {
 		if spec == nil {
 			return
 		}
-		if len(spec.Containers) > 1 {
+		if IsPodShape(spec) {
 			// PodUnits writes a .pod unit and one .container per member.
 			add(GeneratedKindUnit, names.Host(names.KindPodFile, namespace, podName), "")
 			add(GeneratedKindUnit, names.Host(names.KindPodUnit, namespace, podName), "")
-			for _, c := range spec.Containers {
+			for _, c := range AllContainers(spec) {
 				name := podContainerName(namespace, podName, c.Name)
 				add(GeneratedKindContainer, name, "")
 				add(GeneratedKindUnit, names.Host(names.KindPodContainerService, namespace, podName, c.Name), "")

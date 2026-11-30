@@ -222,7 +222,7 @@ func fileIn(dir, name string) string {
 	return filepath.Join(dir, name)
 }
 
-func podArtifacts(namespace, podName string, containers []corev1.Container, annotations map[string]string, host nameFunc, quadletDir, systemdDir, secretDir string) workloadArtifacts {
+func podArtifacts(namespace, podName string, spec *corev1.PodSpec, annotations map[string]string, host nameFunc, quadletDir, systemdDir, secretDir string) workloadArtifacts {
 	var a workloadArtifacts
 	addFile := func(path string) {
 		if path != "" {
@@ -238,12 +238,13 @@ func podArtifacts(namespace, podName string, containers []corev1.Container, anno
 			a.disables = append(a.disables, unit)
 		}
 	}
-	if len(containers) > 1 {
-		// Quadlet derives one service per member from the .container files,
-		// and the Podman pod service from the .pod file.
+	if quadlet.IsPodShape(spec) {
+		// Quadlet derives one service per member (init containers included)
+		// from the .container files, and the Podman pod service from the
+		// .pod file.
 		addFile(fileIn(quadletDir, host(names.KindPodFile, namespace, podName)))
 		addUnit(host(names.KindPodUnit, namespace, podName), false)
-		for _, c := range containers {
+		for _, c := range quadlet.AllContainers(spec) {
 			addFile(fileIn(quadletDir, host(names.KindPodContainerFile, namespace, podName, c.Name)))
 			addUnit(host(names.KindPodContainerService, namespace, podName, c.Name), false)
 			a.containers = append(a.containers, host(names.KindPodContainer, namespace, podName, c.Name))
@@ -377,7 +378,7 @@ func (s *Server) PlanLegacyMigration() NameMigrationPlan {
 			return
 		}
 		seen[key] = true
-		a := podArtifacts(namespace, name, spec.Containers, annotations, names.LegacyHost, quadletDir, systemdDir, secretDir)
+		a := podArtifacts(namespace, name, spec, annotations, names.LegacyHost, quadletDir, systemdDir, secretDir)
 		if a.exists(containers, pods) {
 			b.add(object, a)
 		}
@@ -426,7 +427,7 @@ func (s *Server) PlanNewNamesRollback() NameMigrationPlan {
 			return
 		}
 		seen[key] = true
-		a := podArtifacts(namespace, name, spec.Containers, annotations, names.Host, quadletDir, systemdDir, secretDir)
+		a := podArtifacts(namespace, name, spec, annotations, names.Host, quadletDir, systemdDir, secretDir)
 		if a.exists(containers, pods) {
 			b.add(object, a)
 		}
@@ -613,7 +614,7 @@ func (s *Server) shouldStartUnits() map[string]bool {
 				}
 			}
 		}
-		for _, unit := range podUnitNames(namespace, name, spec.Containers) {
+		for _, unit := range podUnitNames(namespace, name, spec) {
 			starts[unit] = true
 		}
 	}
@@ -690,7 +691,7 @@ func (s *Server) EnsureWorkloadsStarted() int {
 				return
 			}
 		}
-		for _, unit := range podUnitNames(namespace, name, spec.Containers) {
+		for _, unit := range podUnitNames(namespace, name, spec) {
 			services[unit] = true
 		}
 	}

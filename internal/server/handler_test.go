@@ -4451,7 +4451,7 @@ func TestCreateRejectsSidecarsInJobsAndCronJobs(t *testing.T) {
 	}
 }
 
-func TestPodWithInitContainerRejected(t *testing.T) {
+func TestPodWithInitContainerRendersPodShape(t *testing.T) {
 	st := store.New()
 	quadletDir := t.TempDir()
 	srv := newTestServerWithQuadletDir(t, st, quadletDir)
@@ -4463,20 +4463,18 @@ func TestPodWithInitContainerRejected(t *testing.T) {
 		map[string]interface{}{"name": "init", "image": "busybox"},
 	}
 	resp := post(t, ts.URL+"/api/v1/namespaces/default/pods", body)
-	assertStatus(t, resp, http.StatusBadRequest)
-	m := decodeBody(t, resp)
-	if msg, _ := m["message"].(string); !strings.Contains(msg, "initContainers are not supported") {
-		t.Fatalf("expected initContainers rejection, got %q", msg)
+	assertStatus(t, resp, http.StatusCreated)
+	if n := len(st.Pods("default")); n != 1 {
+		t.Fatalf("accepted pod was not stored: %d entries", n)
 	}
-	if n := len(st.Pods("default")); n != 0 {
-		t.Fatalf("rejected pod was stored: %d entries", n)
-	}
-	entries, err := os.ReadDir(quadletDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 0 {
-		t.Fatalf("rejected pod wrote %d quadlet file(s)", len(entries))
+	for _, name := range []string{
+		"default_initpod.pod",
+		"default_initpod_init.container",
+		"default_initpod_initpod.container",
+	} {
+		if _, err := os.Stat(filepath.Join(quadletDir, name)); err != nil {
+			t.Errorf("missing quadlet file %s: %v", name, err)
+		}
 	}
 }
 
@@ -5504,5 +5502,69 @@ func TestReconcileRerendersExistingCronJobAndJobUnits(t *testing.T) {
 	}
 	if string(got) != string(rendered) {
 		t.Fatalf("hand-edited unit was not restored:\n%s", got)
+	}
+}
+
+func TestJobAndCronJobStillRejectInitContainers(t *testing.T) {
+	ts, _ := newTestServer(t)
+	initContainers := []interface{}{
+		map[string]interface{}{"name": "prepare", "image": "busybox:1.36"},
+	}
+
+	job := jobBody("default", "init-job")
+	job["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})["initContainers"] = initContainers
+	resp := post(t, ts.URL+"/apis/batch/v1/namespaces/default/jobs", job)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("Job initContainers status = %d, want 400", resp.StatusCode)
+	}
+	if msg, _ := decodeBody(t, resp)["message"].(string); !strings.Contains(msg, "initContainers in Jobs/CronJobs are not supported yet") {
+		t.Fatalf("unexpected Job initContainers message %q", msg)
+	}
+
+	cj := cronJobBody("default", "init-cron", "*/5 * * * *")
+	cj["spec"].(map[string]interface{})["jobTemplate"].(map[string]interface{})["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})["initContainers"] = initContainers
+	resp = post(t, ts.URL+"/apis/batch/v1/namespaces/default/cronjobs", cj)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("CronJob initContainers status = %d, want 400", resp.StatusCode)
+	}
+	if msg, _ := decodeBody(t, resp)["message"].(string); !strings.Contains(msg, "initContainers in Jobs/CronJobs are not supported yet") {
+		t.Fatalf("unexpected CronJob initContainers message %q", msg)
+	}
+}
+
+func TestPodInitContainerValidationIs422(t *testing.T) {
+	ts, _ := newTestServer(t)
+	cases := []struct {
+		name string
+		init map[string]interface{}
+	}{
+		{
+			name: "restartPolicy other than Always",
+			init: map[string]interface{}{"name": "prepare", "image": "busybox:1.36", "restartPolicy": "OnFailure"},
+		},
+		{
+			name: "probe on a plain init container",
+			init: map[string]interface{}{
+				"name":  "prepare",
+				"image": "busybox:1.36",
+				"readinessProbe": map[string]interface{}{
+					"exec": map[string]interface{}{"command": []interface{}{"true"}},
+				},
+			},
+		},
+		{
+			name: "name clash with the app container",
+			init: map[string]interface{}{"name": "initpod", "image": "busybox:1.36"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := podBody("default", "initpod", "nginx")
+			body["spec"].(map[string]interface{})["initContainers"] = []interface{}{tc.init}
+			resp := post(t, ts.URL+"/api/v1/namespaces/default/pods", body)
+			if resp.StatusCode != http.StatusUnprocessableEntity {
+				t.Fatalf("status = %d, want 422: %v", resp.StatusCode, decodeBody(t, resp))
+			}
+		})
 	}
 }

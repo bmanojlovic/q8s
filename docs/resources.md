@@ -1,6 +1,14 @@
 # Supported Resources
 
-Pods and Deployments accept one or more containers; multiple containers run as one Podman pod. Jobs and CronJobs run exactly one container; sidecars there, and `initContainers` and `ephemeralContainers` everywhere, are rejected.
+Pods and Deployments accept one or more containers; multiple containers run as one Podman pod. Jobs and CronJobs run exactly one container; sidecars and `initContainers` there are rejected, as are `ephemeralContainers` everywhere.
+
+## Init containers and native sidecars
+
+A Pod or Deployment pod template may set `spec.initContainers`. They run one at a time, in spec order, before any app container starts. A pod with any init container renders as a Podman pod even when it has a single app container: every init container gets its own `.container` unit, a plain init container is a systemd `Type=oneshot` service with `RemainAfterExit=yes`, and every later init container and every app container has `Requires=`/`After=` on the last plain init service before it. If a plain init container fails, the app containers do not start; `restartPolicy: Never` makes the pod Failed, while `Always` and `OnFailure` retry the init container, and once a retry succeeds the init unit starts the units after it (`ExecStartPost=`), because systemd does not queue the start jobs that failed with it again. The `.pod` gets `ExitPolicy=continue`, since while an init container runs it is the only container in the pod and the default policy would stop the pod when it exits.
+
+An init container with `restartPolicy: Always` is a native sidecar. It starts in spec order like an init container, but it keeps running for the pod's lifetime and is restarted when it exits, so the next init container or the app containers start as soon as it has started. Later units order after it with `Wants=`/`After=`, not `Requires=`: systemd restarts the dependents of a `Requires=` unit together with it, while in Kubernetes a sidecar restart leaves the app containers running. Kubernetes accepts only `Always` as a container-level restartPolicy; any other value is rejected with 422. Probes are allowed on a native sidecar and rejected on a plain init container.
+
+`status.initContainerStatuses` lists every init container in spec order. `kubectl get pods` shows `Init:N/M` while init containers run, and `Init:Error` or `Init:CrashLoopBackOff` when one fails; the READY count covers app containers only. Restarting an app container does not rerun init containers, but a rollout, a recreated pod or a host reboot does.
 
 A Pod, Deployment, Job or CronJob owns every Podman container, systemd unit,
 EnvironmentFile and emptyDir volume name it generates. Creating one, or

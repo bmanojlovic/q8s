@@ -809,7 +809,7 @@ func hasExactLine(content []byte, want string) bool {
 // single-container pod keeps today's single .container; a multi-container
 // pod becomes a Podman pod (.pod plus one .container per container).
 func podQuadletFiles(name string, pod *corev1.Pod, configDir string, serviceAliases []string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, networks []quadlet.NetworkAttachment, workload quadlet.WorkloadMount) (map[string][]byte, error) {
-	if len(pod.Spec.Containers) > 1 {
+	if quadlet.IsPodShape(&pod.Spec) {
 		return quadlet.PodUnits(name, pod, configDir, serviceAliases, pvcMap, envFile, networks, workload)
 	}
 	content, err := quadlet.Container(name, pod, configDir, serviceAliases, pvcMap, envFile, networks, workload)
@@ -822,10 +822,11 @@ func podQuadletFiles(name string, pod *corev1.Pod, configDir string, serviceAlia
 }
 
 // podUnitNames returns the systemd services that make a pod object run. For
-// a Podman pod each member container service is started; Quadlet's Pod= adds
-// the Requires=/After= that pulls the .pod service in.
-func podUnitNames(ns, name string, containers []corev1.Container) []string {
-	if len(containers) > 1 {
+// a Podman pod each member container and init container service is started;
+// Quadlet's Pod= adds the Requires=/After= that pulls the .pod service in.
+func podUnitNames(ns, name string, spec *corev1.PodSpec) []string {
+	if quadlet.IsPodShape(spec) {
+		containers := quadlet.AllContainers(spec)
 		units := make([]string, 0, len(containers))
 		for _, c := range containers {
 			units = append(units, names.Host(names.KindPodContainerService, ns, name, c.Name))
@@ -836,10 +837,10 @@ func podUnitNames(ns, name string, containers []corev1.Container) []string {
 }
 
 // podQuadletPaths returns every quadlet file q8s writes for a pod object.
-func podQuadletPaths(quadletDir, ns, name string, containers []corev1.Container) []string {
-	if len(containers) > 1 {
+func podQuadletPaths(quadletDir, ns, name string, spec *corev1.PodSpec) []string {
+	if quadlet.IsPodShape(spec) {
 		paths := []string{filepath.Join(quadletDir, names.Host(names.KindPodFile, ns, name))}
-		for _, c := range containers {
+		for _, c := range quadlet.AllContainers(spec) {
 			paths = append(paths, filepath.Join(quadletDir, names.Host(names.KindPodContainerFile, ns, name, c.Name)))
 		}
 		return paths
@@ -1174,7 +1175,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 // behaviour.
 func (s *Server) podContainerName(ns, podName, requested string) string {
 	pod, err := s.config.Store.GetPod(ns, podName)
-	if err != nil || len(pod.Spec.Containers) <= 1 {
+	if err != nil || !quadlet.IsPodShape(&pod.Spec) {
 		return names.Host(names.KindPodContainer, ns, podName, "")
 	}
 	if requested == "" {
@@ -1212,7 +1213,7 @@ func validateRequestedContainer(pod *corev1.Pod, requested string) error {
 func podLogUnit(pod *corev1.Pod, requested string) (unit, container string) {
 	container = names.Host(names.KindPodContainer, pod.Namespace, pod.Name, "")
 	unit = names.Host(names.KindPodService, pod.Namespace, pod.Name)
-	if len(pod.Spec.Containers) <= 1 {
+	if !quadlet.IsPodShape(&pod.Spec) {
 		return unit, container
 	}
 	if requested == "" {
@@ -4314,7 +4315,7 @@ func (s *Server) ReconcileQuadlets() {
 	// actually changed is restarted below if it is running, so the upgrade
 	// reaches it; a stopped or finished one only gets the new file.
 	var restartIfActive []string
-	writePod := func(ns, name string, files map[string][]byte, containers []corev1.Container, wasMissing bool) {
+	writePod := func(ns, name string, files map[string][]byte, spec *corev1.PodSpec, wasMissing bool) {
 		changed := false
 		for filename, content := range files {
 			unit := ""
@@ -4330,7 +4331,7 @@ func (s *Server) ReconcileQuadlets() {
 			changed = true
 		}
 		if changed && !wasMissing {
-			restartIfActive = append(restartIfActive, podUnitNames(ns, name, containers)...)
+			restartIfActive = append(restartIfActive, podUnitNames(ns, name, spec)...)
 		}
 	}
 
@@ -4338,7 +4339,7 @@ func (s *Server) ReconcileQuadlets() {
 		for i := int32(0); i < deploymentReplicas(dep); i++ {
 			instanceName := quadlet.DeploymentInstanceName(dep.Name, i)
 			f := filepath.Join(quadletDir, names.Host(names.KindPodContainerFile, dep.Namespace, instanceName, ""))
-			if len(dep.Spec.Template.Spec.Containers) > 1 {
+			if quadlet.IsPodShape(&dep.Spec.Template.Spec) {
 				f = filepath.Join(quadletDir, names.Host(names.KindPodFile, dep.Namespace, instanceName))
 			}
 			pod := s.materializeDeploymentInstance(dep, i)
@@ -4367,7 +4368,7 @@ func (s *Server) ReconcileQuadlets() {
 				fmt.Printf("reconcile deployment %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 				continue
 			}
-			writePod(dep.Namespace, instanceName, files, resolved.Spec.Containers, wasMissing)
+			writePod(dep.Namespace, instanceName, files, &resolved.Spec, wasMissing)
 			s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 		}
 	}
@@ -4383,7 +4384,7 @@ func (s *Server) ReconcileQuadlets() {
 			}
 		}
 		f := filepath.Join(quadletDir, names.Host(names.KindPodContainerFile, pod.Namespace, pod.Name, ""))
-		if len(pod.Spec.Containers) > 1 {
+		if quadlet.IsPodShape(&pod.Spec) {
 			f = filepath.Join(quadletDir, names.Host(names.KindPodFile, pod.Namespace, pod.Name))
 		}
 		// Deployment instances were rendered by their Deployment above.
@@ -4410,7 +4411,7 @@ func (s *Server) ReconcileQuadlets() {
 			fmt.Printf("reconcile pod %s/%s: %v\n", pod.Namespace, pod.Name, err)
 			continue
 		}
-		writePod(pod.Namespace, pod.Name, files, resolved.Spec.Containers, wasMissing)
+		writePod(pod.Namespace, pod.Name, files, &resolved.Spec, wasMissing)
 		s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
 	}
 
@@ -4708,24 +4709,24 @@ func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 		return false
 	}
 	socketChanged := s.deployPodSockets(resolved, pod.Name)
-	s.deployPodFiles(s.config.QuadletDir, pod.Namespace, pod.Name, files, podUnitNames(pod.Namespace, pod.Name, pod.Spec.Containers), restart, restart && socketChanged)
+	s.deployPodFiles(s.config.QuadletDir, pod.Namespace, pod.Name, files, podUnitNames(pod.Namespace, pod.Name, &pod.Spec), restart, restart && socketChanged)
 	s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
 	return true
 }
 
 func (s *Server) stopPodUnit(pod *corev1.Pod) {
-	s.stopPodByName(pod.Namespace, pod.Name, pod.Spec.Containers)
+	s.stopPodByName(pod.Namespace, pod.Name, &pod.Spec)
 }
 
 // stopPodByName stops a pod object's systemd units and force-removes its
 // containers. A Podman pod is torn down as a unit (podman pod rm -f), while
 // a single-container pod keeps the historical rm of its one container.
-func (s *Server) stopPodByName(ns, name string, containers []corev1.Container) {
-	if len(containers) <= 1 {
+func (s *Server) stopPodByName(ns, name string, spec *corev1.PodSpec) {
+	if !quadlet.IsPodShape(spec) {
 		s.stopAndRemoveUnit(names.Host(names.KindPodService, ns, name), names.Host(names.KindPod, ns, name))
 		return
 	}
-	for _, c := range containers {
+	for _, c := range quadlet.AllContainers(spec) {
 		s.stopUnit(names.Host(names.KindPodContainerService, ns, name, c.Name))
 	}
 	s.stopAndRemovePod(ns, name)
@@ -4895,7 +4896,7 @@ func (s *Server) removePodQuadlet(pod *corev1.Pod) {
 	if s.config.QuadletDir == "" {
 		return
 	}
-	s.reloadAfterRemove(podQuadletPaths(s.config.QuadletDir, pod.Namespace, pod.Name, pod.Spec.Containers)...)
+	s.reloadAfterRemove(podQuadletPaths(s.config.QuadletDir, pod.Namespace, pod.Name, &pod.Spec)...)
 }
 
 func (s *Server) generatePVCVolume(pvc *corev1.PersistentVolumeClaim) {
@@ -5704,7 +5705,7 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	if restart && (socketChanged || unitFileChanged(changed)) {
 		s.config.Store.ResetPodForRestart(dep.Namespace, instanceName)
 	}
-	s.reloadAndRun(podUnitNames(dep.Namespace, instanceName, pod.Spec.Containers), restart, removed, socketChanged, changed)
+	s.reloadAndRun(podUnitNames(dep.Namespace, instanceName, &pod.Spec), restart, removed, socketChanged, changed)
 	s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 	return true
 }
@@ -5730,7 +5731,7 @@ func (s *Server) syncInstancePod(pod *corev1.Pod) {
 
 func (s *Server) stopDeploymentUnits(dep *appsv1.Deployment) {
 	for i := int32(0); i < deploymentReplicas(dep); i++ {
-		s.stopPodByName(dep.Namespace, quadlet.DeploymentInstanceName(dep.Name, i), dep.Spec.Template.Spec.Containers)
+		s.stopPodByName(dep.Namespace, quadlet.DeploymentInstanceName(dep.Name, i), &dep.Spec.Template.Spec)
 	}
 }
 
@@ -5807,7 +5808,7 @@ func (s *Server) removeDeploymentQuadlets(dep *appsv1.Deployment) {
 		if s.config.QuadletDir == "" {
 			continue
 		}
-		paths = append(paths, podQuadletPaths(s.config.QuadletDir, dep.Namespace, instanceName, dep.Spec.Template.Spec.Containers)...)
+		paths = append(paths, podQuadletPaths(s.config.QuadletDir, dep.Namespace, instanceName, &dep.Spec.Template.Spec)...)
 	}
 	if s.config.QuadletDir == "" {
 		return
@@ -5825,11 +5826,11 @@ func (s *Server) scaleDeployment(dep *appsv1.Deployment, oldR, newR int32) {
 	for i := newR; i < oldR; i++ {
 		instanceName := quadlet.DeploymentInstanceName(dep.Name, i)
 		volumes := s.replicaEmptyDirVolumes(dep, i)
-		s.stopPodByName(dep.Namespace, instanceName, dep.Spec.Template.Spec.Containers)
+		s.stopPodByName(dep.Namespace, instanceName, &dep.Spec.Template.Spec)
 		s.removePodSockets(dep.Namespace, instanceName)
 		s.removeEnvFile(dep.Namespace, instanceName)
 		s.removeProjectedVolumes(dep.Namespace, instanceName)
-		s.reloadAfterRemove(podQuadletPaths(s.config.QuadletDir, dep.Namespace, instanceName, dep.Spec.Template.Spec.Containers)...)
+		s.reloadAfterRemove(podQuadletPaths(s.config.QuadletDir, dep.Namespace, instanceName, &dep.Spec.Template.Spec)...)
 		// Remove the store pod immediately too. The reconcile loop would
 		// eventually prune it once the container disappears, but until then
 		// ingress backends (selector-driven) would keep routing to a
@@ -6204,11 +6205,20 @@ func (s *Server) removeSecretFiles(sec *corev1.Secret) {
 // value.
 func (s *Server) resolveEnvFrom(pod *corev1.Pod) (*corev1.Pod, string, error) {
 	copied := pod.DeepCopy()
-	secretNames, err := s.resolveContainerEnv(pod.Namespace, copied.Spec.Containers)
-	if err != nil {
-		return nil, "", err
+	// Init containers are rendered with the same env handling as app
+	// containers, so their references must be resolved into the pod copy too.
+	groups := [][]corev1.Container{copied.Spec.InitContainers, copied.Spec.Containers}
+	secretNames := map[string]bool{}
+	for _, group := range groups {
+		names, err := s.resolveContainerEnv(pod.Namespace, group)
+		if err != nil {
+			return nil, "", err
+		}
+		for k, v := range names {
+			secretNames[k] = v
+		}
 	}
-	envFile, err := s.writeEnvFile(pod.Namespace, pod.Name, copied.Spec.Containers, secretNames)
+	envFile, err := s.writeEnvFile(pod.Namespace, pod.Name, secretNames, groups...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -6223,7 +6233,7 @@ func (s *Server) resolvedJobEnv(job *batchv1.Job) (*batchv1.Job, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
-	envFile, err := s.writeEnvFile(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), resolved.Spec.Template.Spec.Containers, secretNames)
+	envFile, err := s.writeEnvFile(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), secretNames, resolved.Spec.Template.Spec.Containers)
 	if err != nil {
 		return nil, "", err
 	}
@@ -6238,7 +6248,7 @@ func (s *Server) resolvedCronJobEnv(cj *batchv1.CronJob) (*batchv1.CronJob, stri
 	if err != nil {
 		return nil, "", err
 	}
-	envFile, err := s.writeEnvFile(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), resolved.Spec.JobTemplate.Spec.Template.Spec.Containers, secretNames)
+	envFile, err := s.writeEnvFile(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), secretNames, resolved.Spec.JobTemplate.Spec.Template.Spec.Containers)
 	if err != nil {
 		return nil, "", err
 	}
@@ -6247,11 +6257,11 @@ func (s *Server) resolvedCronJobEnv(cj *batchv1.CronJob) (*batchv1.CronJob, stri
 }
 
 // podSpecUsesEnvSource reports whether a pod template reads a Secret or
-// ConfigMap through env[].valueFrom or envFrom[]. Only spec.containers is
-// checked because resolveContainerEnv resolves those containers into the
-// rendered quadlet and EnvironmentFile.
+// ConfigMap through env[].valueFrom or envFrom[]. Every container is checked
+// because resolveContainerEnv resolves init containers as well as app
+// containers into the rendered quadlet and EnvironmentFile.
 func podSpecUsesEnvSource(spec *corev1.PodSpec, secretName, configMapName string) bool {
-	for _, c := range spec.Containers {
+	for _, c := range quadlet.AllContainers(spec) {
 		for _, env := range c.Env {
 			if env.ValueFrom == nil {
 				continue
@@ -6437,28 +6447,30 @@ func (s *Server) resolveContainerEnv(ns string, containers []corev1.Container) (
 // in that file to any local user). A single-container pod keeps exactly the
 // old single-container behaviour; all members of a pod share the one file.
 // Returns "" if there was nothing to split.
-func (s *Server) writeEnvFile(ns, name string, containers []corev1.Container, secretNames map[string]bool) (string, error) {
-	if len(containers) == 0 || len(secretNames) == 0 {
+func (s *Server) writeEnvFile(ns, name string, secretNames map[string]bool, groups ...[]corev1.Container) (string, error) {
+	if len(secretNames) == 0 {
 		return "", nil
 	}
 	var lines strings.Builder
-	for ci := range containers {
-		c := &containers[ci]
-		kept := c.Env[:0]
-		for _, ev := range c.Env {
-			if !secretNames[ev.Name] {
-				kept = append(kept, ev)
-				continue
+	for _, containers := range groups {
+		for ci := range containers {
+			c := &containers[ci]
+			kept := c.Env[:0]
+			for _, ev := range c.Env {
+				if !secretNames[ev.Name] {
+					kept = append(kept, ev)
+					continue
+				}
+				if strings.ContainsAny(ev.Value, "\n\r\x00") {
+					return "", fmt.Errorf("env %s: secret value must not contain control characters", ev.Name)
+				}
+				lines.WriteString(ev.Name)
+				lines.WriteByte('=')
+				lines.WriteString(ev.Value)
+				lines.WriteByte('\n')
 			}
-			if strings.ContainsAny(ev.Value, "\n\r\x00") {
-				return "", fmt.Errorf("env %s: secret value must not contain control characters", ev.Name)
-			}
-			lines.WriteString(ev.Name)
-			lines.WriteByte('=')
-			lines.WriteString(ev.Value)
-			lines.WriteByte('\n')
+			c.Env = kept
 		}
-		c.Env = kept
 	}
 	if lines.Len() == 0 {
 		return "", nil

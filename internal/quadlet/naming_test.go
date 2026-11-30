@@ -134,6 +134,41 @@ func TestGeneratedNamesMatchGenerator(t *testing.T) {
 		wantGeneratedName(t, set, "web.env")
 	})
 
+	t.Run("pod with init container", func(t *testing.T) {
+		pod := namingPod("team", "web")
+		pod.Spec.InitContainers = []corev1.Container{{
+			Name:  "prepare",
+			Image: "img",
+			VolumeMounts: []corev1.VolumeMount{{
+				Name: "data", MountPath: "/data",
+			}},
+		}}
+		set := generatedNameSet(t, pod)
+		files, err := quadlet.PodUnits("web", pod, "", nil, nil, "", nil)
+		if err != nil {
+			t.Fatalf("PodUnits: %v", err)
+		}
+		for filename, content := range files {
+			switch {
+			case strings.HasSuffix(filename, ".pod"):
+				base := strings.TrimSuffix(filename, ".pod")
+				wantGeneratedName(t, set, filename)
+				wantGeneratedName(t, set, base+"-pod.service")
+			case strings.HasSuffix(filename, ".container"):
+				wantGeneratedName(t, set, strings.TrimSuffix(filename, ".container")+".service")
+			default:
+				t.Fatalf("unexpected generated file %q", filename)
+			}
+			for _, name := range containerNames(t, content) {
+				wantGeneratedName(t, set, name)
+			}
+			for _, name := range emptyDirVolumeNames(t, content) {
+				wantGeneratedName(t, set, name)
+			}
+		}
+		wantGeneratedName(t, set, "team_web_prepare")
+	})
+
 	t.Run("job", func(t *testing.T) {
 		job := &batchv1.Job{
 			ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "team"},

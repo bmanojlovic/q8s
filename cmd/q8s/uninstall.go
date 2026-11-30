@@ -520,12 +520,12 @@ func uninstallUnits(st *store.Store) [][]string {
 	for _, dep := range st.AllDeployments() {
 		for i := int32(0); i < uninstallReplicaCount(dep); i++ {
 			instance := quadlet.DeploymentInstanceName(dep.Name, i)
-			addPodUnits(services, dep.Namespace, instance, dep.Spec.Template.Spec.Containers)
+			addPodUnits(services, dep.Namespace, instance, &dep.Spec.Template.Spec)
 			addSocketUnits(sockets, dep.Namespace, instance, dep.Spec.Template.Annotations)
 		}
 	}
 	for _, pod := range st.AllPods() {
-		addPodUnits(services, pod.Namespace, pod.Name, pod.Spec.Containers)
+		addPodUnits(services, pod.Namespace, pod.Name, &pod.Spec)
 		addSocketUnits(sockets, pod.Namespace, pod.Name, pod.Annotations)
 	}
 	for _, pvc := range st.AllPVCs() {
@@ -555,10 +555,10 @@ func addBoth(set *unitSet, kind names.Kind, namespace, name string, extra ...str
 	set.add(names.Host(kind, namespace, name, extra...), names.LegacyHost(kind, namespace, name, extra...))
 }
 
-func addPodUnits(services *unitSet, namespace, name string, containers []corev1.Container) {
-	if len(containers) > 1 {
+func addPodUnits(services *unitSet, namespace, name string, spec *corev1.PodSpec) {
+	if quadlet.IsPodShape(spec) {
 		addBoth(services, names.KindPodUnit, namespace, name)
-		for _, c := range containers {
+		for _, c := range quadlet.AllContainers(spec) {
 			addBoth(services, names.KindPodContainerService, namespace, name, c.Name)
 		}
 		return
@@ -589,7 +589,7 @@ func uninstallReplicaCount(dep *appsv1.Deployment) int32 {
 func uninstallPodNames(st *store.Store) []string {
 	set := newUnitSet()
 	for _, dep := range st.AllDeployments() {
-		if len(dep.Spec.Template.Spec.Containers) <= 1 {
+		if !quadlet.IsPodShape(&dep.Spec.Template.Spec) {
 			continue
 		}
 		for i := int32(0); i < uninstallReplicaCount(dep); i++ {
@@ -597,7 +597,7 @@ func uninstallPodNames(st *store.Store) []string {
 		}
 	}
 	for _, pod := range st.AllPods() {
-		if len(pod.Spec.Containers) > 1 {
+		if quadlet.IsPodShape(&pod.Spec) {
 			addBoth(set, names.KindPod, pod.Namespace, pod.Name)
 		}
 	}
@@ -741,7 +741,7 @@ func uninstallQuadletFiles(st *store.Store, d dirs) []string {
 				file(d.quadletDir, names.LegacyHost(names.KindPodContainerFile, dep.Namespace, instance, "")),
 				file(d.quadletDir, names.Host(names.KindPodFile, dep.Namespace, instance)),
 				file(d.quadletDir, names.LegacyHost(names.KindPodFile, dep.Namespace, instance)))
-			for _, c := range dep.Spec.Template.Spec.Containers {
+			for _, c := range quadlet.AllContainers(&dep.Spec.Template.Spec) {
 				add(
 					file(d.quadletDir, names.Host(names.KindPodContainerFile, dep.Namespace, instance, c.Name)),
 					file(d.quadletDir, names.LegacyHost(names.KindPodContainerFile, dep.Namespace, instance, c.Name)))
@@ -749,11 +749,11 @@ func uninstallQuadletFiles(st *store.Store, d dirs) []string {
 		}
 	}
 	for _, pod := range st.AllPods() {
-		if len(pod.Spec.Containers) > 1 {
+		if quadlet.IsPodShape(&pod.Spec) {
 			add(
 				file(d.quadletDir, names.Host(names.KindPodFile, pod.Namespace, pod.Name)),
 				file(d.quadletDir, names.LegacyHost(names.KindPodFile, pod.Namespace, pod.Name)))
-			for _, c := range pod.Spec.Containers {
+			for _, c := range quadlet.AllContainers(&pod.Spec) {
 				add(
 					file(d.quadletDir, names.Host(names.KindPodContainerFile, pod.Namespace, pod.Name, c.Name)),
 					file(d.quadletDir, names.LegacyHost(names.KindPodContainerFile, pod.Namespace, pod.Name, c.Name)))

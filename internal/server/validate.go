@@ -634,12 +634,13 @@ func validateIngress(ing *networkingv1.Ingress) error {
 }
 
 // validateSingleContainer rejects pod specs q8s cannot faithfully run.
-// Pods and Deployments may carry any number of containers (they become a
-// Podman pod), but the Job/CronJob generators still build their one unit
-// from spec.containers[0], so sidecars there would be accepted and silently
-// never started. initContainers and ephemeralContainers are unsupported
-// everywhere. Rejecting them at the API boundary makes kubectl apply fail
-// loudly instead.
+// Pods and Deployments may carry any number of containers and init
+// containers (they become a Podman pod), but the Job/CronJob generators still
+// build their one unit from spec.containers[0], so sidecars and init
+// containers there would be accepted and silently never started. That is a
+// follow-up; until then Jobs and CronJobs keep rejecting both.
+// ephemeralContainers are unsupported everywhere. Rejecting them at the API
+// boundary makes kubectl apply fail loudly instead.
 func validateSingleContainer(kind string, spec *corev1.PodSpec, allowMultipleContainers bool) error {
 	n := 0
 	if spec != nil {
@@ -651,8 +652,8 @@ func validateSingleContainer(kind string, spec *corev1.PodSpec, allowMultipleCon
 	if n > 1 && !allowMultipleContainers {
 		return fmt.Errorf("%s has %d containers: sidecars in Jobs/CronJobs are not supported yet", kind, n)
 	}
-	if len(spec.InitContainers) > 0 {
-		return fmt.Errorf("%s has %d initContainers: initContainers are not supported", kind, len(spec.InitContainers))
+	if len(spec.InitContainers) > 0 && !allowMultipleContainers {
+		return fmt.Errorf("%s has %d initContainers: initContainers in Jobs/CronJobs are not supported yet", kind, len(spec.InitContainers))
 	}
 	if len(spec.EphemeralContainers) > 0 {
 		return fmt.Errorf("%s has %d ephemeralContainers: ephemeralContainers are not supported", kind, len(spec.EphemeralContainers))
@@ -670,6 +671,12 @@ const annAttachAllNetworks = quadlet.AnnotationAttachAllNetworks
 // a user volume mount at the path reserved for the ServiceAccount workload
 // directory, which would collide with the mount q8s adds for opted-in pods.
 func validatePodSpecShape(kind string, spec *corev1.PodSpec) error {
+	if err := validateContainerRestartPolicies(kind, spec); err != nil {
+		return err
+	}
+	if err := validateContainerNamesUnique(kind, spec); err != nil {
+		return err
+	}
 	if err := validateWorkloadMountConflict(kind, spec); err != nil {
 		return err
 	}
@@ -680,6 +687,45 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec) error {
 		return err
 	}
 	return validatePodProbes(kind, spec)
+}
+
+// validateContainerRestartPolicies rejects a container-level restartPolicy q8s
+// cannot honor. Kubernetes accepts exactly Always, and only on an init
+// container (a native sidecar); a regular container must leave the field
+// unset. The handlers answer 422 for an unsupported value instead of silently
+// running the container as a plain init container or app container.
+func validateContainerRestartPolicies(kind string, spec *corev1.PodSpec) error {
+	if spec == nil {
+		return nil
+	}
+	for i, c := range spec.InitContainers {
+		if c.RestartPolicy != nil && *c.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+			return fmt.Errorf("%s: spec.initContainers[%d] %q: Unsupported value: %q: the only supported container restartPolicy is Always", kind, i, c.Name, *c.RestartPolicy)
+		}
+	}
+	for i, c := range spec.Containers {
+		if c.RestartPolicy != nil {
+			return fmt.Errorf("%s: spec.containers[%d] %q: Forbidden: restartPolicy must not be set for non-init containers", kind, i, c.Name)
+		}
+	}
+	return nil
+}
+
+// validateContainerNamesUnique rejects a name used by two containers. Init
+// and app containers share one .container filename family, so a clash would
+// render one unit over the other.
+func validateContainerNamesUnique(kind string, spec *corev1.PodSpec) error {
+	if spec == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(spec.Containers)+len(spec.InitContainers))
+	for _, c := range quadlet.AllContainers(spec) {
+		if seen[c.Name] {
+			return fmt.Errorf("%s has duplicate container name %q", kind, c.Name)
+		}
+		seen[c.Name] = true
+	}
+	return nil
 }
 
 // validateWorkloadMountConflict rejects a container that mounts a volume at
@@ -718,6 +764,20 @@ func validatePodProbes(kind string, spec *corev1.PodSpec) error {
 			return fmt.Errorf("%s: container %q: %w", kind, c.Name, err)
 		}
 	}
+	for i := range spec.InitContainers {
+		c := spec.InitContainers[i]
+		if !quadlet.IsNativeSidecar(c) {
+			// Kubernetes rejects probes on a plain init container: it runs
+			// once to completion and there is nothing to probe afterwards.
+			if c.LivenessProbe != nil || c.ReadinessProbe != nil || c.StartupProbe != nil {
+				return fmt.Errorf("%s: init container %q: probes are not supported on init containers", kind, c.Name)
+			}
+			continue
+		}
+		if err := quadlet.ValidateProbes(c); err != nil {
+			return fmt.Errorf("%s: init container %q: %w", kind, c.Name, err)
+		}
+	}
 	return nil
 }
 
@@ -732,8 +792,7 @@ func validatePodExecStrings(kind string, spec *corev1.PodSpec) error {
 	if spec == nil {
 		return nil
 	}
-	for i := range spec.Containers {
-		c := spec.Containers[i]
+	for _, c := range quadlet.AllContainers(spec) {
 		if err := quadlet.ValidateCommandArgsEnv(c); err != nil {
 			return fmt.Errorf("%s: container %q: %w", kind, c.Name, err)
 		}
@@ -788,10 +847,7 @@ func validatePodAnnotations(kind string, spec *corev1.PodSpec, labels, annotatio
 	if err := validatePodSpecShape(kind, spec); err != nil {
 		return err
 	}
-	containers := 0
-	if spec != nil {
-		containers = len(spec.Containers)
-	}
+	podShape := quadlet.IsPodShape(spec)
 	if _, ok := annotations[quadlet.AnnotationSocketActivation]; ok {
 		pod := &corev1.Pod{}
 		pod.Annotations = annotations
@@ -801,7 +857,7 @@ func validatePodAnnotations(kind string, spec *corev1.PodSpec, labels, annotatio
 		if err := quadlet.ValidateSocketActivation(pod); err != nil {
 			return fmt.Errorf("%s: %w", kind, err)
 		}
-		if containers > 1 {
+		if podShape {
 			return fmt.Errorf("%s: annotation %s is not supported on multi-container pods", kind, quadlet.AnnotationSocketActivation)
 		}
 		if replicas > 1 {
@@ -813,7 +869,7 @@ func validatePodAnnotations(kind string, spec *corev1.PodSpec, labels, annotatio
 		if err != nil {
 			return fmt.Errorf("%s: annotation %s: value %q is invalid: must be a boolean", kind, annAttachAllNetworks, v)
 		}
-		if attachAll && containers > 1 {
+		if attachAll && podShape {
 			return fmt.Errorf("%s: annotation %s is not supported on multi-container pods", kind, annAttachAllNetworks)
 		}
 		if attachAll && replicas > 1 {

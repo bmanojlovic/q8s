@@ -1678,6 +1678,10 @@ type ContainerSyncState struct {
 	ExitedAt  time.Time
 	ExitCode  int
 	Seen      bool
+	// RestartCount is the number of automatic restarts observed for the
+	// container. Only init containers derive it from systemd (NRestarts);
+	// Podman's listing has no equivalent field, so app containers leave it 0.
+	RestartCount int
 }
 
 // isCrashLooping reports whether the container has restarted after an error.
@@ -1834,7 +1838,7 @@ func syncPodStartTime(pod *corev1.Pod) bool {
 // container is not observable yet and counts as pending/not ready. Ready
 // follows the same rules as UpdatePodPhase: running, not crash-looping, and
 // healthy (or no health check).
-func (s *Store) UpdatePodContainerPhases(ns, name string, phase corev1.PodPhase, states map[string]ContainerSyncState) {
+func (s *Store) UpdatePodContainerPhases(ns, name string, phase corev1.PodPhase, states map[string]ContainerSyncState, initStates ...map[string]ContainerSyncState) {
 	phaseChanged := false
 	var uid types.UID
 	_ = s.mutate(func() (bool, error) {
@@ -1891,6 +1895,19 @@ func (s *Store) UpdatePodContainerPhases(ns, name string, phase corev1.PodPhase,
 		}
 		pod.Status.ContainerStatuses = statuses
 
+		if len(pod.Spec.InitContainers) > 0 {
+			initObservations := map[string]ContainerSyncState{}
+			if len(initStates) > 0 && initStates[0] != nil {
+				initObservations = initStates[0]
+			}
+			if syncInitContainerStatuses(s, pod, initObservations, phase) {
+				changed = true
+			}
+		} else if len(pod.Status.InitContainerStatuses) > 0 {
+			pod.Status.InitContainerStatuses = nil
+			changed = true
+		}
+
 		if syncPodStartTime(pod) {
 			changed = true
 		}
@@ -1908,6 +1925,86 @@ func (s *Store) UpdatePodContainerPhases(ns, name string, phase corev1.PodPhase,
 			s.recordEvent("Pod", ns, name, uid, evType, reason, msg)
 		}
 	}
+}
+
+// syncInitContainerStatuses rebuilds status.initContainerStatuses from the
+// observations. Every init container is listed in spec order. A plain init
+// container is observed from its systemd unit (quadlet runs it with --rm, so a
+// finished container is not in the Podman listing); a native sidecar is
+// observed like an app container. Reports whether anything changed.
+func syncInitContainerStatuses(s *Store, pod *corev1.Pod, states map[string]ContainerSyncState, phase corev1.PodPhase) bool {
+	old := make(map[string]corev1.ContainerStatus, len(pod.Status.InitContainerStatuses))
+	for _, cs := range pod.Status.InitContainerStatuses {
+		old[cs.Name] = cs
+	}
+	changed := false
+	statuses := make([]corev1.ContainerStatus, 0, len(pod.Spec.InitContainers))
+	for _, c := range pod.Spec.InitContainers {
+		cs, ok := old[c.Name]
+		if !ok {
+			cs = corev1.ContainerStatus{Name: c.Name, Image: c.Image}
+			changed = true
+		}
+		if cs.Image == "" {
+			cs.Image = c.Image
+		}
+		obs := states[c.Name]
+		if previousContainer(pod, obs) {
+			obs = ContainerSyncState{Phase: corev1.PodPending}
+		}
+		if obs.Seen {
+			if applyContainerObservation(&cs, obs, phase) {
+				changed = true
+			}
+		} else if cs.State.Terminated == nil && cs.State.Running == nil {
+			// An init container with no observation has not run yet. Do not
+			// let a Failed pod phase turn every not-started init container
+			// into a terminated one; it is still waiting its turn.
+			waiting := waitingState(&cs)
+			if !reflect.DeepEqual(cs.State, waiting) {
+				cs.State = waiting
+				changed = true
+			}
+			if cs.Started == nil || *cs.Started {
+				cs.Started = boolPtr(false)
+				changed = true
+			}
+		}
+		if cs.RestartCount != int32(obs.RestartCount) {
+			cs.RestartCount = int32(obs.RestartCount)
+			changed = true
+		}
+		s.noteRunStart(pod, &cs)
+		if ready := initContainerReady(c, &cs, obs); cs.Ready != ready {
+			cs.Ready = ready
+			changed = true
+		}
+		statuses = append(statuses, cs)
+	}
+	if len(statuses) != len(pod.Status.InitContainerStatuses) {
+		changed = true
+	} else {
+		for i := range statuses {
+			if statuses[i].Name != pod.Status.InitContainerStatuses[i].Name {
+				changed = true
+				break
+			}
+		}
+	}
+	pod.Status.InitContainerStatuses = statuses
+	return changed
+}
+
+// initContainerReady reports the ready flag for an init container. A plain
+// init container is ready once it completed successfully; a native sidecar is
+// ready exactly like an app container while it runs. Readiness of the pod
+// itself (and kubectl's READY count) uses only app containers.
+func initContainerReady(c corev1.Container, cs *corev1.ContainerStatus, obs ContainerSyncState) bool {
+	if quadlet.IsNativeSidecar(c) {
+		return obs.Phase == corev1.PodRunning && !isCrashLooping(cs) &&
+			(obs.Health == "" || obs.Health == "healthy")
+	}
+	return cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0
 }
 
 // UpdatePodRestartInfo updates a pod's per-container restart count and last
@@ -2016,12 +2113,13 @@ func isPVCWaitCondition(c corev1.PodCondition) bool {
 }
 
 // syncPodConditions derives the pod conditions from the container statuses:
-// PodScheduled and Initialized are always true on the single node, Ready and
-// ContainersReady follow the containers' ready flags. kubectl run --attach
-// (and kubectl wait --for=condition=Ready) wait for Ready=True, so a pod
-// without conditions was never attachable. A condition keeps its
-// lastTransitionTime while its status does not change. Reports whether
-// anything changed.
+// PodScheduled is always true on the single node, Initialized follows the init
+// containers, and Ready and ContainersReady follow the app containers' ready
+// flags (plain init containers never make a pod unready once they completed).
+// kubectl run --attach (and kubectl wait --for=condition=Ready) wait for
+// Ready=True, so a pod without conditions was never attachable. A condition
+// keeps its lastTransitionTime while its status does not change. Reports
+// whether anything changed.
 func syncPodConditions(pod *corev1.Pod) bool {
 	ready := len(pod.Status.ContainerStatuses) > 0
 	for _, cs := range pod.Status.ContainerStatuses {
@@ -2031,7 +2129,7 @@ func syncPodConditions(pod *corev1.Pod) bool {
 	}
 	want := map[corev1.PodConditionType]bool{
 		corev1.PodScheduled:    true,
-		corev1.PodInitialized:  true,
+		corev1.PodInitialized:  podInitialized(pod),
 		corev1.ContainersReady: ready,
 		corev1.PodReady:        ready,
 	}
@@ -2070,6 +2168,36 @@ func syncPodConditions(pod *corev1.Pod) bool {
 		pod.Status.Conditions = conds
 	}
 	return changed
+}
+
+// podInitialized reports whether every init container has finished its init
+// work: a plain init container must have terminated with exit code 0, a native
+// sidecar only has to have started (it keeps running afterwards). A pod with no
+// init containers is always initialized.
+func podInitialized(pod *corev1.Pod) bool {
+	if len(pod.Spec.InitContainers) == 0 {
+		return true
+	}
+	statuses := make(map[string]corev1.ContainerStatus, len(pod.Status.InitContainerStatuses))
+	for _, cs := range pod.Status.InitContainerStatuses {
+		statuses[cs.Name] = cs
+	}
+	for _, c := range pod.Spec.InitContainers {
+		cs, ok := statuses[c.Name]
+		if !ok {
+			return false
+		}
+		if quadlet.IsNativeSidecar(c) {
+			if !startedValue(cs.Started) && cs.State.Running == nil && cs.State.Terminated == nil {
+				return false
+			}
+			continue
+		}
+		if cs.State.Terminated == nil || cs.State.Terminated.ExitCode != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // podPhaseEvent maps a pod phase transition to an event; Pending isn't

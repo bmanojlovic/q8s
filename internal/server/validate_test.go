@@ -1,6 +1,7 @@
 package server
 
 import (
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -44,8 +45,16 @@ func TestValidateSingleContainer(t *testing.T) {
 				Containers:     []corev1.Container{container},
 				InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
 			},
-			allow:   true,
-			wantErr: "pod spec has 1 initContainers: initContainers are not supported",
+			allow: true,
+		},
+		{
+			name: "one container plus init container in a Job",
+			spec: &corev1.PodSpec{
+				Containers:     []corev1.Container{container},
+				InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
+			},
+			allow:   false,
+			wantErr: "pod spec has 1 initContainers: initContainers in Jobs/CronJobs are not supported yet",
 		},
 		{
 			name: "one container plus ephemeral container",
@@ -90,5 +99,86 @@ func TestValidateUserNSSizeAnnotation(t *testing.T) {
 	}
 	if err := validateUserNSSizeAnnotation("pod", nil); err != nil {
 		t.Errorf("missing annotation was rejected: %v", err)
+	}
+}
+
+func TestValidateInitContainerRestartPolicy(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	onFailure := corev1.ContainerRestartPolicy("OnFailure")
+	spec := func(policy *corev1.ContainerRestartPolicy) *corev1.PodSpec {
+		return &corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
+			InitContainers: []corev1.Container{{
+				Name:          "demo-sidecar",
+				Image:         "envoy:1.31",
+				RestartPolicy: policy,
+			}},
+		}
+	}
+	if err := validatePodSpecShape("pod spec", spec(nil)); err != nil {
+		t.Errorf("no init restartPolicy: unexpected error %v", err)
+	}
+	if err := validatePodSpecShape("pod spec", spec(&always)); err != nil {
+		t.Errorf("restartPolicy Always: unexpected error %v", err)
+	}
+	for _, policy := range []*corev1.ContainerRestartPolicy{&onFailure} {
+		err := validatePodSpecShape("pod spec", spec(policy))
+		if err == nil || !strings.Contains(err.Error(), "the only supported container restartPolicy is Always") {
+			t.Errorf("restartPolicy %q: got %v, want the Always-only error", *policy, err)
+		}
+	}
+
+	// A regular container must not carry a container-level restartPolicy.
+	app := &corev1.PodSpec{Containers: []corev1.Container{{Name: "demo-app", Image: "nginx:latest", RestartPolicy: &always}}}
+	if err := validatePodSpecShape("pod spec", app); err == nil {
+		t.Error("app container restartPolicy was accepted")
+	}
+}
+
+func TestValidateProbesOnInitContainers(t *testing.T) {
+	probe := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+	plain := &corev1.PodSpec{
+		Containers:     []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
+		InitContainers: []corev1.Container{{Name: "demo-init", Image: "busybox:1.36", ReadinessProbe: probe}},
+	}
+	if err := validatePodProbes("pod spec", plain); err == nil {
+		t.Fatal("a probe on a plain init container was accepted")
+	}
+
+	always := corev1.ContainerRestartPolicyAlways
+	sidecar := &corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
+		InitContainers: []corev1.Container{{
+			Name:           "demo-sidecar",
+			Image:          "envoy:1.31",
+			RestartPolicy:  &always,
+			ReadinessProbe: probe,
+		}},
+	}
+	if err := validatePodProbes("pod spec", sidecar); err != nil {
+		t.Fatalf("a probe on a native sidecar was rejected: %v", err)
+	}
+}
+
+func TestValidateInitContainerNameClash(t *testing.T) {
+	spec := &corev1.PodSpec{
+		Containers:     []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
+		InitContainers: []corev1.Container{{Name: "demo-app", Image: "busybox:1.36"}},
+	}
+	err := validatePodSpecShape("pod spec", spec)
+	if err == nil || !strings.Contains(err.Error(), `duplicate container name "demo-app"`) {
+		t.Fatalf("got %v, want the duplicate container name error", err)
+	}
+}
+
+func TestValidateEphemeralContainersStillRejected(t *testing.T) {
+	spec := &corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
+		EphemeralContainers: []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", Image: "busybox:1.36"},
+		}},
+	}
+	if err := validateSingleContainer("pod spec", spec, true); err == nil {
+		t.Fatal("ephemeralContainers were accepted")
 	}
 }

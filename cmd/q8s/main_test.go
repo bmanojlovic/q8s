@@ -628,3 +628,182 @@ func TestUninstallQuadletFilesUseBothNames(t *testing.T) {
 		}
 	}
 }
+
+// --- init container status derivation ---
+
+func initStatusPod() *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app", Image: "nginx:latest"}},
+			InitContainers: []corev1.Container{
+				{Name: "first", Image: "busybox:1.36"},
+				{Name: "second", Image: "busybox:1.36"},
+			},
+		},
+	}
+}
+
+// fakeUnitStates answers UnitState lookups from a map, the way the systemd
+// fake used elsewhere in these tests answers systemctl.
+func fakeUnitStates(states map[string]*systemd.UnitState) func(string) (*systemd.UnitState, error) {
+	return func(name string) (*systemd.UnitState, error) {
+		return states[name], nil
+	}
+}
+
+func TestInitContainerStatesPlainFromUnits(t *testing.T) {
+	pod := initStatusPod()
+	states := fakeUnitStates(map[string]*systemd.UnitState{
+		"default_demo_first.service":  {Active: "active", Sub: "exited", Result: "success", MainStart: time.Unix(1700000000, 0)},
+		"default_demo_second.service": {Active: "activating", Sub: "start", MainStart: time.Unix(1700000060, 0)},
+	})
+	got := initContainerStates(pod, nil, states)
+	if got["first"].Phase != corev1.PodSucceeded {
+		t.Errorf("first phase = %q, want Succeeded", got["first"].Phase)
+	}
+	if got["first"].ExitCode != 0 || !got["first"].Seen {
+		t.Errorf("first observation = %+v, want a seen exit 0", got["first"])
+	}
+	if got["second"].Phase != corev1.PodRunning {
+		t.Errorf("second phase = %q, want Running while the unit is activating", got["second"].Phase)
+	}
+}
+
+func TestInitContainerStatesFailedUnitCarriesExitCode(t *testing.T) {
+	pod := initStatusPod()
+	states := fakeUnitStates(map[string]*systemd.UnitState{
+		"default_demo_first.service": {Active: "failed", Result: "exit-code", ExitCode: 2, NRestarts: 3},
+	})
+	got := initContainerStates(pod, nil, states)
+	if got["first"].Phase != corev1.PodFailed || got["first"].ExitCode != 2 {
+		t.Errorf("first observation = %+v, want Failed with exit code 2", got["first"])
+	}
+	if got["first"].RestartCount != 3 {
+		t.Errorf("restart count = %d, want 3", got["first"].RestartCount)
+	}
+	if got["second"].Phase != corev1.PodPending {
+		t.Errorf("second phase = %q, want Pending before its unit exists", got["second"].Phase)
+	}
+}
+
+func TestInitContainerStatesNativeSidecarFromPodman(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app", Image: "nginx:latest"}},
+			InitContainers: []corev1.Container{
+				{Name: "proxy", Image: "envoy:1.31", RestartPolicy: &always},
+			},
+		},
+	}
+	infos := []podman.ContainerInfo{{
+		State:  "running",
+		Status: "Up 2 minutes (healthy)",
+		Labels: map[string]string{"io.kubernetes.container.name": "proxy"},
+	}}
+	states := fakeUnitStates(map[string]*systemd.UnitState{
+		"default_demo_proxy.service": {Active: "active", Sub: "running", NRestarts: 1},
+	})
+	got := initContainerStates(pod, infos, states)
+	if got["proxy"].Phase != corev1.PodRunning {
+		t.Errorf("proxy phase = %q, want Running from Podman", got["proxy"].Phase)
+	}
+	if got["proxy"].Health != "healthy" || got["proxy"].RestartCount != 1 {
+		t.Errorf("proxy observation = %+v, want healthy with restart count 1", got["proxy"])
+	}
+}
+
+func TestPodShapeStatesWaitsForInit(t *testing.T) {
+	pod := initStatusPod()
+	appRunning := []podman.ContainerInfo{{
+		State:  "running",
+		Labels: map[string]string{"io.kubernetes.container.name": "app"},
+	}}
+	init := map[string]store.ContainerSyncState{
+		"first":  {Phase: corev1.PodSucceeded, Seen: true},
+		"second": {Phase: corev1.PodRunning, Seen: true},
+	}
+	phase, appStates := podShapeStates(pod, appRunning, init)
+	if phase != corev1.PodPending {
+		t.Fatalf("phase = %q, want Pending while only one init container finished", phase)
+	}
+	if appStates["app"].Phase != corev1.PodRunning {
+		t.Fatalf("app state = %+v, want the app observation kept", appStates["app"])
+	}
+
+	init["second"] = store.ContainerSyncState{Phase: corev1.PodSucceeded, Seen: true}
+	phase, _ = podShapeStates(pod, appRunning, init)
+	if phase != corev1.PodRunning {
+		t.Fatalf("phase = %q, want Running once every init container finished", phase)
+	}
+}
+
+func TestPodShapeStatesInitFailed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy corev1.RestartPolicy
+		want   corev1.PodPhase
+	}{
+		{"Never", corev1.RestartPolicyNever, corev1.PodFailed},
+		{"Always", corev1.RestartPolicyAlways, corev1.PodPending},
+		{"OnFailure", corev1.RestartPolicyOnFailure, corev1.PodPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := initStatusPod()
+			pod.Spec.RestartPolicy = tc.policy
+			init := map[string]store.ContainerSyncState{
+				"first":  {Phase: corev1.PodFailed, Seen: true, ExitCode: 1, RestartCount: 2},
+				"second": {Phase: corev1.PodPending},
+			}
+			phase, _ := podShapeStates(pod, nil, init)
+			if phase != tc.want {
+				t.Fatalf("phase = %q, want %q", phase, tc.want)
+			}
+		})
+	}
+}
+
+func TestInitProgressNativeSidecarStartedFromPreviousStatus(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app", Image: "nginx:latest"}},
+			InitContainers: []corev1.Container{
+				{Name: "proxy", Image: "envoy:1.31", RestartPolicy: &always},
+			},
+		},
+		Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{
+			Name:    "proxy",
+			Started: boolPtr(true),
+		}}},
+	}
+	// The sidecar is in its restart window, so Podman lists nothing right
+	// now; the pod is still initialized.
+	complete, _ := initProgress(pod, map[string]store.ContainerSyncState{"proxy": {Phase: corev1.PodPending}})
+	if !complete {
+		t.Fatal("a native sidecar that already started must not block initialization again")
+	}
+}
+
+func TestAppContainerStatesFromUnitsAfterContainerGone(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default", CreationTimestamp: metav1.NewTime(time.Unix(1700000000, 0))},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers:    []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
+		},
+	}
+	states := fakeUnitStates(map[string]*systemd.UnitState{
+		"default_demo_demo-app.service": {Active: "inactive", Sub: "dead", Result: "success", MainStart: time.Unix(1700000100, 0)},
+	})
+	phase, obs := appContainerStatesFromUnits(pod, states)
+	if phase != corev1.PodSucceeded {
+		t.Fatalf("phase = %q, want Succeeded for a completed restartPolicy Never unit", phase)
+	}
+	if obs["demo-app"].Phase != corev1.PodSucceeded || !obs["demo-app"].Seen {
+		t.Fatalf("app observation = %+v, want a seen Succeeded", obs["demo-app"])
+	}
+}

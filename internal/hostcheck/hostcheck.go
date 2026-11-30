@@ -1245,11 +1245,11 @@ func expectedLegacyArtifacts(env Env, st *store.Store) legacyArtifacts {
 	}
 	addPod := func(pod *corev1.Pod) {
 		ns, name := pod.Namespace, pod.Name
-		if len(pod.Spec.Containers) > 1 {
+		if quadlet.IsPodShape(&pod.Spec) {
 			addFile(env.Dirs.Quadlet,
 				names.LegacyHost(names.KindPodFile, ns, name),
 				names.LegacyHost(names.KindPodUnit, ns, name))
-			for _, c := range pod.Spec.Containers {
+			for _, c := range quadlet.AllContainers(&pod.Spec) {
 				unit := names.LegacyHost(names.KindPodContainerService, ns, name, c.Name)
 				addFile(env.Dirs.Quadlet,
 					names.LegacyHost(names.KindPodContainerFile, ns, name, c.Name), unit)
