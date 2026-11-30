@@ -807,3 +807,120 @@ func TestAppContainerStatesFromUnitsAfterContainerGone(t *testing.T) {
 		t.Fatalf("app observation = %+v, want a seen Succeeded", obs["demo-app"])
 	}
 }
+
+func TestUninstallCoversJobAndCronJobInitContainers(t *testing.T) {
+	st := store.New()
+	if _, err := st.CreateJob(&batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default"},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "prepare", Image: "busybox"}},
+				Containers:     []corev1.Container{{Name: "batch", Image: "busybox"}},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	if _, err := st.CreateCronJob(&batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: "default"},
+		Spec: batchv1.CronJobSpec{
+			Schedule: "0 3 * * *",
+			JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						InitContainers: []corev1.Container{{Name: "prepare", Image: "busybox"}},
+						Containers:     []corev1.Container{{Name: "nightly", Image: "busybox"}},
+					},
+				},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCronJob: %v", err)
+	}
+
+	units := strings.Join(flattenGroups(uninstallUnits(st)), "\n")
+	for _, want := range []string{
+		"default_batch__jobpod-pod.service",
+		"default_batch__jobpod_prepare.service",
+		"default_nightly__cronpod-pod.service",
+		"default_nightly__cronpod_prepare.service",
+	} {
+		if !strings.Contains(units, want) {
+			t.Errorf("uninstall units missing %q:\n%s", want, units)
+		}
+	}
+
+	d := dirs{quadletDir: "/quadlets", systemdDir: "/units"}
+	paths := strings.Join(uninstallQuadletFiles(st, d), "\n")
+	for _, want := range []string{
+		"/quadlets/default_batch__jobpod.pod",
+		"/quadlets/default_batch__jobpod_prepare.container",
+		"/quadlets/default_nightly__cronpod.pod",
+		"/quadlets/default_nightly__cronpod_prepare.container",
+	} {
+		if !strings.Contains(paths, want) {
+			t.Errorf("uninstall files missing %q:\n%s", want, paths)
+		}
+	}
+
+	pods := strings.Join(uninstallPodNames(st), "\n")
+	for _, want := range []string{"default_batch__jobpod", "default_nightly__cronpod"} {
+		if !strings.Contains(pods, want) {
+			t.Errorf("uninstall pods missing %q:\n%s", want, pods)
+		}
+	}
+}
+
+func TestJobInitStatesFailedNever(t *testing.T) {
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default"},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			RestartPolicy:  corev1.RestartPolicyNever,
+			InitContainers: []corev1.Container{{Name: "prepare", Image: "busybox"}},
+			Containers:     []corev1.Container{{Name: "app", Image: "busybox"}},
+		}}},
+	}
+	states := fakeUnitStates(map[string]*systemd.UnitState{
+		"default_batch__jobpod_prepare.service": {Active: "failed", Result: "exit-code", ExitCode: 2},
+	})
+	initStates := jobInitStates(job, states)
+	complete, failed := initProgress(&corev1.Pod{Spec: job.Spec.Template.Spec}, initStates)
+	if complete || !failed {
+		t.Fatalf("initProgress = complete %v failed %v, want an incomplete failed init", complete, failed)
+	}
+}
+
+func TestJobStatusCountsInitFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		policy     corev1.RestartPolicy
+		wantActive int32
+		wantFailed int32
+	}{
+		{"Never", corev1.RestartPolicyNever, 0, 1},
+		{"OnFailure", corev1.RestartPolicyOnFailure, 1, 0},
+		{"Always", corev1.RestartPolicyAlways, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default"},
+				Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					RestartPolicy:  tc.policy,
+					InitContainers: []corev1.Container{{Name: "prepare", Image: "busybox"}},
+					Containers:     []corev1.Container{{Name: "app", Image: "busybox"}},
+				}}},
+			}
+			states := fakeUnitStates(map[string]*systemd.UnitState{
+				"default_batch__jobpod_prepare.service": {Active: "failed", Result: "exit-code", ExitCode: 2},
+				"default_batch__job.service":            {Active: "inactive", Result: "success"},
+			})
+			active, succeeded, failed, ok := jobStatusCounts(job, states)
+			if !ok {
+				t.Fatal("jobStatusCounts reported no status")
+			}
+			if active != tc.wantActive || failed != tc.wantFailed || succeeded != 0 {
+				t.Fatalf("counts = %d/%d/%d, want %d/0/%d", active, succeeded, failed, tc.wantActive, tc.wantFailed)
+			}
+		})
+	}
+}

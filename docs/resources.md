@@ -1,6 +1,6 @@
 # Supported Resources
 
-Pods and Deployments accept one or more containers; multiple containers run as one Podman pod. Jobs and CronJobs run exactly one container; sidecars and `initContainers` there are rejected, as are `ephemeralContainers` everywhere.
+Pods and Deployments accept one or more app containers and any number of `initContainers`; multiple containers run as one Podman pod. Jobs and CronJobs accept any number of `initContainers` (including native sidecars) and exactly one app container. `ephemeralContainers` are rejected everywhere.
 
 ## Init containers and native sidecars
 
@@ -9,6 +9,10 @@ A Pod or Deployment pod template may set `spec.initContainers`. They run one at 
 An init container with `restartPolicy: Always` is a native sidecar. It starts in spec order like an init container, but it keeps running for the pod's lifetime and is restarted when it exits, so the next init container or the app containers start as soon as it has started. Later units order after it with `Wants=`/`After=`, not `Requires=`: systemd restarts the dependents of a `Requires=` unit together with it, while in Kubernetes a sidecar restart leaves the app containers running. Kubernetes accepts only `Always` as a container-level restartPolicy; any other value is rejected with 422. Probes are allowed on a native sidecar and rejected on a plain init container.
 
 `status.initContainerStatuses` lists every init container in spec order. `kubectl get pods` shows `Init:N/M` while init containers run, and `Init:Error` or `Init:CrashLoopBackOff` when one fails; the READY count covers app containers only. Restarting an app container does not rerun init containers, but a rollout, a recreated pod or a host reboot does.
+
+A Job or CronJob with `spec.initContainers` (or `spec.jobTemplate.spec.template.spec.initContainers`) also renders as a Podman pod. The pod has its own generated name, `<ns>_<job>__jobpod` or `<ns>_<cronjob>__cronpod`, so it can never collide with a Pod or Deployment instance. The init containers use the same `<ns>_<job>__jobpod_<container>` units and the same ordering as a Pod. The app container keeps exactly the unit file, service and container name it had without init containers, so the CronJob timer, the run history in the journal and the log selection do not change. Starting that app unit brings up the pod and its init containers.
+
+Every run, including every CronJob trigger, runs the init containers again. The run ends when the app container exits: its exit code is the run's result. The app unit then stops the pod, which stops the native sidecars; a sidecar never keeps a run alive and its exit code does not count. A plain init container that fails is retried under `restartPolicy: OnFailure` or `Always`. Under `restartPolicy: Never` the app container never starts, no journal invocation exists for the app unit, and the Job becomes Failed with `status.failed: 1` and a Failed condition; the init unit also stops the pod so a later CronJob trigger starts init from scratch. The derived Job or CronJob run pod carries `initContainerStatuses`, and `kubectl logs <job pod> -c <init or sidecar>` selects that container's unit and run in the journal.
 
 A Pod, Deployment, Job or CronJob owns every Podman container, systemd unit,
 EnvironmentFile and emptyDir volume name it generates. Creating one, or

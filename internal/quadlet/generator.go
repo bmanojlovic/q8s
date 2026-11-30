@@ -14,6 +14,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"q8s/internal/cronruns"
 	"q8s/internal/names"
 )
@@ -543,6 +544,187 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 	// No [Install] — the job is started on demand, not by a target.
 
 	return withTemplateHash([]byte(b.String())), nil
+}
+
+// JobUnits renders every quadlet file of a Job. A Job without init containers
+// keeps the historic single .container from JobContainer byte for byte. With
+// init containers it renders as a Podman pod: a .pod, one .container per init
+// container, and the app container under exactly the file, service and
+// ContainerName it has today, so the timer, run history and logs keep working.
+func JobUnits(name string, job *batchv1.Job, configDir string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, workload ...WorkloadMount) (map[string][]byte, error) {
+	spec := job.Spec.Template.Spec
+	if !IsPodShape(&spec) {
+		content, err := JobContainer(name, job, configDir, pvcMap, envFile, workload...)
+		if err != nil {
+			return nil, err
+		}
+		return map[string][]byte{
+			names.Host(names.KindJobFile, job.Namespace, name): content,
+		}, nil
+	}
+	if err := validateRefName("job name", name); err != nil {
+		return nil, err
+	}
+	if err := validateRefName("job namespace", job.Namespace); err != nil {
+		return nil, err
+	}
+	if len(spec.Containers) == 0 {
+		return nil, fmt.Errorf("job has no containers")
+	}
+	if len(spec.Containers) > 1 {
+		return nil, fmt.Errorf("job %s/%s has %d containers: only one app container is supported", job.Namespace, name, len(spec.Containers))
+	}
+	ns := job.Namespace
+	podName := name + "__jobpod"
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        podName,
+			Namespace:   ns,
+			Labels:      job.Spec.Template.Labels,
+			Annotations: job.Spec.Template.Annotations,
+		},
+		Spec: spec,
+	}
+	podBase := names.Host(names.KindJobPod, ns, name)
+	podFile := names.Host(names.KindJobPodFile, ns, name)
+	podService := names.Host(names.KindJobPodUnit, ns, name)
+	base := containerRender{
+		pod:            pod,
+		podName:        podName,
+		configDir:      configDir,
+		pvcMap:         pvcMap,
+		envFile:        envFile,
+		standalone:     false,
+		workload:       workloadMountArg(workload),
+		identity:       &workloadIdentity{kind: "job", name: job.Name, podBase: podBase},
+		description:    fmt.Sprintf("Job %s/%s", ns, name),
+		volumeWorkload: JobEnvBaseName(name),
+		volumeOwner:    name,
+	}
+	return renderPodFiles(podName, pod, base, podUnitLayout{
+		podFile:         podFile,
+		podService:      podService,
+		validatePodName: false,
+		initContainerName: func(c corev1.Container) string {
+			return names.Host(names.KindJobPodContainer, ns, name, c.Name)
+		},
+		initContainerFile: func(c corev1.Container) string {
+			return names.Host(names.KindJobPodContainerFile, ns, name, c.Name)
+		},
+		initContainerService: func(c corev1.Container) string {
+			return names.Host(names.KindJobPodContainerService, ns, name, c.Name)
+		},
+		appContainerName: func(c corev1.Container) string {
+			return cronruns.JobContainerName(ns, name)
+		},
+		appContainerFile: func(c corev1.Container) string {
+			return names.Host(names.KindJobFile, ns, name)
+		},
+		appContainerService: func(c corev1.Container) string {
+			return cronruns.JobUnitName(ns, name)
+		},
+		adjustInit: func(r *containerRender, _ corev1.Container) {
+			r.stopPodOnFailure = podService
+			// Not installed: an [Install] on a member would start it at
+			// boot, pull in the pod (BindsTo) and, through the pod's Wants=
+			// on every member, run the Job again.
+			r.noInstall = true
+		},
+		adjustApp: func(r *containerRender, _ corev1.Container) {
+			r.jobApp = true
+			r.stopPodUnit = podService
+			r.noInstall = true
+		},
+	})
+}
+
+// CronJobUnits is JobUnits for a CronJob's pod template. The timer and the app
+// unit keep their names, so CronTimer and the run history do not change.
+func CronJobUnits(name string, cj *batchv1.CronJob, configDir string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, workload ...WorkloadMount) (map[string][]byte, error) {
+	spec := cj.Spec.JobTemplate.Spec.Template.Spec
+	if !IsPodShape(&spec) {
+		content, err := CronContainer(name, cj, configDir, pvcMap, envFile, workload...)
+		if err != nil {
+			return nil, err
+		}
+		return map[string][]byte{
+			names.Host(names.KindCronJobFile, cj.Namespace, name): content,
+		}, nil
+	}
+	if err := validateRefName("cronjob name", name); err != nil {
+		return nil, err
+	}
+	if err := validateRefName("cronjob namespace", cj.Namespace); err != nil {
+		return nil, err
+	}
+	if len(spec.Containers) == 0 {
+		return nil, fmt.Errorf("cronjob has no containers")
+	}
+	if len(spec.Containers) > 1 {
+		return nil, fmt.Errorf("cronjob %s/%s has %d containers: only one app container is supported", cj.Namespace, name, len(spec.Containers))
+	}
+	ns := cj.Namespace
+	podName := name + "__cronpod"
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        podName,
+			Namespace:   ns,
+			Labels:      cj.Spec.JobTemplate.Spec.Template.Labels,
+			Annotations: cj.Spec.JobTemplate.Spec.Template.Annotations,
+		},
+		Spec: spec,
+	}
+	podBase := names.Host(names.KindCronJobPod, ns, name)
+	podFile := names.Host(names.KindCronJobPodFile, ns, name)
+	podService := names.Host(names.KindCronJobPodUnit, ns, name)
+	base := containerRender{
+		pod:            pod,
+		podName:        podName,
+		configDir:      configDir,
+		pvcMap:         pvcMap,
+		envFile:        envFile,
+		standalone:     false,
+		workload:       workloadMountArg(workload),
+		identity:       &workloadIdentity{kind: "cronjob", name: cj.Name, podBase: podBase},
+		description:    fmt.Sprintf("CronJob %s/%s", ns, name),
+		volumeWorkload: CronJobEnvBaseName(name),
+		volumeOwner:    name,
+	}
+	return renderPodFiles(podName, pod, base, podUnitLayout{
+		podFile:         podFile,
+		podService:      podService,
+		validatePodName: false,
+		initContainerName: func(c corev1.Container) string {
+			return names.Host(names.KindCronJobPodContainer, ns, name, c.Name)
+		},
+		initContainerFile: func(c corev1.Container) string {
+			return names.Host(names.KindCronJobPodContainerFile, ns, name, c.Name)
+		},
+		initContainerService: func(c corev1.Container) string {
+			return names.Host(names.KindCronJobPodContainerService, ns, name, c.Name)
+		},
+		appContainerName: func(c corev1.Container) string {
+			return cronruns.ContainerName(ns, name)
+		},
+		appContainerFile: func(c corev1.Container) string {
+			return names.Host(names.KindCronJobFile, ns, name)
+		},
+		appContainerService: func(c corev1.Container) string {
+			return cronruns.UnitName(ns, name)
+		},
+		adjustInit: func(r *containerRender, _ corev1.Container) {
+			r.stopPodOnFailure = podService
+			// Not installed: an [Install] on a member would start it at
+			// boot, pull in the pod (BindsTo) and, through the pod's Wants=
+			// on every member, run the Job again.
+			r.noInstall = true
+		},
+		adjustApp: func(r *containerRender, _ corev1.Container) {
+			r.jobApp = true
+			r.stopPodUnit = podService
+			r.noInstall = true
+		},
+	})
 }
 
 // CronContainer generates the .container quadlet for a CronJob's pod template.

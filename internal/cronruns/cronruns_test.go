@@ -140,6 +140,33 @@ func TestRunsResourcesMessageEndsRun(t *testing.T) {
 	}
 }
 
+// A Job pod's app unit stops its pod as it exits, so systemd ends the run
+// with Stopped and sometimes logs no resources message at all. The run must
+// still end, and an exit status logged before it must still fail it.
+func TestRunsStoppedMessageEndsRun(t *testing.T) {
+	base := time.Unix(1700000000, 0).UTC()
+	src := fakeSource(false,
+		journalEntry("USER_INVOCATION_ID", "aaa", MessageIDStarted, base, ""),
+		journalEntry("USER_INVOCATION_ID", "aaa", MessageIDStopped, base.Add(time.Second), ""),
+		journalEntry("USER_INVOCATION_ID", "bbb", MessageIDStarted, base.Add(time.Minute), ""),
+		journalEntry("USER_INVOCATION_ID", "bbb", MessageIDExited, base.Add(time.Minute+time.Second), `,"EXIT_STATUS":"1"`),
+		journalEntry("USER_INVOCATION_ID", "bbb", MessageIDStopped, base.Add(time.Minute+2*time.Second), ""),
+	)
+	runs, err := src.Runs(context.Background(), "default", "cron")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("unexpected runs: %+v", runs)
+	}
+	if r := runs[1]; r.InvocationID != "aaa" || r.State != StateSucceeded || r.ExitStatus != 0 || !r.End.Equal(base.Add(time.Second)) {
+		t.Fatalf("stopped run: %+v", r)
+	}
+	if r := runs[0]; r.InvocationID != "bbb" || r.State != StateFailed || r.ExitStatus != 1 {
+		t.Fatalf("failed then stopped run: %+v", r)
+	}
+}
+
 // A failed run logs exit status, failed and then resources; the resources
 // message must not turn it into a success.
 func TestRunsFailedThenResources(t *testing.T) {

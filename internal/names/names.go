@@ -48,6 +48,25 @@ const (
 	KindCronJobService Kind = "cronjob-service"
 	KindCronJobTimer   Kind = "cronjob-timer"
 
+	// Job and CronJob init-container pods. A Job or CronJob with init
+	// containers runs as a Podman pod whose base carries a fixed "__jobpod" or
+	// "__cronpod" segment, so it can never collide with the host name of a Pod
+	// or Deployment instance (whose names cannot contain "_"). The app
+	// container keeps the KindJob/KindCronJob names above.
+	KindJobPod                 Kind = "job-pod"
+	KindJobPodFile             Kind = "job-pod-file"
+	KindJobPodUnit             Kind = "job-pod-unit"
+	KindJobPodContainer        Kind = "job-pod-container"
+	KindJobPodContainerFile    Kind = "job-pod-container-file"
+	KindJobPodContainerService Kind = "job-pod-container-service"
+
+	KindCronJobPod                 Kind = "cronjob-pod"
+	KindCronJobPodFile             Kind = "cronjob-pod-file"
+	KindCronJobPodUnit             Kind = "cronjob-pod-unit"
+	KindCronJobPodContainer        Kind = "cronjob-pod-container"
+	KindCronJobPodContainerFile    Kind = "cronjob-pod-container-file"
+	KindCronJobPodContainerService Kind = "cronjob-pod-container-service"
+
 	// Secret-derived EnvironmentFile basenames. The file lives below a
 	// per-namespace _env directory, so the Pod env name carries no namespace.
 	KindEnvPod     Kind = "env-pod"
@@ -260,6 +279,16 @@ func LegacyHost(kind Kind, namespace, name string, extra ...string) string {
 	return l.render(false)
 }
 
+// containerComponent returns the container name extra of a Job or CronJob
+// init-container pod kind. These kinds always carry the container name, so a
+// missing extra panics like the other required extras.
+func containerComponent(extra []string) string {
+	if len(extra) == 0 || extra[0] == "" {
+		panic("names: container kind needs a container name")
+	}
+	return extra[0]
+}
+
 // layoutFor maps a kind and its inputs to the two separators and the fixed
 // pieces. Returning false means the caller omitted a required extra component.
 func layoutFor(kind Kind, namespace, name string, extra []string) (nameLayout, bool) {
@@ -453,6 +482,134 @@ func layoutFor(kind Kind, namespace, name string, extra []string) (nameLayout, b
 			suffixLegacy:    "-cron",
 			extension:       ".timer",
 			hashFamily:      KindCronJob,
+			compact:         true,
+		}, true
+
+	case KindJobPod:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name},
+			suffixNew:       "__jobpod",
+			suffixLegacy:    "-jobpod",
+			hashFamily:      KindJobPod,
+			compact:         true,
+		}, true
+
+	case KindJobPodFile:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name},
+			suffixNew:       "__jobpod",
+			suffixLegacy:    "-jobpod",
+			extension:       ".pod",
+			hashFamily:      KindJobPod,
+			compact:         true,
+		}, true
+
+	case KindJobPodUnit:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name},
+			suffixNew:       "__jobpod",
+			suffixLegacy:    "-jobpod",
+			extension:       "-pod.service",
+			hashFamily:      KindJobPod,
+			compact:         true,
+		}, true
+
+	case KindJobPodContainer:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name + "__jobpod", containerComponent(extra)},
+			hashFamily:      KindJobPodContainer,
+			compact:         true,
+		}, true
+
+	case KindJobPodContainerFile:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name + "__jobpod", containerComponent(extra)},
+			extension:       ".container",
+			hashFamily:      KindJobPodContainer,
+			compact:         true,
+		}, true
+
+	case KindJobPodContainerService:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name + "__jobpod", containerComponent(extra)},
+			extension:       ".service",
+			hashFamily:      KindJobPodContainer,
+			compact:         true,
+		}, true
+
+	case KindCronJobPod:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name},
+			suffixNew:       "__cronpod",
+			suffixLegacy:    "-cronpod",
+			hashFamily:      KindCronJobPod,
+			compact:         true,
+		}, true
+
+	case KindCronJobPodFile:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name},
+			suffixNew:       "__cronpod",
+			suffixLegacy:    "-cronpod",
+			extension:       ".pod",
+			hashFamily:      KindCronJobPod,
+			compact:         true,
+		}, true
+
+	case KindCronJobPodUnit:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name},
+			suffixNew:       "__cronpod",
+			suffixLegacy:    "-cronpod",
+			extension:       "-pod.service",
+			hashFamily:      KindCronJobPod,
+			compact:         true,
+		}, true
+
+	case KindCronJobPodContainer:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name + "__cronpod", containerComponent(extra)},
+			hashFamily:      KindCronJobPodContainer,
+			compact:         true,
+		}, true
+
+	case KindCronJobPodContainerFile:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name + "__cronpod", containerComponent(extra)},
+			extension:       ".container",
+			hashFamily:      KindCronJobPodContainer,
+			compact:         true,
+		}, true
+
+	case KindCronJobPodContainerService:
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "-",
+			parts:           []string{namespace, name + "__cronpod", containerComponent(extra)},
+			extension:       ".service",
+			hashFamily:      KindCronJobPodContainer,
 			compact:         true,
 		}, true
 

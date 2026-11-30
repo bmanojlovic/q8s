@@ -45,6 +45,9 @@ type Config struct {
 	RevokedFile string
 	Mode        systemd.Mode
 	Manager     *systemd.Manager
+	// UnitState overrides systemd unit state lookups. Tests use it to fake the
+	// init container units of a Job; nil falls back to Manager.UnitState.
+	UnitState func(name string) (*systemd.UnitState, error)
 	// CronRuns, when set, derives CronJob run Jobs and Pods from the systemd
 	// journal. Nil disables the synthetic objects entirely.
 	CronRuns *cronruns.Source

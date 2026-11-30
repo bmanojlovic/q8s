@@ -143,22 +143,40 @@ func GeneratedNames(obj interface{}) []GeneratedName {
 				DeploymentReplicaVolumeOwner(o.Name, i))
 		}
 	case *batchv1.Job:
+		spec := &o.Spec.Template.Spec
+		if IsPodShape(spec) {
+			add(GeneratedKindUnit, names.Host(names.KindJobPodFile, o.Namespace, o.Name), "")
+			add(GeneratedKindUnit, names.Host(names.KindJobPodUnit, o.Namespace, o.Name), "")
+			for _, c := range spec.InitContainers {
+				add(GeneratedKindContainer, names.Host(names.KindJobPodContainer, o.Namespace, o.Name, c.Name), "")
+				add(GeneratedKindUnit, names.Host(names.KindJobPodContainerService, o.Namespace, o.Name, c.Name), "")
+			}
+		}
 		name := cronruns.JobContainerName(o.Namespace, o.Name)
 		add(GeneratedKindContainer, name, "")
 		add(GeneratedKindUnit, cronruns.JobUnitName(o.Namespace, o.Name), "")
 		env := EnvFileName(JobEnvBaseName(o.Name))
 		add(GeneratedKindEnvFile, env, o.Namespace+"/"+env)
-		for _, volume := range EmptyDirVolumeNamesForSpec(o.Namespace, o.Name, &o.Spec.Template.Spec) {
+		for _, volume := range EmptyDirVolumeNamesForSpec(o.Namespace, o.Name, spec) {
 			add(GeneratedKindVolume, volume, "")
 		}
 	case *batchv1.CronJob:
+		spec := &o.Spec.JobTemplate.Spec.Template.Spec
+		if IsPodShape(spec) {
+			add(GeneratedKindUnit, names.Host(names.KindCronJobPodFile, o.Namespace, o.Name), "")
+			add(GeneratedKindUnit, names.Host(names.KindCronJobPodUnit, o.Namespace, o.Name), "")
+			for _, c := range spec.InitContainers {
+				add(GeneratedKindContainer, names.Host(names.KindCronJobPodContainer, o.Namespace, o.Name, c.Name), "")
+				add(GeneratedKindUnit, names.Host(names.KindCronJobPodContainerService, o.Namespace, o.Name, c.Name), "")
+			}
+		}
 		name := cronruns.ContainerName(o.Namespace, o.Name)
 		add(GeneratedKindContainer, name, "")
 		add(GeneratedKindUnit, names.Host(names.KindCronJobService, o.Namespace, o.Name), "")
 		add(GeneratedKindUnit, names.Host(names.KindCronJobTimer, o.Namespace, o.Name), "")
 		env := EnvFileName(CronJobEnvBaseName(o.Name))
 		add(GeneratedKindEnvFile, env, o.Namespace+"/"+env)
-		for _, volume := range EmptyDirVolumeNamesForSpec(o.Namespace, o.Name, &o.Spec.JobTemplate.Spec.Template.Spec) {
+		for _, volume := range EmptyDirVolumeNamesForSpec(o.Namespace, o.Name, spec) {
 			add(GeneratedKindVolume, volume, "")
 		}
 	default:

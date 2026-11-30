@@ -513,9 +513,23 @@ func uninstallUnits(st *store.Store) [][]string {
 	for _, cj := range st.AllCronJobs() {
 		addBoth(timers, names.KindCronJobTimer, cj.Namespace, cj.Name)
 		addBoth(services, names.KindCronJobService, cj.Namespace, cj.Name)
+		spec := &cj.Spec.JobTemplate.Spec.Template.Spec
+		if quadlet.IsPodShape(spec) {
+			addBoth(services, names.KindCronJobPodUnit, cj.Namespace, cj.Name)
+			for _, c := range spec.InitContainers {
+				addBoth(services, names.KindCronJobPodContainerService, cj.Namespace, cj.Name, c.Name)
+			}
+		}
 	}
 	for _, job := range st.AllJobs() {
 		addBoth(services, names.KindJobService, job.Namespace, job.Name)
+		spec := &job.Spec.Template.Spec
+		if quadlet.IsPodShape(spec) {
+			addBoth(services, names.KindJobPodUnit, job.Namespace, job.Name)
+			for _, c := range spec.InitContainers {
+				addBoth(services, names.KindJobPodContainerService, job.Namespace, job.Name, c.Name)
+			}
+		}
 	}
 	for _, dep := range st.AllDeployments() {
 		for i := int32(0); i < uninstallReplicaCount(dep); i++ {
@@ -599,6 +613,16 @@ func uninstallPodNames(st *store.Store) []string {
 	for _, pod := range st.AllPods() {
 		if quadlet.IsPodShape(&pod.Spec) {
 			addBoth(set, names.KindPod, pod.Namespace, pod.Name)
+		}
+	}
+	for _, job := range st.AllJobs() {
+		if quadlet.IsPodShape(&job.Spec.Template.Spec) {
+			addBoth(set, names.KindJobPod, job.Namespace, job.Name)
+		}
+	}
+	for _, cj := range st.AllCronJobs() {
+		if quadlet.IsPodShape(&cj.Spec.JobTemplate.Spec.Template.Spec) {
+			addBoth(set, names.KindCronJobPod, cj.Namespace, cj.Name)
 		}
 	}
 	return sortedUnits(set)
@@ -777,6 +801,17 @@ func uninstallQuadletFiles(st *store.Store, d dirs) []string {
 		add(
 			file(d.quadletDir, names.Host(names.KindJobFile, job.Namespace, job.Name)),
 			file(d.quadletDir, names.LegacyHost(names.KindJobFile, job.Namespace, job.Name)))
+		if !quadlet.IsPodShape(&job.Spec.Template.Spec) {
+			continue
+		}
+		add(
+			file(d.quadletDir, names.Host(names.KindJobPodFile, job.Namespace, job.Name)),
+			file(d.quadletDir, names.LegacyHost(names.KindJobPodFile, job.Namespace, job.Name)))
+		for _, c := range job.Spec.Template.Spec.InitContainers {
+			add(
+				file(d.quadletDir, names.Host(names.KindJobPodContainerFile, job.Namespace, job.Name, c.Name)),
+				file(d.quadletDir, names.LegacyHost(names.KindJobPodContainerFile, job.Namespace, job.Name, c.Name)))
+		}
 	}
 	for _, cj := range st.AllCronJobs() {
 		add(
@@ -785,6 +820,18 @@ func uninstallQuadletFiles(st *store.Store, d dirs) []string {
 		add(
 			file(d.systemdDir, names.Host(names.KindCronJobTimer, cj.Namespace, cj.Name)),
 			file(d.systemdDir, names.LegacyHost(names.KindCronJobTimer, cj.Namespace, cj.Name)))
+		spec := &cj.Spec.JobTemplate.Spec.Template.Spec
+		if !quadlet.IsPodShape(spec) {
+			continue
+		}
+		add(
+			file(d.quadletDir, names.Host(names.KindCronJobPodFile, cj.Namespace, cj.Name)),
+			file(d.quadletDir, names.LegacyHost(names.KindCronJobPodFile, cj.Namespace, cj.Name)))
+		for _, c := range spec.InitContainers {
+			add(
+				file(d.quadletDir, names.Host(names.KindCronJobPodContainerFile, cj.Namespace, cj.Name, c.Name)),
+				file(d.quadletDir, names.LegacyHost(names.KindCronJobPodContainerFile, cj.Namespace, cj.Name, c.Name)))
+		}
 	}
 	for _, ns := range st.Namespaces() {
 		add(file(d.quadletDir, names.Host(names.KindNetwork, ns.Name, "")+".network"))

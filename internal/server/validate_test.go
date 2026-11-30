@@ -32,7 +32,7 @@ func TestValidateSingleContainer(t *testing.T) {
 			name:    "two containers in a Job",
 			spec:    &corev1.PodSpec{Containers: []corev1.Container{container, {Name: "sidecar", Image: "busybox"}}},
 			allow:   false,
-			wantErr: "pod spec has 2 containers: sidecars in Jobs/CronJobs are not supported yet",
+			wantErr: "pod spec has 2 containers: sidecars in Jobs/CronJobs must be native sidecars (initContainers with restartPolicy: Always)",
 		},
 		{
 			name:  "two containers in a Pod or Deployment",
@@ -53,8 +53,7 @@ func TestValidateSingleContainer(t *testing.T) {
 				Containers:     []corev1.Container{container},
 				InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
 			},
-			allow:   false,
-			wantErr: "pod spec has 1 initContainers: initContainers in Jobs/CronJobs are not supported yet",
+			allow: false,
 		},
 		{
 			name: "one container plus ephemeral container",

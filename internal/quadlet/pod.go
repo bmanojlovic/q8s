@@ -114,6 +114,61 @@ type containerRender struct {
 	requires   string
 	wants      []string
 	startAfter []string
+	// identity selects the workload labels when this is a Job or CronJob pod
+	// member instead of a Pod member. description overrides the [Unit]
+	// Description line and volumeWorkload overrides the projected-volume
+	// workload base (Job and CronJob env files have their own generated base).
+	identity       *workloadIdentity
+	description    string
+	volumeWorkload string
+	volumeOwner    string
+	// jobApp marks the app container of a Job or CronJob pod: it runs once,
+	// Restart=no, is not installed by default, and stopping it stops the whole
+	// pod so the native sidecars go away and the next run starts init again.
+	jobApp      bool
+	stopPodUnit string
+	noInstall   bool
+	// stopPodOnFailure, when set, makes a plain init container with
+	// restartPolicy Never stop the pod after a failed run. The app unit's
+	// ExecStopPost never runs when the app never started.
+	stopPodOnFailure string
+}
+
+// workloadIdentity selects the workload labels a rendered unit carries. A
+// Pod and Deployment use the pod identity labels; a Job or CronJob pod member
+// keeps the io.kubernetes.job.name / io.kubernetes.cronjob.name label the
+// single-container Job and CronJob units have always had, so a workload
+// requesting a credential is still authorized as that Job or CronJob.
+type workloadIdentity struct {
+	kind string // "job" or "cronjob"
+	name string
+	// podBase is the host name of the Podman pod. It is a Job or CronJob
+	// generated kind, so a long name truncates consistently with the .pod file
+	// and the name the delete path removes.
+	podBase string
+}
+
+// podUnitLayout names the files, services and containers of one Podman pod
+// shape. PodUnits uses it for a Pod; JobUnits and CronJobUnits use it for the
+// synthetic pod a Job or CronJob with init containers runs as. Keeping the
+// loops in renderPodFiles means all three shapes share the same init ordering
+// and start logic.
+type podUnitLayout struct {
+	podFile    string
+	podService string
+	// validatePodName is true for a real Pod. The synthetic Job/CronJob pod
+	// name contains "__", which validateRefName rejects by design.
+	validatePodName bool
+
+	initContainerName    func(corev1.Container) string
+	initContainerFile    func(corev1.Container) string
+	initContainerService func(corev1.Container) string
+	appContainerName     func(corev1.Container) string
+	appContainerFile     func(corev1.Container) string
+	appContainerService  func(corev1.Container) string
+
+	adjustInit func(*containerRender, corev1.Container)
+	adjustApp  func(*containerRender, corev1.Container)
 }
 
 // PodUnits renders the quadlet files for a Podman pod: one <ns>_<pod>.pod
@@ -140,14 +195,64 @@ func PodUnits(name string, pod *corev1.Pod, configDir string, serviceAliases []s
 		return nil, fmt.Errorf("pod %s/%s: %s is not supported on multi-container pods", pod.Namespace, name, AnnotationSocketActivation)
 	}
 
-	podContent, err := renderPod(name, pod, serviceAliases, networks)
+	base := containerRender{
+		pod:            pod,
+		podName:        name,
+		configDir:      configDir,
+		serviceAliases: serviceAliases,
+		networks:       networks,
+		pvcMap:         pvcMap,
+		envFile:        envFile,
+		standalone:     false,
+		workload:       workloadMountArg(workload),
+	}
+	return renderPodFiles(name, pod, base, podUnitLayout{
+		podFile:         names.Host(names.KindPodFile, pod.Namespace, name),
+		podService:      names.Host(names.KindPodUnit, pod.Namespace, name),
+		validatePodName: true,
+		initContainerName: func(c corev1.Container) string {
+			return podContainerName(pod.Namespace, name, c.Name)
+		},
+		initContainerFile: func(c corev1.Container) string {
+			return names.Host(names.KindPodContainerFile, pod.Namespace, name, c.Name)
+		},
+		initContainerService: func(c corev1.Container) string {
+			return names.Host(names.KindPodContainerService, pod.Namespace, name, c.Name)
+		},
+		appContainerName: func(c corev1.Container) string {
+			return podContainerName(pod.Namespace, name, c.Name)
+		},
+		appContainerFile: func(c corev1.Container) string {
+			return names.Host(names.KindPodContainerFile, pod.Namespace, name, c.Name)
+		},
+		appContainerService: func(c corev1.Container) string {
+			return names.Host(names.KindPodContainerService, pod.Namespace, name, c.Name)
+		},
+	})
+}
+
+// renderPodFiles renders the .pod and every member unit of a Podman pod. The
+// caller supplies the naming through layout and any per-container rendering
+// differences through adjustInit/adjustApp.
+func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout podUnitLayout) (map[string][]byte, error) {
+	if err := validateRefName("pod namespace", pod.Namespace); err != nil {
+		return nil, err
+	}
+	if layout.validatePodName {
+		if err := validateRefName("pod name", name); err != nil {
+			return nil, err
+		}
+	}
+	if len(pod.Spec.Containers) == 0 {
+		return nil, fmt.Errorf("pod has no containers")
+	}
+
+	podContent, err := renderPod(name, pod, base.serviceAliases, base.networks, base.identity)
 	if err != nil {
 		return nil, err
 	}
-	workloadMount := workloadMountArg(workload)
-	podFile := names.Host(names.KindPodFile, pod.Namespace, name)
 	files := map[string][]byte{
-		podFile: withTemplateHash(podContent),
+		layout.podFile: withTemplateHash(podContent),
 	}
 	// Init containers render first, in spec order. Each plain init unit
 	// Requires the one before it, and the app containers Require the last
@@ -155,46 +260,43 @@ func PodUnits(name string, pod *corev1.Pod, configDir string, serviceAliases []s
 	lastInit := ""
 	var sidecars []string
 	var allServices []string
-	for _, c := range AllContainers(&pod.Spec) {
-		allServices = append(allServices, names.Host(names.KindPodContainerService, pod.Namespace, name, c.Name))
+	for _, c := range pod.Spec.InitContainers {
+		allServices = append(allServices, layout.initContainerService(c))
+	}
+	for _, c := range pod.Spec.Containers {
+		allServices = append(allServices, layout.appContainerService(c))
 	}
 	for i, c := range pod.Spec.InitContainers {
 		if err := validateRefName("container name", c.Name); err != nil {
 			return nil, err
 		}
-		filename := names.Host(names.KindPodContainerFile, pod.Namespace, name, c.Name)
+		filename := layout.initContainerFile(c)
 		if _, exists := files[filename]; exists {
 			return nil, fmt.Errorf("pod %s/%s has duplicate container name %q", pod.Namespace, name, c.Name)
 		}
 		sidecar := IsNativeSidecar(c)
-		content, err := renderContainer(containerRender{
-			pod:            pod,
-			container:      c,
-			containerName:  podContainerName(pod.Namespace, name, c.Name),
-			podUnit:        podFile,
-			containerLabel: c.Name,
-			podName:        name,
-			configDir:      configDir,
-			serviceAliases: serviceAliases,
-			networks:       networks,
-			pvcMap:         pvcMap,
-			envFile:        envFile,
-			standalone:     false,
-			workload:       workloadMount,
-			oneshot:        !sidecar,
-			nativeSidecar:  sidecar,
-			requires:       lastInit,
-			wants:          append([]string(nil), sidecars...),
-			startAfter:     allServices[i+1:],
-		})
+		r := base
+		r.container = c
+		r.containerName = layout.initContainerName(c)
+		r.podUnit = layout.podFile
+		r.containerLabel = c.Name
+		r.oneshot = !sidecar
+		r.nativeSidecar = sidecar
+		r.requires = lastInit
+		r.wants = append([]string(nil), sidecars...)
+		r.startAfter = allServices[i+1:]
+		if layout.adjustInit != nil {
+			layout.adjustInit(&r, c)
+		}
+		content, err := renderContainer(r)
 		if err != nil {
 			return nil, err
 		}
 		files[filename] = withTemplateHash(content)
 		if sidecar {
-			sidecars = append(sidecars, allServices[i])
+			sidecars = append(sidecars, layout.initContainerService(c))
 		} else {
-			lastInit = allServices[i]
+			lastInit = layout.initContainerService(c)
 		}
 	}
 
@@ -202,27 +304,21 @@ func PodUnits(name string, pod *corev1.Pod, configDir string, serviceAliases []s
 		if err := validateRefName("container name", c.Name); err != nil {
 			return nil, err
 		}
-		filename := names.Host(names.KindPodContainerFile, pod.Namespace, name, c.Name)
+		filename := layout.appContainerFile(c)
 		if _, exists := files[filename]; exists {
 			return nil, fmt.Errorf("pod %s/%s has duplicate container name %q", pod.Namespace, name, c.Name)
 		}
-		content, err := renderContainer(containerRender{
-			pod:            pod,
-			container:      c,
-			containerName:  podContainerName(pod.Namespace, name, c.Name),
-			podUnit:        podFile,
-			containerLabel: c.Name,
-			podName:        name,
-			configDir:      configDir,
-			serviceAliases: serviceAliases,
-			networks:       networks,
-			pvcMap:         pvcMap,
-			envFile:        envFile,
-			standalone:     false,
-			workload:       workloadMount,
-			requires:       lastInit,
-			wants:          sidecars,
-		})
+		r := base
+		r.container = c
+		r.containerName = layout.appContainerName(c)
+		r.podUnit = layout.podFile
+		r.containerLabel = c.Name
+		r.requires = lastInit
+		r.wants = sidecars
+		if layout.adjustApp != nil {
+			layout.adjustApp(&r, c)
+		}
+		content, err := renderContainer(r)
 		if err != nil {
 			return nil, err
 		}
@@ -234,11 +330,14 @@ func PodUnits(name string, pod *corev1.Pod, configDir string, serviceAliases []s
 // renderPod emits the [Pod] section. Only keys Podman accepts on a pod live
 // here: network, published ports, /dev/shm and labels are pod-level because
 // all containers in the pod share them.
-func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks []NetworkAttachment) ([]byte, error) {
+func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks []NetworkAttachment, identity *workloadIdentity) ([]byte, error) {
 	var b strings.Builder
 
 	b.WriteString("[Pod]\n")
 	podName := podBaseName(pod.Namespace, name)
+	if identity != nil && identity.podBase != "" {
+		podName = identity.podBase
+	}
 	b.WriteString(fmt.Sprintf("PodName=%s\n", podName))
 	// Quadlet pods stop when their last container exits. An init container
 	// is the only container of the pod until it finishes, so with the
@@ -264,12 +363,16 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 		if err := writeNetworks(&b, pod.Namespace, networks); err != nil {
 			return nil, err
 		}
-		aliases, err := networkAliases(pod.Namespace, name, serviceAliases)
-		if err != nil {
-			return nil, err
-		}
-		for _, alias := range aliases {
-			b.WriteString(fmt.Sprintf("NetworkAlias=%s\n", alias))
+		// A Job or CronJob pod has a synthetic pod name that is not a valid
+		// DNS label; it needs no Service alias, so aliases stay Pod-only.
+		if identity == nil {
+			aliases, err := networkAliases(pod.Namespace, name, serviceAliases)
+			if err != nil {
+				return nil, err
+			}
+			for _, alias := range aliases {
+				b.WriteString(fmt.Sprintf("NetworkAlias=%s\n", alias))
+			}
 		}
 	}
 
@@ -284,7 +387,7 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 		b.WriteString(fmt.Sprintf("ShmSize=%d\n", size))
 	}
 
-	if err := writePodLabels(&b, pod, ""); err != nil {
+	if err := writePodLabels(&b, pod, "", identity); err != nil {
 		return nil, err
 	}
 	names := make([]string, 0, len(pod.Spec.Containers))
@@ -460,7 +563,7 @@ func renderContainer(r containerRender) ([]byte, error) {
 		}
 	}
 
-	if err := writePodLabels(&b, pod, r.containerLabel); err != nil {
+	if err := writePodLabels(&b, pod, r.containerLabel, r.identity); err != nil {
 		return nil, err
 	}
 
@@ -480,7 +583,11 @@ func renderContainer(r containerRender) ([]byte, error) {
 	}
 
 	b.WriteString("\n[Unit]\n")
-	b.WriteString(fmt.Sprintf("Description=Pod %s\n", pod.Name))
+	description := r.description
+	if description == "" {
+		description = fmt.Sprintf("Pod %s", pod.Name)
+	}
+	b.WriteString(fmt.Sprintf("Description=%s\n", description))
 	// Order after q8s-api so a host reboot doesn't race the container's
 	// ExecStart --env-file against q8s-api re-rendering it (q8s renders the
 	// per-pod _env files before sd_notify READY). Wants, not Requires: a
@@ -525,6 +632,7 @@ func renderContainer(r containerRender) ([]byte, error) {
 		writeInitStartPost(&b, r.startAfter)
 		if pod.Spec.RestartPolicy == corev1.RestartPolicyNever {
 			b.WriteString("Restart=no\n")
+			writeStopPodOnInitFailure(&b, r.stopPodOnFailure)
 		} else {
 			b.WriteString("Restart=on-failure\n")
 		}
@@ -538,6 +646,14 @@ func renderContainer(r containerRender) ([]byte, error) {
 		b.WriteString("\n[Service]\n")
 		b.WriteString("Restart=always\n")
 		b.WriteString("RestartSec=5\n")
+	case r.jobApp:
+		// A Job or CronJob run ends when its app container exits; the init
+		// units have already done their work and the native sidecars must not
+		// keep the run alive. Stopping the app unit stops the pod, which takes
+		// the sidecars down and leaves a clean pod for the next run.
+		b.WriteString("\n[Service]\n")
+		b.WriteString("Restart=no\n")
+		writeStopPod(&b, r.stopPodUnit)
 	case pod.Spec.RestartPolicy == corev1.RestartPolicyNever:
 		b.WriteString("\n[Service]\n")
 		b.WriteString("Restart=no\n")
@@ -558,10 +674,33 @@ func renderContainer(r containerRender) ([]byte, error) {
 		b.WriteString("RestartSec=5\n")
 	}
 
-	b.WriteString("\n[Install]\n")
-	b.WriteString("WantedBy=default.target\n")
+	if !r.noInstall {
+		b.WriteString("\n[Install]\n")
+		b.WriteString("WantedBy=default.target\n")
+	}
 
 	return []byte(b.String()), nil
+}
+
+// writeStopPod makes a stopping unit stop its Podman pod. The same
+// $${MANAGERPID:+--user} idiom and reason as writeInitStartPost: MANAGERPID is
+// set only for a user manager, and $$ is systemd's escape for a literal $.
+func writeStopPod(b *strings.Builder, podService string) {
+	if podService == "" {
+		return
+	}
+	b.WriteString(fmt.Sprintf("ExecStopPost=-/bin/sh -c 'exec systemctl $${MANAGERPID:+--user} stop --no-block %s'\n", podService))
+}
+
+// writeStopPodOnInitFailure stops the pod when a plain init container failed
+// under restartPolicy Never, so no native sidecar keeps running and the next
+// run starts init from scratch. EXIT_STATUS is 0 after a successful oneshot
+// run, so the successful path is a no-op.
+func writeStopPodOnInitFailure(b *strings.Builder, podService string) {
+	if podService == "" {
+		return
+	}
+	b.WriteString(fmt.Sprintf("ExecStopPost=-/bin/sh -c 'test \"$${EXIT_STATUS}\" = 0 || exec systemctl $${MANAGERPID:+--user} stop --no-block %s'\n", podService))
 }
 
 // writePublishPorts emits PublishPort= for every explicitly declared
@@ -585,6 +724,27 @@ func writePublishPorts(b *strings.Builder, ports []corev1.ContainerPort) {
 			b.WriteString(fmt.Sprintf("PublishPort=%d:%d/%s\n", port.HostPort, port.ContainerPort, proto))
 		}
 	}
+}
+
+// volumeWorkloadName is the generated workload base of projected Secret and
+// ConfigMap directories. A Job/CronJob pod member keeps the Job/CronJob env
+// base; a Pod member uses its pod name.
+func (r containerRender) volumeWorkloadName() string {
+	if r.volumeWorkload != "" {
+		return r.volumeWorkload
+	}
+	return r.podName
+}
+
+// emptyDirOwner is the owner component of the emptyDir volume names. A Job or
+// CronJob pod keeps the workload name (runs share the volume); a Pod uses its
+// own name. The synthetic Job/CronJob pod carries an OwnerReference, so
+// emptyDirVolumeOwner already returns the workload name.
+func (r containerRender) emptyDirOwner() string {
+	if r.volumeOwner != "" {
+		return r.volumeOwner
+	}
+	return emptyDirVolumeOwner(r.pod)
 }
 
 // writeContainerVolumes emits the Volume= lines for the mounts of exactly
@@ -634,7 +794,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 				if err := validateProjectedVolumeName(&vol); err != nil {
 					return err
 				}
-				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.podName, &vol, vm.MountPath, userNS)
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, userNS)
 			case vol.Secret != nil:
 				if err := validateRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 					return err
@@ -642,7 +802,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 				if err := validateProjectedVolumeName(&vol); err != nil {
 					return err
 				}
-				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.podName, &vol, vm.MountPath, userNS)
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, userNS)
 			default:
 				if err := validateRefName("volume.name", vol.Name); err != nil {
 					return err
@@ -651,7 +811,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 				// not render as a bind mount get a namespace-scoped,
 				// workload-owned volume name. A bare vol.Name would be a
 				// host-global volume shared with every other namespace.
-				volName := EmptyDirVolumeName(pod.Namespace, emptyDirVolumeOwner(pod), vol.Name)
+				volName := EmptyDirVolumeName(pod.Namespace, r.emptyDirOwner(), vol.Name)
 				b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", volName, vm.MountPath, volumeOptions(readOnly, "", userNS)))
 			}
 		}
@@ -686,8 +846,19 @@ func podShmSize(pod *corev1.Pod) (size int64, found bool) {
 // writePodLabels emits the labels q8s has always put on a pod's container.
 // containerName is empty for a standalone container and for the .pod itself;
 // a pod member adds io.kubernetes.container.name so status sync and
-// `podman ps --filter label=...` can identify it.
-func writePodLabels(b *strings.Builder, pod *corev1.Pod, containerName string) error {
+// `podman ps --filter label=...` can identify it. A Job or CronJob pod member
+// carries the Job/CronJob identity label instead of the synthetic pod name,
+// which Kubernetes would not accept as an object name anyway.
+func writePodLabels(b *strings.Builder, pod *corev1.Pod, containerName string, identity *workloadIdentity) error {
+	if identity != nil {
+		b.WriteString(fmt.Sprintf("Label=io.kubernetes.%s.name=%s\n", identity.kind, identity.name))
+		b.WriteString(fmt.Sprintf("Label=io.kubernetes.pod.namespace=%s\n", pod.Namespace))
+		if containerName != "" {
+			b.WriteString(fmt.Sprintf("Label=io.kubernetes.container.name=%s\n", containerName))
+		}
+		b.WriteString(ManagedByLabel + "\n")
+		return nil
+	}
 	b.WriteString(fmt.Sprintf("Label=io.kubernetes.pod.name=%s\n", pod.Name))
 	b.WriteString(fmt.Sprintf("Label=io.kubernetes.pod.namespace=%s\n", pod.Namespace))
 	for _, or := range pod.OwnerReferences {

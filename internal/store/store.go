@@ -3002,6 +3002,11 @@ func (s *Store) UpdateJobStatus(ns, name string, active, succeeded, failed int32
 			job.Status.Active = active
 			job.Status.Succeeded = succeeded
 			job.Status.Failed = failed
+		}
+		if syncJobConditions(job) {
+			changed = true
+		}
+		if changed {
 			job.ResourceVersion = s.incRV()
 		}
 		uid = job.UID
@@ -3020,6 +3025,44 @@ func (s *Store) UpdateJobStatus(ns, name string, active, succeeded, failed int32
 				fmt.Sprintf("Job %s/%s started", ns, name))
 		}
 	}
+}
+
+// syncJobConditions keeps the terminal Job condition in step with the counts
+// the sync loop stores. Kubernetes sets JobComplete or JobFailed; q8s had only
+// the counts, so a Job whose plain init container failed with restartPolicy
+// Never (and therefore never got a journal run) had no Failed condition either.
+func syncJobConditions(job *batchv1.Job) bool {
+	var wantType batchv1.JobConditionType
+	reason, message := "", ""
+	switch {
+	case job.Status.Failed > 0:
+		wantType = batchv1.JobFailed
+		reason = "Failed"
+		message = fmt.Sprintf("Job %s/%s failed", job.Namespace, job.Name)
+	case job.Status.Succeeded > 0:
+		wantType = batchv1.JobComplete
+		reason = "Completed"
+		message = fmt.Sprintf("Job %s/%s completed successfully", job.Namespace, job.Name)
+	default:
+		return false
+	}
+	for _, condition := range job.Status.Conditions {
+		if condition.Type == wantType && condition.Status == corev1.ConditionTrue {
+			return false
+		}
+	}
+	now := metav1.Now()
+	conditions := make([]batchv1.JobCondition, 0, 1)
+	conditions = append(conditions, batchv1.JobCondition{
+		Type:               wantType,
+		Status:             corev1.ConditionTrue,
+		Reason:             reason,
+		Message:            message,
+		LastProbeTime:      now,
+		LastTransitionTime: now,
+	})
+	job.Status.Conditions = conditions
+	return true
 }
 
 // --- CronJobs ---

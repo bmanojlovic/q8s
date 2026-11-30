@@ -4434,7 +4434,7 @@ func TestCreateRejectsSidecarsInJobsAndCronJobs(t *testing.T) {
 			assertStatus(t, resp, http.StatusBadRequest)
 			m := decodeBody(t, resp)
 			msg, _ := m["message"].(string)
-			if !strings.Contains(msg, "sidecars in Jobs/CronJobs are not supported yet") {
+			if !strings.Contains(msg, "sidecars in Jobs/CronJobs must be native sidecars (initContainers with restartPolicy: Always)") {
 				t.Fatalf("expected sidecar error, got %q", msg)
 			}
 			if n := tt.list(st); n != 0 {
@@ -5505,8 +5505,13 @@ func TestReconcileRerendersExistingCronJobAndJobUnits(t *testing.T) {
 	}
 }
 
-func TestJobAndCronJobStillRejectInitContainers(t *testing.T) {
-	ts, _ := newTestServer(t)
+func TestJobAndCronJobAcceptInitContainers(t *testing.T) {
+	st := store.New()
+	quadletDir := t.TempDir()
+	srv := newTestServerWithQuadletDir(t, st, quadletDir)
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
 	initContainers := []interface{}{
 		map[string]interface{}{"name": "prepare", "image": "busybox:1.36"},
 	}
@@ -5514,21 +5519,41 @@ func TestJobAndCronJobStillRejectInitContainers(t *testing.T) {
 	job := jobBody("default", "init-job")
 	job["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})["initContainers"] = initContainers
 	resp := post(t, ts.URL+"/apis/batch/v1/namespaces/default/jobs", job)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("Job initContainers status = %d, want 400", resp.StatusCode)
-	}
-	if msg, _ := decodeBody(t, resp)["message"].(string); !strings.Contains(msg, "initContainers in Jobs/CronJobs are not supported yet") {
-		t.Fatalf("unexpected Job initContainers message %q", msg)
+	assertStatus(t, resp, http.StatusCreated)
+	resp.Body.Close()
+	for _, name := range []string{"default_init-job__jobpod.pod", "default_init-job__jobpod_prepare.container", "default_init-job__job.container"} {
+		if _, err := os.Stat(filepath.Join(quadletDir, name)); err != nil {
+			t.Errorf("job file %s: %v", name, err)
+		}
 	}
 
 	cj := cronJobBody("default", "init-cron", "*/5 * * * *")
 	cj["spec"].(map[string]interface{})["jobTemplate"].(map[string]interface{})["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})["initContainers"] = initContainers
 	resp = post(t, ts.URL+"/apis/batch/v1/namespaces/default/cronjobs", cj)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("CronJob initContainers status = %d, want 400", resp.StatusCode)
+	assertStatus(t, resp, http.StatusCreated)
+	resp.Body.Close()
+	for _, name := range []string{"default_init-cron__cronpod.pod", "default_init-cron__cronpod_prepare.container", "default_init-cron__cron.container", "default_init-cron__cron.timer"} {
+		if _, err := os.Stat(filepath.Join(quadletDir, name)); err != nil {
+			t.Errorf("cronjob file %s: %v", name, err)
+		}
 	}
-	if msg, _ := decodeBody(t, resp)["message"].(string); !strings.Contains(msg, "initContainers in Jobs/CronJobs are not supported yet") {
-		t.Fatalf("unexpected CronJob initContainers message %q", msg)
+
+	resp = do(t, http.MethodDelete, ts.URL+"/apis/batch/v1/namespaces/default/jobs/init-job", nil)
+	assertStatus(t, resp, http.StatusOK)
+	resp.Body.Close()
+	for _, name := range []string{"default_init-job__jobpod.pod", "default_init-job__jobpod_prepare.container", "default_init-job__job.container"} {
+		if _, err := os.Stat(filepath.Join(quadletDir, name)); !os.IsNotExist(err) {
+			t.Errorf("job file %s survived delete: %v", name, err)
+		}
+	}
+
+	resp = do(t, http.MethodDelete, ts.URL+"/apis/batch/v1/namespaces/default/cronjobs/init-cron", nil)
+	assertStatus(t, resp, http.StatusOK)
+	resp.Body.Close()
+	for _, name := range []string{"default_init-cron__cronpod.pod", "default_init-cron__cronpod_prepare.container", "default_init-cron__cron.container", "default_init-cron__cron.timer"} {
+		if _, err := os.Stat(filepath.Join(quadletDir, name)); !os.IsNotExist(err) {
+			t.Errorf("cronjob file %s survived delete: %v", name, err)
+		}
 	}
 }
 

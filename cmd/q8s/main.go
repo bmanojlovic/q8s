@@ -21,6 +21,7 @@ import (
 	"github.com/coreos/go-systemd/v22/daemon"
 	"golang.org/x/sys/unix"
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"q8s/internal/cronruns"
@@ -1008,27 +1009,53 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager) map[string][]podman.Co
 		st.UpdateDeploymentStatus(dep.Namespace, dep.Name, ready)
 	}
 	for _, job := range st.AllJobs() {
-		state, err := mgr.UnitState(names.Host(names.KindJobService, job.Namespace, job.Name))
-		if err != nil || state == nil {
+		active, succeeded, failed, ok := jobStatusCounts(job, mgr.UnitState)
+		if !ok {
 			continue
-		}
-		var active, succeeded, failed int32
-		switch state.Active {
-		case "active", "activating":
-			active = 1
-		case "inactive":
-			switch state.Result {
-			case "success":
-				succeeded = 1
-			case "exit-code", "signal", "core-dump", "watchdog", "timeout":
-				failed = 1
-			}
-		case "failed":
-			failed = 1
 		}
 		st.UpdateJobStatus(job.Namespace, job.Name, active, succeeded, failed)
 	}
 	return live
+}
+
+// jobStatusCounts derives a Job's active/succeeded/failed counts from its
+// units. ok is false when the app unit is unknown to systemd and the run
+// therefore has nothing to report yet.
+//
+// A Job with init containers runs as a Podman pod. While the init containers
+// run, the app unit has not started (or its start job failed on a dependency),
+// so its state says nothing about the run. A failed plain init container under
+// restartPolicy Never makes the Job Failed; under Always and OnFailure it is
+// retried and the Job stays Active.
+func jobStatusCounts(job *batchv1.Job, unitState func(string) (*systemd.UnitState, error)) (active, succeeded, failed int32, ok bool) {
+	if len(job.Spec.Template.Spec.InitContainers) > 0 {
+		initStates := jobInitStates(job, unitState)
+		complete, initFailed := initProgress(&corev1.Pod{Spec: job.Spec.Template.Spec}, initStates)
+		if !complete {
+			if initFailed && job.Spec.Template.Spec.RestartPolicy == corev1.RestartPolicyNever {
+				return 0, 0, 1, true
+			}
+			return 1, 0, 0, true
+		}
+	}
+	state, err := unitState(names.Host(names.KindJobService, job.Namespace, job.Name))
+	if err != nil || state == nil {
+		return 0, 0, 0, false
+	}
+	switch state.Active {
+	case "active", "activating":
+		active = 1
+	case "inactive":
+		switch state.Result {
+		case "success":
+			succeeded = 1
+		case "exit-code", "signal", "core-dump", "watchdog", "timeout":
+			failed = 1
+		}
+	case "failed":
+		failed = 1
+	}
+	return active, succeeded, failed, true
 }
 
 // isQ8sUnit reports whether unit is a systemd service generated from a
@@ -1331,6 +1358,23 @@ func initContainerStates(pod *corev1.Pod, infos []podman.ContainerInfo, unitStat
 			}
 			states[c.Name] = obs
 			continue
+		}
+		states[c.Name] = plainInitContainerState(unit)
+	}
+	return states
+}
+
+// jobInitStates derives the observation of every init container of a Job in
+// spec order. A Job with init containers runs as a Podman pod and its init
+// units use the job-pod service names, not the Pod service names.
+func jobInitStates(job *batchv1.Job, unitState func(string) (*systemd.UnitState, error)) map[string]store.ContainerSyncState {
+	states := make(map[string]store.ContainerSyncState, len(job.Spec.Template.Spec.InitContainers))
+	for _, c := range job.Spec.Template.Spec.InitContainers {
+		var unit *systemd.UnitState
+		if unitState != nil {
+			if state, err := unitState(names.Host(names.KindJobPodContainerService, job.Namespace, job.Name, c.Name)); err == nil {
+				unit = state
+			}
 		}
 		states[c.Name] = plainInitContainerState(unit)
 	}

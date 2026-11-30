@@ -709,16 +709,48 @@ func filenameSet(files map[string][]byte) map[string]bool {
 
 // removeStaleOwnedUnits removes quadlet files in dir that q8s generated for
 // the same pod but that this render no longer produces, and stops their units.
-// A file is only a candidate when it contains ALL THREE exact label lines
-// below: the managed-by marker, the namespace and the pod name. Files without
-// the managed-by label (hand-written quadlets, or files written by an older
-// q8s) are never touched. Matching is by exact line, never by filename prefix
-// or substring, because an old-format file and a current one can be close in
+// A file is only a candidate when it is owned by the exact workload labels (see
+// ownedByExactLabels). Matching is by exact line, never by filename prefix or
+// substring, because an old-format file and a current one can be close in
 // name; ownership is the exact label set, never the filename.
 //
 // Returns true when it removed something; in that case it has already run the
 // usual daemon-reload.
 func (s *Server) removeStaleOwnedUnits(dir, ns, podName string, keep map[string]bool) bool {
+	return s.removeStaleUnits(dir, keep,
+		func(content []byte) bool {
+			return ownedByExactLabels(content, ns, "Label=io.kubernetes.pod.name="+podName)
+		},
+		func() { s.stopAndRemovePod(ns, podName) })
+}
+
+// removeStaleJobUnits removes the Job pod files a previous render produced and
+// this one no longer does, such as the .pod and init units after an init
+// container was removed.
+func (s *Server) removeStaleJobUnits(dir, ns, jobName string, keep map[string]bool) bool {
+	return s.removeStaleUnits(dir, keep,
+		func(content []byte) bool {
+			return ownedByExactLabels(content, ns, "Label=io.kubernetes.job.name="+jobName)
+		},
+		func() {
+			s.stopAndRemoveNamedPod(names.Host(names.KindJobPodUnit, ns, jobName), names.Host(names.KindJobPod, ns, jobName))
+		})
+}
+
+// removeStaleCronJobUnits is removeStaleJobUnits for a CronJob.
+func (s *Server) removeStaleCronJobUnits(dir, ns, cronJobName string, keep map[string]bool) bool {
+	return s.removeStaleUnits(dir, keep,
+		func(content []byte) bool {
+			return ownedByExactLabels(content, ns, "Label=io.kubernetes.cronjob.name="+cronJobName)
+		},
+		func() {
+			s.stopAndRemoveNamedPod(names.Host(names.KindCronJobPodUnit, ns, cronJobName), names.Host(names.KindCronJobPod, ns, cronJobName))
+		})
+}
+
+// removeStaleUnits is the shared stale-file sweep. owned decides ownership and
+// removePod tears down the Podman pod when a stale .pod file is found.
+func (s *Server) removeStaleUnits(dir string, keep map[string]bool, owned func([]byte) bool, removePod func()) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return false
@@ -744,7 +776,7 @@ func (s *Server) removeStaleOwnedUnits(dir, ns, podName string, keep map[string]
 		if err != nil {
 			continue
 		}
-		if !ownedByExactLabels(content, ns, podName) {
+		if !owned(content) {
 			continue
 		}
 		stale = append(stale, staleFile{name: name, path: path})
@@ -766,8 +798,8 @@ func (s *Server) removeStaleOwnedUnits(dir, ns, podName string, keep map[string]
 		}
 		s.stopUnit(strings.TrimSuffix(f.name, filepath.Ext(f.name)) + ".service")
 	}
-	if hasPod {
-		s.stopAndRemovePod(ns, podName)
+	if hasPod && removePod != nil {
+		removePod()
 	}
 	removed := false
 	for _, f := range stale {
@@ -786,12 +818,13 @@ func (s *Server) removeStaleOwnedUnits(dir, ns, podName string, keep map[string]
 	return removed
 }
 
-// ownedByExactLabels reports whether content carries q8s's managed-by marker
-// and the exact namespace and pod-name label lines for this pod.
-func ownedByExactLabels(content []byte, ns, podName string) bool {
+// ownedByExactLabels reports whether content carries q8s's managed-by marker,
+// the exact namespace line and the exact workload owner label line (pod name,
+// Job name or CronJob name).
+func ownedByExactLabels(content []byte, ns, ownerLabel string) bool {
 	return hasExactLine(content, quadlet.ManagedByLabel) &&
 		hasExactLine(content, "Label=io.kubernetes.pod.namespace="+ns) &&
-		hasExactLine(content, "Label=io.kubernetes.pod.name="+podName)
+		hasExactLine(content, ownerLabel)
 }
 
 // hasExactLine matches a whole line, not a substring: pod.name=duo must not
@@ -3438,10 +3471,8 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		if s.config.QuadletDir != "" {
 			if resolved, envFile, err := s.resolvedJobEnv(updated); err == nil {
-				if content, err := quadlet.JobContainer(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec)); err == nil {
-					writeQuadletFilesTracked(s.config.QuadletDir, map[string][]byte{
-						names.Host(names.KindJobFile, resolved.Namespace, resolved.Name): content,
-					})
+				if files, err := quadlet.JobUnits(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec)); err == nil {
+					s.deployJobFiles(updated, files, nil)
 				}
 			}
 		}
@@ -4485,12 +4516,21 @@ func (s *Server) ReconcileQuadlets() {
 			fmt.Printf("reconcile job %s/%s: %v\n", job.Namespace, job.Name, err)
 			continue
 		}
-		content, err := quadlet.JobContainer(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec))
+		files, err := quadlet.JobUnits(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec))
 		if err != nil {
 			fmt.Printf("reconcile job %s/%s: %v\n", job.Namespace, job.Name, err)
 			continue
 		}
-		write(quadletDir, names.Host(names.KindJobFile, job.Namespace, job.Name), content, jobUnit)
+		for filename, content := range files {
+			unit := ""
+			if jobUnit != "" && filename == names.Host(names.KindJobFile, job.Namespace, job.Name) {
+				unit = jobUnit
+			}
+			write(quadletDir, filename, content, unit)
+		}
+		if s.removeStaleJobUnits(quadletDir, job.Namespace, job.Name, filenameSet(files)) {
+			needReload = true
+		}
 		s.clearJobWaitingForClaim(job.Namespace, job.Name)
 	}
 
@@ -4515,12 +4555,17 @@ func (s *Server) ReconcileQuadlets() {
 				fmt.Printf("reconcile cronjob %s/%s container: %v\n", cj.Namespace, cj.Name, err)
 				continue
 			}
-			content, err := quadlet.CronContainer(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec))
+			files, err := quadlet.CronJobUnits(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec))
 			if err != nil {
 				fmt.Printf("reconcile cronjob %s/%s container: %v\n", cj.Namespace, cj.Name, err)
 				continue
 			}
-			write(quadletDir, names.Host(names.KindCronJobFile, cj.Namespace, cj.Name), content, "")
+			for filename, content := range files {
+				write(quadletDir, filename, content, "")
+			}
+			if s.removeStaleCronJobUnits(quadletDir, cj.Namespace, cj.Name, filenameSet(files)) {
+				needReload = true
+			}
 		}
 		{
 			content, err := quadlet.CronTimer(cj.Name, cj)
@@ -4756,12 +4801,19 @@ func (s *Server) stopAndRemoveUnit(unit, containerName string) {
 // afterwards, so the pod has to be removed synchronously here. --ignore keeps
 // the call idempotent for paths that stop the same pod twice.
 func (s *Server) stopAndRemovePod(ns, name string) {
-	s.stopUnit(names.Host(names.KindPodUnit, ns, name))
+	s.stopAndRemoveNamedPod(names.Host(names.KindPodUnit, ns, name), names.Host(names.KindPod, ns, name))
+}
+
+// stopAndRemoveNamedPod stops one pod service and force-removes its Podman
+// pod. The name pair is passed separately because a Job or CronJob pod uses
+// its own generated kinds, not the Pod kinds.
+func (s *Server) stopAndRemoveNamedPod(unit, podName string) {
+	s.stopUnit(unit)
 	// Same bounded context as stopAndRemoveUnit: this runs in delete and
 	// scale-down handlers and must not hang on a wedged pod.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	podmanCommand(ctx, "pod", "rm", "-f", "--ignore", names.Host(names.KindPod, ns, name))
+	podmanCommand(ctx, "pod", "rm", "-f", "--ignore", podName)
 }
 
 // removeEmptyDirVolumes removes the Podman volumes backing a workload's
@@ -5129,23 +5181,58 @@ func (s *Server) generateJobQuadlet(job *batchv1.Job) bool {
 		fmt.Printf("job quadlet %s: %v\n", job.Name, err)
 		return false
 	}
-	content, err := quadlet.JobContainer(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec))
+	files, err := quadlet.JobUnits(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec))
 	if err != nil {
 		fmt.Printf("job quadlet %s: %v\n", job.Name, err)
 		return false
 	}
-	s.deployUnit(s.config.QuadletDir,
-		names.Host(names.KindJobFile, job.Namespace, job.Name),
-		content,
-		names.Host(names.KindJobService, job.Namespace, job.Name))
+	s.deployJobFiles(job, files, []string{names.Host(names.KindJobService, job.Namespace, job.Name)})
 	s.clearJobWaitingForClaim(job.Namespace, job.Name)
 	return true
 }
 
-func (s *Server) stopJobUnit(job *batchv1.Job) {
-	if mgr := s.config.Manager; mgr != nil {
-		mgr.StopUnit(names.Host(names.KindJobService, job.Namespace, job.Name))
+// deployJobFiles writes every file of a Job and removes stale Job pod units.
+// Only the app service is started: quadlet's Pod= dependency brings up the pod
+// and its members, and the run history and timer know only that one unit.
+func (s *Server) deployJobFiles(job *batchv1.Job, files map[string][]byte, units []string) {
+	changed, err := writeQuadletFilesTracked(s.config.QuadletDir, files)
+	if err != nil {
+		fmt.Printf("%v\n", err)
+		return
 	}
+	removed := s.removeStaleJobUnits(s.config.QuadletDir, job.Namespace, job.Name, filenameSet(files))
+	s.reloadAndRun(units, false, removed, false, changed)
+}
+
+func (s *Server) stopJobUnit(job *batchv1.Job) {
+	spec := &job.Spec.Template.Spec
+	if !quadlet.IsPodShape(spec) {
+		if mgr := s.config.Manager; mgr != nil {
+			mgr.StopUnit(names.Host(names.KindJobService, job.Namespace, job.Name))
+		}
+		return
+	}
+	// Stop the app unit first: its ExecStopPost stops the pod, which is the
+	// only way to end a native sidecar. Then stop every init unit and remove
+	// the pod explicitly, because the quadlet files are about to disappear.
+	s.stopUnit(names.Host(names.KindJobService, job.Namespace, job.Name))
+	for _, c := range spec.InitContainers {
+		s.stopUnit(names.Host(names.KindJobPodContainerService, job.Namespace, job.Name, c.Name))
+	}
+	s.stopAndRemoveNamedPod(names.Host(names.KindJobPodUnit, job.Namespace, job.Name), names.Host(names.KindJobPod, job.Namespace, job.Name))
+}
+
+// stopCronJobUnit is stopJobUnit for a CronJob's pod template.
+func (s *Server) stopCronJobUnit(cj *batchv1.CronJob) {
+	spec := &cj.Spec.JobTemplate.Spec.Template.Spec
+	if !quadlet.IsPodShape(spec) {
+		return
+	}
+	s.stopUnit(names.Host(names.KindCronJobService, cj.Namespace, cj.Name))
+	for _, c := range spec.InitContainers {
+		s.stopUnit(names.Host(names.KindCronJobPodContainerService, cj.Namespace, cj.Name, c.Name))
+	}
+	s.stopAndRemoveNamedPod(names.Host(names.KindCronJobPodUnit, cj.Namespace, cj.Name), names.Host(names.KindCronJobPod, cj.Namespace, cj.Name))
 }
 
 func (s *Server) removeJobQuadlet(job *batchv1.Job) {
@@ -5154,7 +5241,14 @@ func (s *Server) removeJobQuadlet(job *batchv1.Job) {
 	if s.config.QuadletDir == "" {
 		return
 	}
-	s.reloadAfterRemove(filepath.Join(s.config.QuadletDir, names.Host(names.KindJobFile, job.Namespace, job.Name)))
+	paths := []string{filepath.Join(s.config.QuadletDir, names.Host(names.KindJobFile, job.Namespace, job.Name))}
+	if quadlet.IsPodShape(&job.Spec.Template.Spec) {
+		paths = append(paths, filepath.Join(s.config.QuadletDir, names.Host(names.KindJobPodFile, job.Namespace, job.Name)))
+		for _, c := range job.Spec.Template.Spec.InitContainers {
+			paths = append(paths, filepath.Join(s.config.QuadletDir, names.Host(names.KindJobPodContainerFile, job.Namespace, job.Name, c.Name)))
+		}
+	}
+	s.reloadAfterRemove(paths...)
 }
 
 func (s *Server) generateCronJobQuadlets(cj *batchv1.CronJob) {
@@ -5186,7 +5280,7 @@ func (s *Server) deployCronJobQuadlets(cj *batchv1.CronJob, start bool) bool {
 		fmt.Printf("cronjob container %s: %v\n", cj.Name, err)
 		return false
 	}
-	containerContent, err := quadlet.CronContainer(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec))
+	containerFiles, err := quadlet.CronJobUnits(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec))
 	if err != nil {
 		fmt.Printf("cronjob container %s: %v\n", cj.Name, err)
 		return false
@@ -5196,12 +5290,12 @@ func (s *Server) deployCronJobQuadlets(cj *batchv1.CronJob, start bool) bool {
 		fmt.Printf("cronjob timer %s: %v\n", cj.Name, err)
 		return false
 	}
-	containerFile := names.Host(names.KindCronJobFile, cj.Namespace, cj.Name)
-	containerChanged, err := writeQuadletFilesTracked(quadletDir, map[string][]byte{containerFile: containerContent})
+	containerChanged, err := writeQuadletFilesTracked(quadletDir, containerFiles)
 	if err != nil {
-		fmt.Printf("write %s: %v\n", containerFile, err)
+		fmt.Printf("write cronjob %s/%s: %v\n", cj.Namespace, cj.Name, err)
 		return false
 	}
+	removed := s.removeStaleCronJobUnits(quadletDir, cj.Namespace, cj.Name, filenameSet(containerFiles))
 	timerFile := names.Host(names.KindCronJobTimer, cj.Namespace, cj.Name)
 	if !start {
 		// The render-only path (a claim that appeared, or a Secret or
@@ -5212,7 +5306,7 @@ func (s *Server) deployCronJobQuadlets(cj *batchv1.CronJob, start bool) bool {
 			fmt.Printf("write %s: %v\n", timerFile, err)
 			return false
 		}
-		if containerChanged[containerFile] || timerChanged {
+		if len(containerChanged) > 0 || removed || timerChanged {
 			if mgr := s.config.Manager; mgr != nil {
 				if err := mgr.DaemonReload(); err != nil {
 					fmt.Printf("daemon-reload: %v\n", err)
@@ -5269,16 +5363,24 @@ func (s *Server) removeCronJobQuadlets(cj *batchv1.CronJob) {
 	if timerDir == "" {
 		timerDir = quadletDir
 	}
+	s.stopCronJobUnit(cj)
 	if mgr := s.config.Manager; mgr != nil {
 		timer := names.Host(names.KindCronJobTimer, cj.Namespace, cj.Name)
 		mgr.StopUnit(timer)
 		// Remove the timers.target.wants link before the file goes away.
 		mgr.DisableUnit(timer)
 	}
-	s.reloadAfterRemove(
+	paths := []string{
 		filepath.Join(quadletDir, names.Host(names.KindCronJobFile, cj.Namespace, cj.Name)),
 		filepath.Join(timerDir, names.Host(names.KindCronJobTimer, cj.Namespace, cj.Name)),
-	)
+	}
+	if quadlet.IsPodShape(&cj.Spec.JobTemplate.Spec.Template.Spec) {
+		paths = append(paths, filepath.Join(quadletDir, names.Host(names.KindCronJobPodFile, cj.Namespace, cj.Name)))
+		for _, c := range cj.Spec.JobTemplate.Spec.Template.Spec.InitContainers {
+			paths = append(paths, filepath.Join(quadletDir, names.Host(names.KindCronJobPodContainerFile, cj.Namespace, cj.Name, c.Name)))
+		}
+	}
+	s.reloadAfterRemove(paths...)
 }
 
 // jsonMerge applies a strategic merge patch onto base in-place. Arrays whose
@@ -6229,11 +6331,18 @@ func (s *Server) resolveEnvFrom(pod *corev1.Pod) (*corev1.Pod, string, error) {
 // resolvedJobEnv is resolveEnvFrom for a Job's pod template.
 func (s *Server) resolvedJobEnv(job *batchv1.Job) (*batchv1.Job, string, error) {
 	resolved := job.DeepCopy()
-	secretNames, err := s.resolveContainerEnv(resolved.Namespace, resolved.Spec.Template.Spec.Containers)
-	if err != nil {
-		return nil, "", err
+	groups := [][]corev1.Container{resolved.Spec.Template.Spec.InitContainers, resolved.Spec.Template.Spec.Containers}
+	secretNames := map[string]bool{}
+	for _, group := range groups {
+		names, err := s.resolveContainerEnv(resolved.Namespace, group)
+		if err != nil {
+			return nil, "", err
+		}
+		for k, v := range names {
+			secretNames[k] = v
+		}
 	}
-	envFile, err := s.writeEnvFile(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), secretNames, resolved.Spec.Template.Spec.Containers)
+	envFile, err := s.writeEnvFile(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), secretNames, groups...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -6244,15 +6353,23 @@ func (s *Server) resolvedJobEnv(job *batchv1.Job) (*batchv1.Job, string, error) 
 // resolvedCronJobEnv is resolveEnvFrom for a CronJob's pod template.
 func (s *Server) resolvedCronJobEnv(cj *batchv1.CronJob) (*batchv1.CronJob, string, error) {
 	resolved := cj.DeepCopy()
-	secretNames, err := s.resolveContainerEnv(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec.Containers)
+	spec := &resolved.Spec.JobTemplate.Spec.Template.Spec
+	groups := [][]corev1.Container{spec.InitContainers, spec.Containers}
+	secretNames := map[string]bool{}
+	for _, group := range groups {
+		names, err := s.resolveContainerEnv(resolved.Namespace, group)
+		if err != nil {
+			return nil, "", err
+		}
+		for k, v := range names {
+			secretNames[k] = v
+		}
+	}
+	envFile, err := s.writeEnvFile(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), secretNames, groups...)
 	if err != nil {
 		return nil, "", err
 	}
-	envFile, err := s.writeEnvFile(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), secretNames, resolved.Spec.JobTemplate.Spec.Template.Spec.Containers)
-	if err != nil {
-		return nil, "", err
-	}
-	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), &resolved.Spec.JobTemplate.Spec.Template.Spec)
+	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), spec)
 	return resolved, envFile, nil
 }
 

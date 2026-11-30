@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"q8s/internal/cronruns"
+	"q8s/internal/names"
 )
 
 // Labels and the suffix of the Pod derived from a stored Job.
@@ -73,7 +74,7 @@ func (s *Server) jobPodObjects(ctx context.Context, ns string) []*corev1.Pod {
 		if runs := s.jobRuns(ctx, job); len(runs) > 0 {
 			run = &runs[0]
 		}
-		pods = append(pods, jobPodObjectFor(job, run))
+		pods = append(pods, s.jobPodObjectFor(job, run))
 	}
 	sortCronRunPods(pods)
 	return pods
@@ -179,11 +180,25 @@ func (s *Server) handleJobPodLogs(w http.ResponseWriter, r *http.Request, pod *c
 		unit = cronruns.JobUnitName(pod.Namespace, jobName)
 		container = cronruns.JobContainerName(pod.Namespace, jobName)
 	}
-	s.handleJournalPodLogs(w, r, pod, unit, container,
+	// A named init container or native sidecar is a different unit and has
+	// its own invocation id. Selecting it by the requested container name is
+	// what makes `kubectl logs <job pod> -c <init>` work for the run.
+	logPod := pod
+	if c, ok := initContainerByName(&job.Spec.Template.Spec, r.URL.Query().Get("container")); ok {
+		unit = names.Host(names.KindJobPodContainerService, pod.Namespace, jobName, c.Name)
+		container = names.Host(names.KindJobPodContainer, pod.Namespace, jobName, c.Name)
+		logPod = pod.DeepCopy()
+		if invocation := s.initRunInvocation(r.Context(), unit, run.Start); invocation != "" {
+			logPod.Annotations[cronRunInvocationAnnotation] = invocation
+		} else {
+			delete(logPod.Annotations, cronRunInvocationAnnotation)
+		}
+	}
+	s.handleJournalPodLogs(w, r, logPod, unit, container,
 		job.CreationTimestamp.Time.Add(-jobRunStartTolerance))
 }
 
-func jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Pod {
+func (s *Server) jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Pod {
 	labels := make(map[string]string, len(job.Spec.Template.Labels)+2)
 	for k, v := range job.Spec.Template.Labels {
 		labels[k] = v
@@ -252,6 +267,21 @@ func jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Pod {
 	}
 	pod.Status.Phase = phase
 	pod.Status.StartTime = start
+
+	// A Job with init containers shows their state even before the app unit
+	// has run, which is also the only state a restartPolicy Never Job has
+	// when a plain init container failed.
+	initStatuses := s.jobInitContainerStatuses(job, run)
+	if len(initStatuses) > 0 {
+		pod.Status.InitContainerStatuses = initStatuses
+		complete, initFailed := initContainerStatusesFinished(&job.Spec.Template.Spec, initStatuses)
+		switch {
+		case initFailed && job.Spec.Template.Spec.RestartPolicy == corev1.RestartPolicyNever:
+			pod.Status.Phase = corev1.PodFailed
+		case !complete:
+			pod.Status.Phase = corev1.PodPending
+		}
+	}
 
 	if run == nil {
 		return pod

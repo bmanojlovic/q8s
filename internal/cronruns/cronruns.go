@@ -33,6 +33,12 @@ const (
 	// zero MessageIDExited at info level, so this is the end marker of a
 	// successful run.
 	MessageIDResources = "ae8f7b866b0347b9af31fe1c80b127c0"
+	// MessageIDStopped ("Stopped <description>.") is logged when a stop job
+	// ends a run. A Job pod's app unit stops its pod when it exits, which
+	// queues a stop job on the app unit itself while it deactivates: systemd
+	// then logs Stopped instead of the success message, and the resources
+	// message is sometimes missing, so Stopped is an end marker too.
+	MessageIDStopped = "9d1aaa27d60140bd96365438aad20286"
 )
 
 // Run states, as returned by Source.Runs.
@@ -144,7 +150,8 @@ func (s *Source) journalArgsForUnit(unit string) []string {
 		"MESSAGE_ID="+MessageIDExited,
 		"MESSAGE_ID="+MessageIDSucceeded,
 		"MESSAGE_ID="+MessageIDFailed,
-		"MESSAGE_ID="+MessageIDResources)
+		"MESSAGE_ID="+MessageIDResources,
+		"MESSAGE_ID="+MessageIDStopped)
 	return args
 }
 
@@ -319,7 +326,7 @@ func parseRuns(out []byte, rootful bool) ([]Run, error) {
 				r.sawEnd = true
 			}
 			r.failed = true
-		case MessageIDResources:
+		case MessageIDResources, MessageIDStopped:
 			if !r.sawEnd || !ts.Before(r.End) {
 				r.End = ts
 				r.sawEnd = true

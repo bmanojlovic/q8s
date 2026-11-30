@@ -635,10 +635,11 @@ func validateIngress(ing *networkingv1.Ingress) error {
 
 // validateSingleContainer rejects pod specs q8s cannot faithfully run.
 // Pods and Deployments may carry any number of containers and init
-// containers (they become a Podman pod), but the Job/CronJob generators still
-// build their one unit from spec.containers[0], so sidecars and init
-// containers there would be accepted and silently never started. That is a
-// follow-up; until then Jobs and CronJobs keep rejecting both.
+// containers (they become a Podman pod). A Job or CronJob may carry init
+// containers, including native sidecars, but only one app container: its unit,
+// timer, run history and logs are all keyed on that one app unit. An additional
+// app container would be silently never started, so it stays rejected with a
+// message that points at the supported sidecar shape.
 // ephemeralContainers are unsupported everywhere. Rejecting them at the API
 // boundary makes kubectl apply fail loudly instead.
 func validateSingleContainer(kind string, spec *corev1.PodSpec, allowMultipleContainers bool) error {
@@ -650,10 +651,7 @@ func validateSingleContainer(kind string, spec *corev1.PodSpec, allowMultipleCon
 		return fmt.Errorf("%s has no containers", kind)
 	}
 	if n > 1 && !allowMultipleContainers {
-		return fmt.Errorf("%s has %d containers: sidecars in Jobs/CronJobs are not supported yet", kind, n)
-	}
-	if len(spec.InitContainers) > 0 && !allowMultipleContainers {
-		return fmt.Errorf("%s has %d initContainers: initContainers in Jobs/CronJobs are not supported yet", kind, len(spec.InitContainers))
+		return fmt.Errorf("%s has %d containers: sidecars in Jobs/CronJobs must be native sidecars (initContainers with restartPolicy: Always)", kind, n)
 	}
 	if len(spec.EphemeralContainers) > 0 {
 		return fmt.Errorf("%s has %d ephemeralContainers: ephemeralContainers are not supported", kind, len(spec.EphemeralContainers))

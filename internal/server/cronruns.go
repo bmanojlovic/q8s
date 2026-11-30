@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"q8s/internal/cronruns"
+	"q8s/internal/names"
 )
 
 // Labels and annotations carried by objects derived from a CronJob run.
@@ -383,6 +384,7 @@ func (s *Server) cronRunObjectFor(cj *batchv1.CronJob, run cronruns.Run, jobName
 		Spec: *podSpec,
 	}
 	pod.Status.StartTime = &start
+	pod.Status.InitContainerStatuses = cronRunInitContainerStatuses(podSpec, run)
 	containerStatus := corev1.ContainerStatus{
 		Name:  containerName,
 		Image: containerImage,
@@ -549,7 +551,20 @@ func (s *Server) handleCronRunPodLogs(w http.ResponseWriter, r *http.Request, po
 		unit = cronruns.UnitName(pod.Namespace, cronJob)
 		container = cronruns.ContainerName(pod.Namespace, cronJob)
 	}
-	s.handleJournalPodLogs(w, r, pod, unit, container, cj.CreationTimestamp.Time)
+	// Selecting a named init container or native sidecar switches to its own
+	// unit and invocation, like a Job log request does.
+	logPod := pod
+	if c, ok := initContainerByName(&cj.Spec.JobTemplate.Spec.Template.Spec, r.URL.Query().Get("container")); ok {
+		unit = names.Host(names.KindCronJobPodContainerService, pod.Namespace, cronJob, c.Name)
+		container = names.Host(names.KindCronJobPodContainer, pod.Namespace, cronJob, c.Name)
+		logPod = pod.DeepCopy()
+		if invocation := s.initRunInvocation(r.Context(), unit, run.Start); invocation != "" {
+			logPod.Annotations[cronRunInvocationAnnotation] = invocation
+		} else {
+			delete(logPod.Annotations, cronRunInvocationAnnotation)
+		}
+	}
+	s.handleJournalPodLogs(w, r, logPod, unit, container, cj.CreationTimestamp.Time)
 }
 
 // ownedRun returns the run of runs with invocationID. An empty id never
