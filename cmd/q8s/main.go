@@ -513,6 +513,14 @@ func cmdServe() {
 		defer mgr.Close()
 	}
 
+	journal := &cronruns.Source{
+		Rootful: rootful,
+		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, name, args...).Output()
+		},
+		Stream: runJournalStream,
+		Now:    time.Now,
+	}
 	srv, err := server.New(server.Config{
 		Store:          st,
 		CACert:         caCert,
@@ -531,15 +539,8 @@ func cmdServe() {
 		RevokedFile: install.RevokedPath(d.dataDir),
 		Mode:        mode,
 		Manager:     mgr,
-		CronRuns: &cronruns.Source{
-			Rootful: rootful,
-			Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
-				return exec.CommandContext(ctx, name, args...).Output()
-			},
-			Stream: runJournalStream,
-			Now:    time.Now,
-		},
-		Port: resolvePort(d),
+		CronRuns:    journal,
+		Port:        resolvePort(d),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create server: %v\n", err)
@@ -626,7 +627,7 @@ func cmdServe() {
 	if mgr != nil {
 		syncCtx, stopSync := context.WithCancel(context.Background())
 		defer stopSync()
-		go syncLoop(syncCtx, st, mgr, mode, d.quadletDir, srv.RegenerateIngressConfigs, srv.StartPodsWaitingForClaims, srv.FinishTerminatingPVCs)
+		go syncLoop(syncCtx, st, mgr, journal.RunsForJob, mode, d.quadletDir, srv.RegenerateIngressConfigs, srv.StartPodsWaitingForClaims, srv.FinishTerminatingPVCs)
 	}
 
 	daemon.SdNotify(false, daemon.SdNotifyReady)
@@ -922,7 +923,7 @@ func boolPtr(b bool) *bool { return &b }
 // It returns the live Podman containers it found, keyed by namespace/name, so
 // the sync loop can update its health check watch set without another podman
 // call.
-func reconcileOnce(st *store.Store, mgr *systemd.Manager) map[string][]podman.ContainerInfo {
+func reconcileOnce(st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc) map[string][]podman.ContainerInfo {
 	live := reconcilePodmanPods(st, mgr)
 	for _, pod := range st.AllPods() {
 		infos := live[pod.Namespace+"/"+pod.Name]
@@ -1017,6 +1018,15 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager) map[string][]podman.Co
 		}
 		active, succeeded, failed, ok := jobStatusCounts(job, mgr.UnitState)
 		if !ok {
+			if job.Status.Active > 0 {
+				// The Job was seen running, but its units are gone: systemd
+				// unloads a finished unit nobody references, often before this
+				// pass reads it. The journal keeps the run's result.
+				if succeeded, failed, start, completion, found := jobResultFromJournal(job, jobRuns); found {
+					st.UpdateJobStatus(job.Namespace, job.Name, 0, succeeded, failed)
+					st.UpdateJobTimes(job.Namespace, job.Name, start, completion)
+				}
+			}
 			continue
 		}
 		st.UpdateJobStatus(job.Namespace, job.Name, active, succeeded, failed)
@@ -1024,6 +1034,38 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager) map[string][]podman.Co
 		st.UpdateJobTimes(job.Namespace, job.Name, start, completion)
 	}
 	return live
+}
+
+// jobRunsFunc returns the journal runs of a Job, newest first.
+type jobRunsFunc func(ctx context.Context, namespace, job string) ([]cronruns.Run, error)
+
+// jobResultFromJournal finds the finished run of a Job whose units systemd has
+// already unloaded. Only runs that started after the Job was created count, so
+// a deleted Job with the same name cannot lend its result. It is called only
+// for a Job that was seen active and has no unit state left, so a finished Job
+// is read from the journal once and never again.
+func jobResultFromJournal(job *batchv1.Job, jobRuns jobRunsFunc) (succeeded, failed int32, start, completion time.Time, found bool) {
+	if jobRuns == nil {
+		return 0, 0, time.Time{}, time.Time{}, false
+	}
+	runs, err := jobRuns(context.Background(), job.Namespace, job.Name)
+	if err != nil {
+		return 0, 0, time.Time{}, time.Time{}, false
+	}
+	notBefore := job.CreationTimestamp.Time.Add(-2 * time.Second)
+	for _, run := range runs {
+		if run.Start.Before(notBefore) {
+			continue
+		}
+		switch run.State {
+		case cronruns.StateSucceeded:
+			return 1, 0, run.Start, run.End, true
+		case cronruns.StateFailed:
+			return 0, 1, run.Start, time.Time{}, true
+		}
+		return 0, 0, time.Time{}, time.Time{}, false
+	}
+	return 0, 0, time.Time{}, time.Time{}, false
 }
 
 // jobStatusCounts derives a Job's active/succeeded/failed counts from its
@@ -1040,8 +1082,13 @@ func jobStatusCounts(job *batchv1.Job, unitState func(string) (*systemd.UnitStat
 	if err != nil || app == nil {
 		return 0, 0, 0, false
 	}
-	switch app.Active {
-	case "active", "activating", "deactivating":
+	ran := !app.MainStart.IsZero() && !app.MainStart.Before(job.CreationTimestamp.Time.Add(-2*time.Second))
+	switch {
+	case app.Active == "active" && app.Sub == "exited" && ran:
+		// A plain Job unit has RemainAfterExit=yes: "active (exited)" is
+		// its main process having exited with success.
+		return 0, 1, 0, true
+	case app.Active == "active" || app.Active == "activating" || app.Active == "deactivating":
 		return 1, 0, 0, true
 	}
 	// The app unit's result decides as soon as it has run for this Job, even
@@ -1049,7 +1096,7 @@ func jobStatusCounts(job *batchv1.Job, unitState func(string) (*systemd.UnitStat
 	// not settled yet. A unit without a start time either never ran or was
 	// unloaded by systemd after its pod stopped; its Result then reads
 	// "success" whatever happened, so it is not evidence of anything.
-	if !app.MainStart.IsZero() && !app.MainStart.Before(job.CreationTimestamp.Time.Add(-2*time.Second)) {
+	if ran {
 		switch app.Active {
 		case "failed":
 			return 0, 0, 1, true
@@ -1177,7 +1224,7 @@ func syncUnitMatcher(quadletDir string, ids *atomic.Pointer[map[string]struct{}]
 // Unit changes arrive over a dedicated D-Bus connection to systemd: no child
 // process is started and the journal is never read, so a host with a large
 // journal costs q8s nothing extra.
-func syncLoop(ctx context.Context, st *store.Store, mgr *systemd.Manager, mode systemd.Mode, quadletDir string, backendsChanged func(ns string), startPodsWaitingForClaims, finishTerminatingPVCs func()) {
+func syncLoop(ctx context.Context, st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc, mode systemd.Mode, quadletDir string, backendsChanged func(ns string), startPodsWaitingForClaims, finishTerminatingPVCs func()) {
 	// Podman runs each health check as a transient systemd unit whose name
 	// carries the container ID (see healthCheckContainerID). Which containers
 	// are worth watching is recomputed after every reconcile pass, because it
@@ -1192,7 +1239,7 @@ func syncLoop(ctx context.Context, st *store.Store, mgr *systemd.Manager, mode s
 	// some API object changes.
 	reconcile := func() {
 		before := servablePods(st.AllPods())
-		live := reconcileOnce(st, mgr)
+		live := reconcileOnce(st, mgr, jobRuns)
 		if startPodsWaitingForClaims != nil {
 			// Retry pods held back by a missing claim. The callback walks
 			// the in-memory store and does nothing when no pod is waiting.

@@ -540,6 +540,11 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 	// Jobs don't restart; Type=oneshot is handled by the container exiting cleanly.
 	b.WriteString("\n[Service]\n")
 	b.WriteString("Restart=no\n")
+	// Keep the finished unit loaded as "active (exited)" with its exit
+	// timestamp. Otherwise systemd unloads a successful unit nobody references
+	// right away, often before q8s reads it, and its result is lost (a failed
+	// unit stays loaded anyway). The unit goes away when the Job is deleted.
+	b.WriteString("RemainAfterExit=yes\n")
 
 	// No [Install] — the job is started on demand, not by a target.
 

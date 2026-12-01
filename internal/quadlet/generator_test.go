@@ -1070,6 +1070,7 @@ func TestJobContainerBasic(t *testing.T) {
 	assertContains(t, out, "ContainerName=default_myjob__job")
 	assertContains(t, out, "Network=q8s-default.network")
 	assertContains(t, out, "Restart=no")
+	assertContains(t, out, "RemainAfterExit=yes")
 	assertContains(t, out, "Description=Job default/myjob")
 	assertNotContains(t, out, "[Install]")
 }
@@ -1192,6 +1193,9 @@ func TestCronContainerBasic(t *testing.T) {
 	assertContains(t, out, "Image=alpine")
 	assertContains(t, out, "ContainerName=default_mycron__cron")
 	assertContains(t, out, "Restart=no")
+	if strings.Contains(out, "RemainAfterExit") {
+		t.Error("a CronJob unit must not set RemainAfterExit: its timer could not start it again")
+	}
 	assertContains(t, out, "Description=CronJob default/mycron")
 	assertNotContains(t, out, "[Install]")
 }

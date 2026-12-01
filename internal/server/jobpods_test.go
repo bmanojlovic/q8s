@@ -394,3 +394,29 @@ func TestJobPodFinishedRunWinsOverStaleActiveStatus(t *testing.T) {
 		t.Fatalf("logs = %q", body)
 	}
 }
+
+// systemd does not always log the end of a short unit, so the journal can
+// show the Job's own run as still running after the Job succeeded. The pod
+// takes the stored phase and still serves the run's logs.
+func TestJobPodKeepsRunWithoutEndMessage(t *testing.T) {
+	fake := newFakeJournal()
+	base := time.Unix(1700000000, 0).UTC()
+	installJobRun(fake, "default", "plain", "abababababababababababababababab", base, cronruns.StateRunning)
+	fake.logs["default_plain__job"] = []byte(`{"MESSAGE":"job output","__REALTIME_TIMESTAMP":"1700000000000000"}`)
+	ts, st := newCronRunServer(t, fake)
+	createPlainJob(t, ts, "plain", nil)
+	st.UpdateJobStatus("default", "plain", 0, 1, 0)
+
+	resp := get(t, ts.URL+"/api/v1/namespaces/default/pods/plain-run")
+	assertStatus(t, resp, http.StatusOK)
+	if got := nested(decodeBody(t, resp), "status")["phase"]; got != "Succeeded" {
+		t.Fatalf("phase = %v, want Succeeded", got)
+	}
+	resp = get(t, ts.URL+"/api/v1/namespaces/default/pods/plain-run/log")
+	assertStatus(t, resp, http.StatusOK)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "job output\n" {
+		t.Fatalf("logs = %q", body)
+	}
+}

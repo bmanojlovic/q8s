@@ -237,10 +237,21 @@ func (s *Server) jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Po
 			phase = runPhase
 		}
 	}
-	// Ignore run details that contradict the unit state, for example the last
-	// run of an earlier Job with the same name while the new one is active.
+	// jobRuns only returns runs that started after this Job was created, so a
+	// run that disagrees with the stored phase is still this Job's run: the
+	// journal just lacks its end message (systemd does not always log one).
+	// The stored phase wins, and the run keeps selecting the pod's logs.
 	if run != nil && jobPodPhaseFromRun(*run) != phase {
-		run = nil
+		adjusted := *run
+		switch phase {
+		case corev1.PodSucceeded:
+			adjusted.State = cronruns.StateSucceeded
+		case corev1.PodFailed:
+			adjusted.State = cronruns.StateFailed
+		default:
+			adjusted.State = cronruns.StateRunning
+		}
+		run = &adjusted
 	}
 
 	creation := job.CreationTimestamp

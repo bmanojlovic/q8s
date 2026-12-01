@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"q8s/internal/cronruns"
 	"q8s/internal/podman"
 	"q8s/internal/store"
 	"q8s/internal/systemd"
@@ -1066,4 +1068,64 @@ func TestJobStatusCountsAppResultWins(t *testing.T) {
 func ptrRestartAlways() *corev1.ContainerRestartPolicy {
 	p := corev1.ContainerRestartPolicyAlways
 	return &p
+}
+
+func TestJobResultFromJournal(t *testing.T) {
+	created := time.Unix(1700003000, 0)
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default", CreationTimestamp: metav1.NewTime(created)}}
+	runsOf := func(runs ...cronruns.Run) jobRunsFunc {
+		return func(_ context.Context, ns, name string) ([]cronruns.Run, error) {
+			if ns != "default" || name != "batch" {
+				t.Fatalf("runs read for %s/%s", ns, name)
+			}
+			return runs, nil
+		}
+	}
+	start, end := created.Add(time.Second), created.Add(3*time.Second)
+
+	s, f, gotStart, gotEnd, found := jobResultFromJournal(job, runsOf(cronruns.Run{Start: start, End: end, State: cronruns.StateSucceeded}))
+	if !found || s != 1 || f != 0 || !gotStart.Equal(start) || !gotEnd.Equal(end) {
+		t.Fatalf("succeeded run = %d/%d %v %v found=%v", s, f, gotStart, gotEnd, found)
+	}
+	s, f, _, gotEnd, found = jobResultFromJournal(job, runsOf(cronruns.Run{Start: start, End: end, State: cronruns.StateFailed}))
+	if !found || s != 0 || f != 1 || !gotEnd.IsZero() {
+		t.Fatalf("failed run = %d/%d end %v found=%v", s, f, gotEnd, found)
+	}
+	if _, _, _, _, found = jobResultFromJournal(job, runsOf(cronruns.Run{Start: start, State: cronruns.StateRunning})); found {
+		t.Fatal("a running run must not decide")
+	}
+	old := cronruns.Run{Start: created.Add(-time.Minute), End: created.Add(-50 * time.Second), State: cronruns.StateSucceeded}
+	if _, _, _, _, found = jobResultFromJournal(job, runsOf(old)); found {
+		t.Fatal("a run of an earlier Job with the same name must not decide")
+	}
+	if _, _, _, _, found = jobResultFromJournal(job, nil); found {
+		t.Fatal("no journal source must not decide")
+	}
+}
+
+func TestJobStatusCountsRemainAfterExit(t *testing.T) {
+	created := time.Unix(1700004000, 0)
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default", CreationTimestamp: metav1.NewTime(created)},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app"}},
+		}}},
+	}
+	ran := created.Add(time.Second)
+	for _, tc := range []struct {
+		name                      string
+		state                     *systemd.UnitState
+		active, succeeded, failed int32
+	}{
+		{"running", &systemd.UnitState{Active: "active", Sub: "running", MainStart: ran}, 1, 0, 0},
+		{"exited with success", &systemd.UnitState{Active: "active", Sub: "exited", MainStart: ran, MainExit: ran}, 0, 1, 0},
+		{"exited before this Job", &systemd.UnitState{Active: "active", Sub: "exited", MainStart: created.Add(-time.Minute)}, 1, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, s, f, ok := jobStatusCounts(job, fakeUnitStates(map[string]*systemd.UnitState{"default_batch__job.service": tc.state}))
+			if !ok || a != tc.active || s != tc.succeeded || f != tc.failed {
+				t.Fatalf("counts = %d/%d/%d ok=%v, want %d/%d/%d", a, s, f, ok, tc.active, tc.succeeded, tc.failed)
+			}
+		})
+	}
 }
