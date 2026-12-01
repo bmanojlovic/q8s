@@ -1009,11 +1009,19 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager) map[string][]podman.Co
 		st.UpdateDeploymentStatus(dep.Namespace, dep.Name, ready)
 	}
 	for _, job := range st.AllJobs() {
+		// Complete and Failed are final, as in Kubernetes. Once the run's pod
+		// is stopped systemd may unload its units, and their empty state must
+		// not turn a finished Job back into an active one.
+		if job.Status.Succeeded > 0 || job.Status.Failed > 0 {
+			continue
+		}
 		active, succeeded, failed, ok := jobStatusCounts(job, mgr.UnitState)
 		if !ok {
 			continue
 		}
 		st.UpdateJobStatus(job.Namespace, job.Name, active, succeeded, failed)
+		start, completion := jobTimes(job, mgr.UnitState, succeeded)
+		st.UpdateJobTimes(job.Namespace, job.Name, start, completion)
 	}
 	return live
 }
@@ -1028,34 +1036,81 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager) map[string][]podman.Co
 // restartPolicy Never makes the Job Failed; under Always and OnFailure it is
 // retried and the Job stays Active.
 func jobStatusCounts(job *batchv1.Job, unitState func(string) (*systemd.UnitState, error)) (active, succeeded, failed int32, ok bool) {
+	app, err := unitState(names.Host(names.KindJobService, job.Namespace, job.Name))
+	if err != nil || app == nil {
+		return 0, 0, 0, false
+	}
+	switch app.Active {
+	case "active", "activating", "deactivating":
+		return 1, 0, 0, true
+	}
+	// The app unit's result decides as soon as it has run for this Job, even
+	// while the pod is still stopping its sidecars and the init units have
+	// not settled yet. A unit without a start time either never ran or was
+	// unloaded by systemd after its pod stopped; its Result then reads
+	// "success" whatever happened, so it is not evidence of anything.
+	if !app.MainStart.IsZero() && !app.MainStart.Before(job.CreationTimestamp.Time.Add(-2*time.Second)) {
+		switch app.Active {
+		case "failed":
+			return 0, 0, 1, true
+		case "inactive":
+			switch app.Result {
+			case "success":
+				return 0, 1, 0, true
+			case "exit-code", "signal", "core-dump", "watchdog", "timeout":
+				return 0, 0, 1, true
+			}
+		}
+		return 0, 0, 0, false
+	}
 	if len(job.Spec.Template.Spec.InitContainers) > 0 {
 		initStates := jobInitStates(job, unitState)
 		complete, initFailed := initProgress(&corev1.Pod{Spec: job.Spec.Template.Spec}, initStates)
-		if !complete {
-			if initFailed && job.Spec.Template.Spec.RestartPolicy == corev1.RestartPolicyNever {
-				return 0, 0, 1, true
+		if initFailed && !complete && job.Spec.Template.Spec.RestartPolicy == corev1.RestartPolicyNever {
+			return 0, 0, 1, true
+		}
+		for _, st := range initStates {
+			if st.Seen {
+				return 1, 0, 0, true
 			}
-			return 1, 0, 0, true
 		}
 	}
-	state, err := unitState(names.Host(names.KindJobService, job.Namespace, job.Name))
-	if err != nil || state == nil {
-		return 0, 0, 0, false
+	return 0, 0, 0, false
+}
+
+// jobTimes derives a stored Job's status.startTime and status.completionTime
+// from systemd. startTime is the run's first unit start: the app unit for a
+// Job without init containers, the first init container unit otherwise. It is
+// never derived from a later unit, because a Job starts once and Kubernetes
+// keeps that first start time. completionTime comes from the app unit's exit
+// timestamp and is only reported once the Job counts as succeeded.
+func jobTimes(job *batchv1.Job, unitState func(string) (*systemd.UnitState, error), succeeded int32) (start, completion time.Time) {
+	appUnit := cronruns.JobUnitName(job.Namespace, job.Name)
+	startUnit := appUnit
+	if init := job.Spec.Template.Spec.InitContainers; len(init) > 0 {
+		startUnit = names.Host(names.KindJobPodContainerService, job.Namespace, job.Name, init[0].Name)
 	}
-	switch state.Active {
-	case "active", "activating":
-		active = 1
-	case "inactive":
-		switch state.Result {
-		case "success":
-			succeeded = 1
-		case "exit-code", "signal", "core-dump", "watchdog", "timeout":
-			failed = 1
+	if state, err := unitState(startUnit); err == nil && state != nil {
+		start = state.MainStart
+	}
+	if succeeded > 0 {
+		if state, err := unitState(appUnit); err == nil && state != nil {
+			completion = state.MainExit
 		}
-	case "failed":
-		failed = 1
 	}
-	return active, succeeded, failed, true
+	// A unit keeps the timestamps of its previous run until it starts again,
+	// so a Job deleted and recreated under the same name could briefly read
+	// its predecessor's times. Both fields are set only once, so an older
+	// time must be dropped rather than stored. The small tolerance covers
+	// the request clock and the systemd clock not being aligned.
+	notBefore := job.CreationTimestamp.Time.Add(-2 * time.Second)
+	if !start.IsZero() && start.Before(notBefore) {
+		start = time.Time{}
+	}
+	if !completion.IsZero() && (start.IsZero() || completion.Before(start)) {
+		completion = time.Time{}
+	}
+	return start, completion
 }
 
 // isQ8sUnit reports whether unit is a systemd service generated from a
@@ -1393,6 +1448,7 @@ func plainInitContainerState(unit *systemd.UnitState) store.ContainerSyncState {
 	obs := store.ContainerSyncState{
 		Phase:        corev1.PodPending,
 		StartedAt:    unit.MainStart,
+		ExitedAt:     unit.MainExit,
 		RestartCount: unit.NRestarts,
 	}
 	switch unit.Active {
@@ -1518,6 +1574,13 @@ func podShapeStates(pod *corev1.Pod, infos []podman.ContainerInfo, initStates ma
 	complete, failed := initProgress(pod, initStates)
 	if complete {
 		return phase, states
+	}
+	// No app container can have started before every init container
+	// finished: Kubernetes reports each of them waiting with reason
+	// PodInitializing, not started and not ready, so kubectl's READY count
+	// stays 0/N (native sidecars appear under initContainerStatuses only).
+	for _, c := range pod.Spec.Containers {
+		states[c.Name] = store.ContainerSyncState{Phase: corev1.PodPending, Initializing: true}
 	}
 	if failed && pod.Spec.RestartPolicy == corev1.RestartPolicyNever {
 		return corev1.PodFailed, states

@@ -220,3 +220,13 @@ func TestPodsTableReadyIgnoresInitContainers(t *testing.T) {
 		t.Fatalf("STATUS = %v, want Init:1/2", got)
 	}
 }
+
+func TestPodsTableReadyZeroWhileInitializing(t *testing.T) {
+	pod := initTablePod("demo", corev1.PodPending, true,
+		terminatedInit("first", 0, 0),
+		corev1.ContainerStatus{Name: "second", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}})
+	tbl := podsToTable([]*corev1.Pod{pod}, "1")
+	if got := tbl.Rows[0].Cells[1]; got != "0/1" {
+		t.Fatalf("READY = %v, want 0/1 while the pod initializes", got)
+	}
+}

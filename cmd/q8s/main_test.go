@@ -729,8 +729,9 @@ func TestPodShapeStatesWaitsForInit(t *testing.T) {
 	if phase != corev1.PodPending {
 		t.Fatalf("phase = %q, want Pending while only one init container finished", phase)
 	}
-	if appStates["app"].Phase != corev1.PodRunning {
-		t.Fatalf("app state = %+v, want the app observation kept", appStates["app"])
+	app := appStates["app"]
+	if !app.Initializing || app.Seen {
+		t.Fatalf("app state = %+v, want an initializing container with no observation", app)
 	}
 
 	init["second"] = store.ContainerSyncState{Phase: corev1.PodSucceeded, Seen: true}
@@ -923,4 +924,146 @@ func TestJobStatusCountsInitFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- jobTimes ---
+
+func TestJobTimesWithoutInit(t *testing.T) {
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default"},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app"}},
+		}}},
+	}
+	start := time.Unix(1700000100, 0)
+	exit := time.Unix(1700000400, 0)
+	states := fakeUnitStates(map[string]*systemd.UnitState{
+		"default_batch__job.service": {Active: "inactive", Result: "success", MainStart: start, MainExit: exit},
+	})
+	gotStart, gotCompletion := jobTimes(job, states, 1)
+	if !gotStart.Equal(start) {
+		t.Errorf("start = %v, want %v", gotStart, start)
+	}
+	if !gotCompletion.Equal(exit) {
+		t.Errorf("completion = %v, want %v", gotCompletion, exit)
+	}
+
+	// A failed Job has no completion time, even if the app unit exited.
+	_, gotCompletion = jobTimes(job, states, 0)
+	if !gotCompletion.IsZero() {
+		t.Errorf("completion = %v, want zero for a Job that did not succeed", gotCompletion)
+	}
+}
+
+func TestJobTimesWithInitUsesFirstInitUnit(t *testing.T) {
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default"},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "prepare"}, {Name: "second"}},
+			Containers:     []corev1.Container{{Name: "app"}},
+		}}},
+	}
+	start := time.Unix(1700000100, 0)
+	appStart := time.Unix(1700000200, 0)
+	exit := time.Unix(1700000300, 0)
+	states := fakeUnitStates(map[string]*systemd.UnitState{
+		"default_batch__jobpod_prepare.service": {Active: "inactive", Result: "success", MainStart: start, MainExit: appStart},
+		"default_batch__jobpod_second.service":  {Active: "inactive", Result: "success", MainStart: appStart, MainExit: appStart},
+		"default_batch__job.service":            {Active: "inactive", Result: "success", MainStart: appStart, MainExit: exit},
+	})
+	gotStart, gotCompletion := jobTimes(job, states, 1)
+	if !gotStart.Equal(start) {
+		t.Errorf("start = %v, want the first init unit start %v", gotStart, start)
+	}
+	if !gotCompletion.Equal(exit) {
+		t.Errorf("completion = %v, want the app unit exit %v", gotCompletion, exit)
+	}
+}
+
+func TestPlainInitContainerStateTimes(t *testing.T) {
+	start := time.Unix(1700000100, 0)
+	exit := time.Unix(1700000160, 0)
+	got := plainInitContainerState(&systemd.UnitState{
+		Active: "active", Result: "success", MainStart: start, MainExit: exit,
+	})
+	if !got.StartedAt.Equal(start) {
+		t.Errorf("StartedAt = %v, want %v", got.StartedAt, start)
+	}
+	if !got.ExitedAt.Equal(exit) {
+		t.Errorf("ExitedAt = %v, want %v", got.ExitedAt, exit)
+	}
+}
+
+func TestJobTimesIgnoresPreviousRun(t *testing.T) {
+	created := time.Unix(1700001000, 0)
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default", CreationTimestamp: metav1.NewTime(created)},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app"}},
+		}}},
+	}
+	// The unit still carries the run of a deleted Job with the same name.
+	states := fakeUnitStates(map[string]*systemd.UnitState{
+		"default_batch__job.service": {Active: "inactive", Result: "success",
+			MainStart: created.Add(-time.Minute), MainExit: created.Add(-30 * time.Second)},
+	})
+	start, completion := jobTimes(job, states, 1)
+	if !start.IsZero() || !completion.IsZero() {
+		t.Errorf("times = %v, %v; want zero for a run older than the Job", start, completion)
+	}
+}
+
+func TestJobStatusCountsAppResultWins(t *testing.T) {
+	created := time.Unix(1700002000, 0)
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default", CreationTimestamp: metav1.NewTime(created)},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyOnFailure,
+			InitContainers: []corev1.Container{
+				{Name: "prepare", Image: "busybox"},
+				{Name: "side", Image: "busybox", RestartPolicy: ptrRestartAlways()},
+			},
+			Containers: []corev1.Container{{Name: "app", Image: "busybox"}},
+		}}},
+	}
+	ran := created.Add(5 * time.Second)
+	for _, tc := range []struct {
+		name                      string
+		states                    map[string]*systemd.UnitState
+		active, succeeded, failed int32
+		ok                        bool
+	}{
+		{"app succeeded while the sidecar stops", map[string]*systemd.UnitState{
+			"default_batch__jobpod_prepare.service": {Active: "active", Result: "success", MainStart: created},
+			"default_batch__jobpod_side.service":    {Active: "deactivating", MainStart: created},
+			"default_batch__job.service":            {Active: "inactive", Result: "success", MainStart: ran, MainExit: ran},
+		}, 0, 1, 0, true},
+		{"app failed", map[string]*systemd.UnitState{
+			"default_batch__job.service": {Active: "failed", Result: "exit-code", ExitCode: 1, MainStart: ran},
+		}, 0, 0, 1, true},
+		{"app still stopping the pod", map[string]*systemd.UnitState{
+			"default_batch__job.service": {Active: "deactivating", MainStart: ran},
+		}, 1, 0, 0, true},
+		{"units unloaded after the pod stopped", map[string]*systemd.UnitState{
+			"default_batch__jobpod_prepare.service": {Active: "inactive", Result: "success"},
+			"default_batch__jobpod_side.service":    {Active: "inactive", Result: "success"},
+			"default_batch__job.service":            {Active: "inactive", Result: "success"},
+		}, 0, 0, 0, false},
+		{"app result of an earlier Job", map[string]*systemd.UnitState{
+			"default_batch__job.service": {Active: "inactive", Result: "success", MainStart: created.Add(-time.Minute)},
+		}, 0, 0, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			active, succeeded, failed, ok := jobStatusCounts(job, fakeUnitStates(tc.states))
+			if ok != tc.ok || active != tc.active || succeeded != tc.succeeded || failed != tc.failed {
+				t.Fatalf("counts = %d/%d/%d ok=%v, want %d/%d/%d ok=%v",
+					active, succeeded, failed, ok, tc.active, tc.succeeded, tc.failed, tc.ok)
+			}
+		})
+	}
+}
+
+func ptrRestartAlways() *corev1.ContainerRestartPolicy {
+	p := corev1.ContainerRestartPolicyAlways
+	return &p
 }

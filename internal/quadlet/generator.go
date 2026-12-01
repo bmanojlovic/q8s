@@ -625,6 +625,9 @@ func JobUnits(name string, job *batchv1.Job, configDir string, pvcMap map[string
 		},
 		adjustInit: func(r *containerRender, _ corev1.Container) {
 			r.stopPodOnFailure = podService
+			// A Job stop may SIGKILL a sidecar that ignores SIGTERM. Its exit
+			// status must not count once the app container has finished.
+			r.sidecarSuccessExitStatus = true
 			// Not installed: an [Install] on a member would start it at
 			// boot, pull in the pod (BindsTo) and, through the pod's Wants=
 			// on every member, run the Job again.
@@ -714,6 +717,9 @@ func CronJobUnits(name string, cj *batchv1.CronJob, configDir string, pvcMap map
 		},
 		adjustInit: func(r *containerRender, _ corev1.Container) {
 			r.stopPodOnFailure = podService
+			// A Job stop may SIGKILL a sidecar that ignores SIGTERM. Its exit
+			// status must not count once the app container has finished.
+			r.sidecarSuccessExitStatus = true
 			// Not installed: an [Install] on a member would start it at
 			// boot, pull in the pod (BindsTo) and, through the pod's Wants=
 			// on every member, run the Job again.

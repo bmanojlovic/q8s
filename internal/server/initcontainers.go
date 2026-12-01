@@ -141,7 +141,7 @@ func initContainerStatusFromUnit(c corev1.Container, unit *systemd.UnitState) co
 			ExitCode:   0,
 			Reason:     "Completed",
 			StartedAt:  started,
-			FinishedAt: started,
+			FinishedAt: metav1.NewTime(unit.MainExit),
 		}
 		status.Started = boolPtr(true)
 	case "failed":
@@ -149,7 +149,7 @@ func initContainerStatusFromUnit(c corev1.Container, unit *systemd.UnitState) co
 			ExitCode:   int32(unit.ExitCode),
 			Reason:     "Error",
 			StartedAt:  started,
-			FinishedAt: metav1.Now(),
+			FinishedAt: metav1.NewTime(unit.MainExit),
 		}
 		status.Started = boolPtr(true)
 	case "inactive":
@@ -163,7 +163,7 @@ func initContainerStatusFromUnit(c corev1.Container, unit *systemd.UnitState) co
 				ExitCode:   0,
 				Reason:     "Completed",
 				StartedAt:  started,
-				FinishedAt: started,
+				FinishedAt: metav1.NewTime(unit.MainExit),
 			}
 			status.Started = boolPtr(true)
 		case "exit-code", "signal", "core-dump", "watchdog", "timeout":
@@ -171,7 +171,7 @@ func initContainerStatusFromUnit(c corev1.Container, unit *systemd.UnitState) co
 				ExitCode:   int32(unit.ExitCode),
 				Reason:     "Error",
 				StartedAt:  started,
-				FinishedAt: metav1.Now(),
+				FinishedAt: metav1.NewTime(unit.MainExit),
 			}
 			status.Started = boolPtr(true)
 		default:

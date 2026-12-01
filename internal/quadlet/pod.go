@@ -125,9 +125,14 @@ type containerRender struct {
 	// jobApp marks the app container of a Job or CronJob pod: it runs once,
 	// Restart=no, is not installed by default, and stopping it stops the whole
 	// pod so the native sidecars go away and the next run starts init again.
-	jobApp      bool
-	stopPodUnit string
-	noInstall   bool
+	jobApp bool
+	// sidecarSuccessExitStatus treats a native sidecar's kill signals as a
+	// successful exit. It is set only for a Job or CronJob pod: Kubernetes
+	// ignores a sidecar's exit status once the app containers finished, while
+	// in a plain Pod a kill (OOM, for example) still counts as a failure.
+	sidecarSuccessExitStatus bool
+	stopPodUnit              string
+	noInstall                bool
 	// stopPodOnFailure, when set, makes a plain init container with
 	// restartPolicy Never stop the pod after a failed run. The app unit's
 	// ExecStopPost never runs when the app never started.
@@ -644,6 +649,9 @@ func renderContainer(r containerRender) ([]byte, error) {
 		b.WriteString("StartLimitBurst=5\n")
 		b.WriteString("StartLimitIntervalSec=60\n")
 		b.WriteString("\n[Service]\n")
+		if r.sidecarSuccessExitStatus {
+			b.WriteString("SuccessExitStatus=137 143\n")
+		}
 		b.WriteString("Restart=always\n")
 		b.WriteString("RestartSec=5\n")
 	case r.jobApp:

@@ -2,6 +2,7 @@ package server
 
 import (
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -57,5 +58,31 @@ func TestUpdateJobStatusSetsFailedCondition(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("no Failed condition: %+v", job.Status.Conditions)
+	}
+}
+
+func TestInitContainerStatusFromUnitFinishedAt(t *testing.T) {
+	start := time.Unix(1700000100, 0)
+	exit := time.Unix(1700000160, 0)
+	status := initContainerStatusFromUnit(
+		corev1.Container{Name: "prepare", Image: "busybox:1.36"},
+		&systemd.UnitState{Active: "inactive", Result: "success", MainStart: start, MainExit: exit})
+	terminated := status.State.Terminated
+	if terminated == nil {
+		t.Fatalf("state = %+v, want terminated", status.State)
+	}
+	if !terminated.StartedAt.Time.Equal(start) {
+		t.Errorf("startedAt = %v, want %v", terminated.StartedAt, start)
+	}
+	if !terminated.FinishedAt.Time.Equal(exit) {
+		t.Errorf("finishedAt = %v, want %v", terminated.FinishedAt, exit)
+	}
+
+	// No exit timestamp in systemd means no finishedAt.
+	status = initContainerStatusFromUnit(
+		corev1.Container{Name: "prepare", Image: "busybox:1.36"},
+		&systemd.UnitState{Active: "inactive", Result: "success", MainStart: start})
+	if !status.State.Terminated.FinishedAt.IsZero() {
+		t.Errorf("finishedAt = %v, want zero without a systemd timestamp", status.State.Terminated.FinishedAt)
 	}
 }

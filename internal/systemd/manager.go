@@ -26,6 +26,9 @@ type UnitState struct {
 	// MainStart is when the main process last started (ExecMainStartTimestamp);
 	// zero when the unit never ran since it was loaded.
 	MainStart time.Time
+	// MainExit is when the main process last exited (ExecMainExitTimestamp);
+	// zero while it is still running or when it never ran.
+	MainExit time.Time
 }
 
 // UnitState queries the unit's ActiveState, SubState, Result, restart count,
@@ -33,11 +36,20 @@ type UnitState struct {
 // (never loaded).
 func (m *Manager) UnitState(name string) (*UnitState, error) {
 	// systemctl show is the most reliable path across loaded/unloaded units.
-	args := []string{"show", name, "--timestamp=unix", "--property=ActiveState,SubState,Result,NRestarts,ExecMainStatus,ExecMainStartTimestamp", "--no-pager"}
+	args := []string{"show", name, "--timestamp=unix", "--property=ActiveState,SubState,Result,NRestarts,ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp", "--no-pager"}
 	out, err := m.RunSystemctl(args...)
 	if err != nil {
 		return nil, err
 	}
+	s := parseUnitState(out)
+	if s.Active == "" {
+		return nil, nil // unit not known
+	}
+	return s, nil
+}
+
+// parseUnitState parses the `systemctl show` output UnitState asks for.
+func parseUnitState(out string) *UnitState {
 	s := &UnitState{}
 	for _, line := range strings.Split(out, "\n") {
 		kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
@@ -56,16 +68,22 @@ func (m *Manager) UnitState(name string) (*UnitState, error) {
 		case "ExecMainStatus":
 			s.ExitCode, _ = strconv.Atoi(kv[1])
 		case "ExecMainStartTimestamp":
-			// --timestamp=unix prints "@<seconds>"; empty when it never ran.
-			if sec, err := strconv.ParseInt(strings.TrimPrefix(kv[1], "@"), 10, 64); err == nil && sec > 0 {
-				s.MainStart = time.Unix(sec, 0)
-			}
+			s.MainStart = parseTimestamp(kv[1])
+		case "ExecMainExitTimestamp":
+			s.MainExit = parseTimestamp(kv[1])
 		}
 	}
-	if s.Active == "" {
-		return nil, nil // unit not known
+	return s
+}
+
+// parseTimestamp parses a systemctl timestamp printed with --timestamp=unix,
+// which is "@<seconds>". Empty means the unit never ran or is still running.
+func parseTimestamp(value string) time.Time {
+	sec, err := strconv.ParseInt(strings.TrimPrefix(value, "@"), 10, 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}
 	}
-	return s, nil
+	return time.Unix(sec, 0)
 }
 
 // RestartUnit restarts a systemd unit.

@@ -12,7 +12,7 @@ An init container with `restartPolicy: Always` is a native sidecar. It starts in
 
 A Job or CronJob with `spec.initContainers` (or `spec.jobTemplate.spec.template.spec.initContainers`) also renders as a Podman pod. The pod has its own generated name, `<ns>_<job>__jobpod` or `<ns>_<cronjob>__cronpod`, so it can never collide with a Pod or Deployment instance. The init containers use the same `<ns>_<job>__jobpod_<container>` units and the same ordering as a Pod. The app container keeps exactly the unit file, service and container name it had without init containers, so the CronJob timer, the run history in the journal and the log selection do not change. Starting that app unit brings up the pod and its init containers.
 
-Every run, including every CronJob trigger, runs the init containers again. The run ends when the app container exits: its exit code is the run's result. The app unit then stops the pod, which stops the native sidecars; a sidecar never keeps a run alive and its exit code does not count. A plain init container that fails is retried under `restartPolicy: OnFailure` or `Always`. Under `restartPolicy: Never` the app container never starts, no journal invocation exists for the app unit, and the Job becomes Failed with `status.failed: 1` and a Failed condition; the init unit also stops the pod so a later CronJob trigger starts init from scratch. The derived Job or CronJob run pod carries `initContainerStatuses`, and `kubectl logs <job pod> -c <init or sidecar>` selects that container's unit and run in the journal.
+Every run, including every CronJob trigger, runs the init containers again. The run ends when the app container exits: its exit code is the run's result. The app unit then stops the pod, which stops the native sidecars; a sidecar never keeps a run alive and its exit code does not count. A native sidecar unit of a Job or CronJob pod therefore carries `SuccessExitStatus=137 143`, so a SIGKILL after the stop timeout does not mark the sidecar failed. A sidecar of a plain Pod or a Deployment keeps the default: there a kill, an OOM kill for example, still counts as a failure. A plain init container that fails is retried under `restartPolicy: OnFailure` or `Always`. Under `restartPolicy: Never` the app container never starts, no journal invocation exists for the app unit, and the Job becomes Failed with `status.failed: 1` and a Failed condition; the init unit also stops the pod so a later CronJob trigger starts init from scratch. The derived Job or CronJob run pod carries `initContainerStatuses`, and `kubectl logs <job pod> -c <init or sidecar>` selects that container's unit and run in the journal.
 
 A Pod, Deployment, Job or CronJob owns every Podman container, systemd unit,
 EnvironmentFile and emptyDir volume name it generates. Creating one, or
@@ -70,7 +70,12 @@ rejected with 422, matching Kubernetes.
 
 A stored Job gets `spec.selector` matching `job-name=<name>` and the
 `job-name` and `batch.kubernetes.io/job-name` template labels when it is
-created without them; updates keep them. One Pod named `<job name>-run` is
+created without them; updates keep them. Its `status.startTime` is set from
+the Job's first systemd unit start and never moves afterwards.
+`status.completionTime` is set from the app unit's exit time once the Job
+succeeded; a failed Job has no completion time. Complete and Failed are
+final: once stored, the status no longer follows the units, which systemd
+may unload after the run's pod stops. One Pod named `<job name>-run` is
 derived from it on read, with its phase taken from the Job's systemd unit
 state (and the newest run in the journal when that is available).
 `kubectl logs job/<name>` uses the job unit's output. Deleting the Job

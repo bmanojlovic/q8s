@@ -100,6 +100,7 @@ func TestJobUnitsNativeSidecar(t *testing.T) {
 	sidecarOut := string(files["demo_batch__jobpod_proxy.container"])
 	for _, want := range []string{
 		"ContainerName=demo_batch__jobpod_proxy",
+		"SuccessExitStatus=137 143",
 		"Restart=always",
 		"RestartSec=5",
 	} {
@@ -299,4 +300,42 @@ func TestGeneratedNamesCoverJobAndCronJobPodShape(t *testing.T) {
 			wantGeneratedName(t, set, name)
 		}
 	}
+}
+
+func TestCronJobSidecarSuccessExitStatus(t *testing.T) {
+	cj := &batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: "demo"},
+		Spec: batchv1.CronJobSpec{
+			Schedule: "0 * * * *",
+			JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					RestartPolicy:  corev1.RestartPolicyNever,
+					InitContainers: []corev1.Container{nativeSidecar("proxy")},
+					Containers:     []corev1.Container{demoApp()},
+				}},
+			}},
+		},
+	}
+	files, err := quadlet.CronJobUnits("nightly", cj, "", nil, "")
+	if err != nil {
+		t.Fatalf("CronJobUnits: %v", err)
+	}
+	assertContains(t, string(files["demo_nightly__cronpod_proxy.container"]), "SuccessExitStatus=137 143")
+}
+
+func TestPodSidecarKeepsFailureExitStatus(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "demo"},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{nativeSidecar("proxy")},
+			Containers:     []corev1.Container{demoApp()},
+		},
+	}
+	files, err := quadlet.PodUnits("demo", pod, "", nil, nil, "", nil)
+	if err != nil {
+		t.Fatalf("PodUnits: %v", err)
+	}
+	sidecarOut := string(files["demo_demo_proxy.container"])
+	assertContains(t, sidecarOut, "Restart=always")
+	assertNotContains(t, sidecarOut, "SuccessExitStatus=")
 }

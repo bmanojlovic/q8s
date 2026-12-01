@@ -368,3 +368,29 @@ func TestJobPodPhaseFromStoredStatus(t *testing.T) {
 		}
 	}
 }
+
+// The sync loop stores the unit state every few seconds, so for a moment
+// after the run ends the stored status still says active. The finished run in
+// the journal must win then; dropping it would hide the pod's logs.
+func TestJobPodFinishedRunWinsOverStaleActiveStatus(t *testing.T) {
+	fake := newFakeJournal()
+	base := time.Unix(1700000000, 0).UTC()
+	installJobRun(fake, "default", "plain", "ffffffffffffffffffffffffffffffff", base, cronruns.StateSucceeded)
+	fake.logs["default_plain__job"] = []byte(`{"MESSAGE":"job output","__REALTIME_TIMESTAMP":"1700000000000000"}`)
+	ts, st := newCronRunServer(t, fake)
+	createPlainJob(t, ts, "plain", nil)
+	st.UpdateJobStatus("default", "plain", 1, 0, 0)
+
+	resp := get(t, ts.URL+"/api/v1/namespaces/default/pods/plain-run")
+	assertStatus(t, resp, http.StatusOK)
+	if got := nested(decodeBody(t, resp), "status")["phase"]; got != "Succeeded" {
+		t.Fatalf("phase = %v, want Succeeded", got)
+	}
+	resp = get(t, ts.URL+"/api/v1/namespaces/default/pods/plain-run/log")
+	assertStatus(t, resp, http.StatusOK)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "job output\n" {
+		t.Fatalf("logs = %q", body)
+	}
+}

@@ -1098,6 +1098,57 @@ func TestUpdateJobStatusMissing(t *testing.T) {
 	// Should not panic on missing job
 	st.UpdateJobStatus("default", "ghost", 1, 0, 0)
 }
+func TestUpdateJobTimes(t *testing.T) {
+	st := newStore(t)
+	if _, err := st.CreateJob(makeJob("default", "j")); err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+	start := time.Unix(1700000100, 0).UTC()
+	completion := time.Unix(1700000400, 0).UTC()
+
+	st.UpdateJobTimes("default", "j", start, time.Time{})
+	job, _ := st.GetJob("default", "j")
+	if job.Status.StartTime == nil || !job.Status.StartTime.Time.Equal(start) {
+		t.Fatalf("startTime = %v, want %v", job.Status.StartTime, start)
+	}
+	if job.Status.CompletionTime != nil {
+		t.Fatalf("completionTime = %v, want unset on a running Job", job.Status.CompletionTime)
+	}
+	rv := job.ResourceVersion
+
+	// The same times do not bump the resourceVersion.
+	st.UpdateJobTimes("default", "j", start, time.Time{})
+	job, _ = st.GetJob("default", "j")
+	if job.ResourceVersion != rv {
+		t.Fatalf("unchanged times bumped resourceVersion from %s to %s", rv, job.ResourceVersion)
+	}
+
+	// startTime is never moved, completionTime is set once on success.
+	later := start.Add(time.Hour)
+	st.UpdateJobTimes("default", "j", later, completion)
+	job, _ = st.GetJob("default", "j")
+	if !job.Status.StartTime.Time.Equal(start) {
+		t.Fatalf("startTime moved to %v, want %v", job.Status.StartTime, start)
+	}
+	if job.Status.CompletionTime == nil || !job.Status.CompletionTime.Time.Equal(completion) {
+		t.Fatalf("completionTime = %v, want %v", job.Status.CompletionTime, completion)
+	}
+	rv = job.ResourceVersion
+
+	st.UpdateJobTimes("default", "j", later, completion.Add(time.Hour))
+	job, _ = st.GetJob("default", "j")
+	if job.ResourceVersion != rv {
+		t.Fatalf("completionTime was overwritten and bumped resourceVersion")
+	}
+	if !job.Status.CompletionTime.Time.Equal(completion) {
+		t.Fatalf("completionTime moved to %v, want %v", job.Status.CompletionTime, completion)
+	}
+}
+
+func TestUpdateJobTimesMissing(t *testing.T) {
+	st := newStore(t)
+	st.UpdateJobTimes("default", "ghost", time.Now(), time.Now())
+}
 
 // --- CronJob ---
 
@@ -1617,6 +1668,81 @@ func TestUpdatePodContainerPhasesInitContainers(t *testing.T) {
 		if !cs.Ready {
 			t.Errorf("init container %s Ready = false after completion", cs.Name)
 		}
+	}
+}
+
+func TestUpdatePodContainerPhasesInitFinishedAt(t *testing.T) {
+	st := newStore(t)
+	if _, err := st.CreatePod(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default", CreationTimestamp: metav1.NewTime(time.Unix(1700000000, 0))},
+		Spec: corev1.PodSpec{
+			Containers:     []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
+			InitContainers: []corev1.Container{{Name: "prepare", Image: "busybox:1.36"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	start := time.Unix(1700000100, 0).UTC()
+	exit := time.Unix(1700000160, 0).UTC()
+	st.UpdatePodContainerPhases("default", "demo", corev1.PodRunning,
+		map[string]store.ContainerSyncState{"demo-app": {Phase: corev1.PodRunning, Seen: true}},
+		map[string]store.ContainerSyncState{
+			"prepare": {Phase: corev1.PodSucceeded, Seen: true, StartedAt: start, ExitedAt: exit},
+		})
+	pod, _ := st.GetPod("default", "demo")
+	if len(pod.Status.InitContainerStatuses) != 1 {
+		t.Fatalf("initContainerStatuses = %+v", pod.Status.InitContainerStatuses)
+	}
+	terminated := pod.Status.InitContainerStatuses[0].State.Terminated
+	if terminated == nil {
+		t.Fatalf("init state = %+v, want terminated", pod.Status.InitContainerStatuses[0].State)
+	}
+	if !terminated.StartedAt.Time.Equal(start) {
+		t.Errorf("startedAt = %v, want %v", terminated.StartedAt, start)
+	}
+	if !terminated.FinishedAt.Time.Equal(exit) {
+		t.Errorf("finishedAt = %v, want %v", terminated.FinishedAt, exit)
+	}
+}
+
+func TestUpdatePodContainerPhasesInitializing(t *testing.T) {
+	st := newStore(t)
+	if _, err := st.CreatePod(makePod("default", "app", "img")); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	st.UpdatePodContainerPhases("default", "app", corev1.PodRunning, map[string]store.ContainerSyncState{
+		"app": {Phase: corev1.PodRunning, Seen: true},
+	})
+	pod, _ := st.GetPod("default", "app")
+	if !pod.Status.ContainerStatuses[0].Ready {
+		t.Fatal("app container should be ready before it starts initializing")
+	}
+
+	st.UpdatePodContainerPhases("default", "app", corev1.PodPending, map[string]store.ContainerSyncState{
+		"app": {Phase: corev1.PodPending, Initializing: true},
+	})
+	pod, _ = st.GetPod("default", "app")
+	cs := pod.Status.ContainerStatuses[0]
+	if cs.Ready {
+		t.Error("Ready = true, want false while the pod initializes")
+	}
+	if cs.Started == nil || *cs.Started {
+		t.Errorf("Started = %v, want false while the pod initializes", cs.Started)
+	}
+	if cs.State.Waiting == nil || cs.State.Waiting.Reason != "PodInitializing" {
+		t.Errorf("state = %+v, want waiting PodInitializing", cs.State)
+	}
+	if conditionTrue(pod, corev1.PodReady) || conditionTrue(pod, corev1.ContainersReady) {
+		t.Errorf("Ready/ContainersReady conditions = %+v, want both False", pod.Status.Conditions)
+	}
+
+	rv := pod.ResourceVersion
+	st.UpdatePodContainerPhases("default", "app", corev1.PodPending, map[string]store.ContainerSyncState{
+		"app": {Phase: corev1.PodPending, Initializing: true},
+	})
+	pod, _ = st.GetPod("default", "app")
+	if pod.ResourceVersion != rv {
+		t.Fatalf("unchanged initializing observation bumped resourceVersion from %s to %s", rv, pod.ResourceVersion)
 	}
 }
 

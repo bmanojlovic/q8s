@@ -225,8 +225,17 @@ func (s *Server) jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Po
 	// A non-Pending status is the unit state the sync loop observed, so it
 	// wins over a journal run that may predate the current Job. The journal
 	// fills in the phase while that status is still empty.
-	if run != nil && phase == corev1.PodPending {
-		phase = jobPodPhaseFromRun(*run)
+	if run != nil {
+		switch runPhase := jobPodPhaseFromRun(*run); {
+		case phase == corev1.PodPending:
+			phase = runPhase
+		case phase == corev1.PodRunning && (runPhase == corev1.PodSucceeded || runPhase == corev1.PodFailed):
+			// The journal already has the end of this Job's run (jobRuns only
+			// returns runs since the Job was created), while the sync loop has
+			// not observed it yet. Dropping the run here would hide the pod's
+			// logs until the next sync.
+			phase = runPhase
+		}
 	}
 	// Ignore run details that contradict the unit state, for example the last
 	// run of an earlier Job with the same name while the new one is active.

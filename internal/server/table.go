@@ -108,6 +108,12 @@ func podsToTable(pods []*corev1.Pod, rv string) *table {
 		if total == 0 {
 			total = len(p.Spec.Containers)
 		}
+		// An app container is not started or ready until every init container
+		// finished, even if a stale status still says it is. Native sidecars
+		// are reported under initContainerStatuses and never count here.
+		if initStatusCell(p) != "" {
+			ready = 0
+		}
 		// kubectl shows the restart count and, once a container has a last
 		// termination time, how long ago that was: "2 (5m ago)".
 		restartsCell := fmt.Sprintf("%d", restarts)

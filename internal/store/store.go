@@ -1644,7 +1644,7 @@ func (s *Store) UpdatePodPhaseState(ns, name string, phase corev1.PodPhase, obs 
 			s.noteRunStart(pod, cs)
 			// A health check exists when health is non-empty: Ready then needs
 			// Podman to report it healthy, not just running.
-			ready := running && !isCrashLooping(cs) && (obs.Health == "" || obs.Health == "healthy")
+			ready := running && !obs.Initializing && !isCrashLooping(cs) && (obs.Health == "" || obs.Health == "healthy")
 			if cs.Ready != ready {
 				cs.Ready = ready
 				changed = true
@@ -1682,6 +1682,10 @@ type ContainerSyncState struct {
 	// container. Only init containers derive it from systemd (NRestarts);
 	// Podman's listing has no equivalent field, so app containers leave it 0.
 	RestartCount int
+	// Initializing marks an app container that must not be reported as
+	// started or ready yet because the pod's init containers have not all
+	// finished. It is waiting with reason PodInitializing, as in Kubernetes.
+	Initializing bool
 }
 
 // isCrashLooping reports whether the container has restarted after an error.
@@ -1798,6 +1802,15 @@ func waitingState(cs *corev1.ContainerStatus) corev1.ContainerState {
 // and the pod phase. It reports whether either field changed, so a running
 // container polled every pass does not produce a MODIFIED event.
 func applyContainerObservation(cs *corev1.ContainerStatus, obs ContainerSyncState, phase corev1.PodPhase) bool {
+	if obs.Initializing {
+		waiting := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}
+		if reflect.DeepEqual(cs.State, waiting) && cs.Started != nil && !*cs.Started {
+			return false
+		}
+		cs.State = waiting
+		cs.Started = boolPtr(false)
+		return true
+	}
 	state, started := observedContainerState(cs, obs, phase)
 	if reflect.DeepEqual(cs.State, state) && startedValue(cs.Started) == started {
 		return false
@@ -1875,7 +1888,7 @@ func (s *Store) UpdatePodContainerPhases(ns, name string, phase corev1.PodPhase,
 				changed = true
 			}
 			s.noteRunStart(pod, &cs)
-			ready := obs.Phase == corev1.PodRunning && !isCrashLooping(&cs) &&
+			ready := obs.Phase == corev1.PodRunning && !obs.Initializing && !isCrashLooping(&cs) &&
 				(obs.Health == "" || obs.Health == "healthy")
 			if cs.Ready != ready {
 				cs.Ready = ready
@@ -3025,6 +3038,33 @@ func (s *Store) UpdateJobStatus(ns, name string, active, succeeded, failed int32
 				fmt.Sprintf("Job %s/%s started", ns, name))
 		}
 	}
+}
+
+// UpdateJobTimes records a Job's start and completion times. start is set
+// once and never moved afterwards; completion is set only when the caller
+// passes a non-zero time, which it does only once the Job succeeded. The
+// resourceVersion changes only when a field actually changed.
+func (s *Store) UpdateJobTimes(ns, name string, start, completion time.Time) {
+	_ = s.mutate(func() (bool, error) {
+		key := types.NamespacedName{Namespace: ns, Name: name}
+		job, ok := s.jobs[key]
+		if !ok {
+			return false, nil
+		}
+		changed := false
+		if !start.IsZero() && (job.Status.StartTime == nil || job.Status.StartTime.IsZero()) {
+			job.Status.StartTime = &metav1.Time{Time: start}
+			changed = true
+		}
+		if !completion.IsZero() && (job.Status.CompletionTime == nil || job.Status.CompletionTime.IsZero()) {
+			job.Status.CompletionTime = &metav1.Time{Time: completion}
+			changed = true
+		}
+		if changed {
+			job.ResourceVersion = s.incRV()
+		}
+		return changed, nil
+	})
 }
 
 // syncJobConditions keeps the terminal Job condition in step with the counts
