@@ -152,6 +152,13 @@ func (m *Manager) StartUnit(name string) error {
 	return err
 }
 
+// ResetFailedUnit clears a unit's failed state, including a start limit hit.
+// A unit that systemd marked failed with Result=start-limit-hit cannot be
+// started again until its start-limit counters are reset.
+func (m *Manager) ResetFailedUnit(name string) error {
+	return m.conn.ResetFailedUnitContext(context.Background(), name)
+}
+
 // StopUnit stops a unit and, once the stop job finishes, clears its failed
 // state. q8s stops units only to remove them; without the reset a removed
 // unit stays in systemctl --failed as "not-found failed". The API does not

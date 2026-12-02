@@ -2902,14 +2902,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
-		newR := deploymentReplicas(updated)
-		if newR != oldR {
-			s.scaleDeployment(updated, oldR, newR)
-		} else {
-			for i := int32(0); i < newR; i++ {
-				s.redeployDeploymentInstanceQuadlet(updated, i)
-			}
-		}
+		s.applyDeploymentUpdate(existing, updated, oldR)
 		s.regenerateIngressConfigs(ns)
 		encode(w, updated, http.StatusOK)
 	case http.MethodPatch:
@@ -2992,14 +2985,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
 			return
 		}
-		newR := deploymentReplicas(updated)
-		if newR != oldR {
-			s.scaleDeployment(updated, oldR, newR)
-		} else {
-			for i := int32(0); i < newR; i++ {
-				s.redeployDeploymentInstanceQuadlet(updated, i)
-			}
-		}
+		s.applyDeploymentUpdate(dep, updated, oldR)
 		s.regenerateIngressConfigs(ns)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
@@ -6082,31 +6068,63 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	// `kubectl get pods` even before the container starts (or if it fails),
 	// and that an existing one carries the current template (tic-d0fc).
 	s.syncInstancePod(pod)
-	if restart && len(changed) == 0 && !removed && !socketChanged {
+	units := podInstanceUnits(dep.Namespace, instanceName, &pod.Spec)
+	if !restart {
+		s.reloadAndRun(units, false, removed, false, changed)
+		s.clearPodWaitingForClaim(dep.Namespace, instanceName)
+		s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
+		return true
+	}
+	if len(changed) == 0 && !removed && !socketChanged {
+		// An unchanged re-apply restarts nothing.
 		s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 		return true
 	}
-	// A restart for a new template replaces the pod, as a rollout does in
-	// Kubernetes: reset it before the restart so rollout status waits for
-	// the new container instead of reporting the old one as ready.
-	if restart && (socketChanged || unitFileChanged(changed)) {
-		s.config.Store.ResetPodForRestart(dep.Namespace, instanceName)
-	}
-	s.reloadAndRun(podUnitNames(dep.Namespace, instanceName, &pod.Spec), restart, removed, socketChanged, changed)
+	// Every restart here comes from a pod template change (or from a socket
+	// unit the service has to pick up fds from), and a template change
+	// replaces the pod as a whole, as a rollout does in Kubernetes: stop
+	// every unit of the instance, the .pod service and the init containers
+	// included, wait until they are inactive, then start them again from the
+	// new files. Restarting only the members whose unit content changed (the
+	// old behaviour) left every other container of the previous pod running,
+	// so a changed sidecar restarted while the app kept its old template and
+	// the init containers never ran again.
+	s.stopInstanceUnits(dep.Namespace, instanceName, &pod.Spec)
+	// Reset the stored pod only once the previous incarnation really stopped:
+	// a status that describes a new pod must never coexist with a container
+	// of the pod it replaced, or the sync keeps reporting that container as
+	// still being created. rollout status then waits for the new container
+	// instead of reporting the old one as ready.
+	s.config.Store.ResetPodForRestart(dep.Namespace, instanceName)
+	s.reloadAndRun(units, false, removed, false, changed)
 	s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 	s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
 	return true
 }
 
-// unitFileChanged reports whether a container or pod unit file was rewritten,
-// which is what makes reloadAndRun restart the instance.
-func unitFileChanged(changed map[string]bool) bool {
-	for name := range changed {
-		if strings.HasSuffix(name, ".container") || strings.HasSuffix(name, ".pod") {
-			return true
-		}
+// podInstanceUnits lists every systemd unit that makes one pod instance run:
+// the .pod service of a Podman pod first, then one service per init and app
+// container. quadlet's Pod= pulls the .pod service in as a dependency, but
+// naming it explicitly lets a replacement stop and start the pod itself.
+func podInstanceUnits(ns, name string, spec *corev1.PodSpec) []string {
+	units := podUnitNames(ns, name, spec)
+	if !quadlet.IsPodShape(spec) {
+		return units
 	}
-	return false
+	return append([]string{names.Host(names.KindPodUnit, ns, name)}, units...)
+}
+
+// stopInstanceUnits stops every unit of one pod instance and waits until they
+// are inactive, so a replacement starts from a clean slate: no member keeps
+// the container of the previous template and every init container runs again.
+// Members stop before the .pod service, so the Podman pod is not torn down
+// underneath a member that is still running.
+func (s *Server) stopInstanceUnits(ns, name string, spec *corev1.PodSpec) {
+	units := podInstanceUnits(ns, name, spec)
+	for _, u := range units {
+		s.stopUnit(u)
+	}
+	s.waitUnitsStopped(units, replaceStopWait)
 }
 
 // syncInstancePod stores a freshly materialized Deployment instance: created
@@ -6202,6 +6220,34 @@ func (s *Server) removeDeploymentQuadlets(dep *appsv1.Deployment) {
 		return
 	}
 	s.reloadAfterRemove(paths...)
+}
+
+// applyDeploymentUpdate runs the quadlet side effects of a Deployment PUT or
+// PATCH: a replica count change creates or removes instances, and a pod
+// template change replaces each instance that stays. The two can happen in one
+// write, so they are derived from the same before/after pair instead of being
+// treated as alternatives; a pure replica change still leaves the existing
+// instances alone, and a redeploy whose template did not change restarts
+// nothing.
+func (s *Server) applyDeploymentUpdate(before, after *appsv1.Deployment, oldR int32) {
+	newR := deploymentReplicas(after)
+	if newR == oldR {
+		for i := int32(0); i < newR; i++ {
+			s.redeployDeploymentInstanceQuadlet(after, i)
+		}
+		return
+	}
+	s.scaleDeployment(after, oldR, newR)
+	if reflect.DeepEqual(before.Spec.Template, after.Spec.Template) {
+		return
+	}
+	kept := oldR
+	if newR < kept {
+		kept = newR
+	}
+	for i := int32(0); i < kept; i++ {
+		s.redeployDeploymentInstanceQuadlet(after, i)
+	}
 }
 
 func (s *Server) scaleDeployment(dep *appsv1.Deployment, oldR, newR int32) {
@@ -7270,11 +7316,7 @@ func (s *Server) recreateDeploymentReplica(pod *corev1.Pod) {
 	// a member while the .pod service tears the infra container down fails
 	// with "pod has no infra container" and loops, so wait for them first.
 	if quadlet.IsPodShape(&pod.Spec) {
-		units := []string{names.Host(names.KindPodUnit, pod.Namespace, pod.Name)}
-		for _, c := range quadlet.AllContainers(&pod.Spec) {
-			units = append(units, names.Host(names.KindPodContainerService, pod.Namespace, pod.Name, c.Name))
-		}
-		s.waitUnitsStopped(units, recreateStopWait)
+		s.waitUnitsStopped(podInstanceUnits(pod.Namespace, pod.Name, &pod.Spec), recreateStopWait)
 	}
 	s.redeployDeploymentInstanceQuadlet(dep, index)
 	s.regenerateIngressConfigs(dep.Namespace)
@@ -7283,6 +7325,10 @@ func (s *Server) recreateDeploymentReplica(pod *corev1.Pod) {
 // recreateStopWait bounds how long a recreated replica waits for the deleted
 // pod's units to stop.
 var recreateStopWait = 30 * time.Second
+
+// replaceStopWait bounds how long a replaced Deployment instance waits for the
+// units of the pod it replaces to stop.
+var replaceStopWait = 30 * time.Second
 
 // waitUnitsStopped polls until none of units is active, activating,
 // deactivating or reloading, or until timeout. Without a systemd manager it

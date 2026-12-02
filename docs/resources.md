@@ -99,6 +99,15 @@ has not started yet.
 | `statefulsets` | get, list | Empty stub |
 | `replicasets` | get, list | Empty stub |
 
+A change to the pod template (PUT, PATCH, server-side apply, or the
+`restartedAt` annotation of `kubectl rollout restart`) replaces every instance
+as a whole: all of its units stop first, the `.pod` service and the init
+containers included, and start again from the new files, so every container
+runs the new template and the init containers run again before the app
+containers. A re-apply that changes nothing restarts nothing, and a replica
+count change alone only creates or removes instances. A write that changes
+both the template and `spec.replicas` also rolls the instances that stay.
+
 ## batch/v1
 
 | Resource | kubectl verbs | Notes |
@@ -482,11 +491,41 @@ also counts a new container instance: `status.containerStatuses[].containerID`
 is `podman://<id>`, and a new ID that no automatic restart explains is one
 restart. The reported count never decreases while the pod exists.
 
+A unit that systemd marked failed, including `Result=start-limit-hit`, is not
+left failed for a Pod or Deployment pod whose `restartPolicy` allows another
+start. q8s waits kubelet's crash-loop backoff before it retries: 10 s for the
+first failed start, doubling for every consecutive failure and capped at
+5 min. A container that ran for at least 10 min before it failed starts the
+sequence again. The wait is measured from
+`status.containerStatuses[].lastState.terminated.finishedAt`, so a unit that
+has already been failed longer than its backoff is retried immediately.
+
+While the backoff runs, the container is waiting with reason
+`CrashLoopBackOff` and the kubelet message, for example
+`back-off 40s restarting failed container=app pod=demo-app`, so
+`kubectl get pods` shows `CrashLoopBackOff`. The retry clears the failed state
+with `systemctl reset-failed` and starts the unit again. A Podman pod resets
+and starts the failed member service; a failed `.pod` service is reset and
+started itself. The restart count keeps counting: the next start is a new
+container ID, which `UpdatePodRestartInfo` records. A unit whose object was
+deleted, a `restartPolicy: Never` pod, a Job or CronJob run and init
+containers of a running pod are never retried, and at most one retry is
+pending per unit.
+
 A Pod waiting for a Secret or ConfigMap keeps phase Pending, Ready false and
 a container waiting state that carries the reason and message. The
 `kubectl get pods` STATUS column shows the same reason. The marker is also a
 `PodReadyToStartContainers=False` condition, so status sync preserves the
 waiting state until the unit is rendered and the marker is cleared.
+
+A replaced Deployment instance starts its status from scratch: phase Pending,
+no container statuses, and then the new pod's own init and app containers. An
+init container unit that still reports the run of the pod it replaced (its
+start predates the pod's creation timestamp) does not count as initialized,
+so the app containers are reported waiting with reason `PodInitializing`
+until the init containers really ran again. The reset happens only after the
+previous incarnation stopped, so a waiting state never describes a container
+of the pod it replaced.
 
 ## apiextensions.k8s.io/v1
 
@@ -556,7 +595,8 @@ Traefik Middleware, TLSOption and IngressRouteTCP objects.
 - **Health checks**: `livenessProbe` owns the container's single podman health check (`HealthCmd=` in JSON exec form, plus `HealthOnFailure=kill` so the unit's `Restart=` actually restarts a failed container); otherwise `readinessProbe` supplies a status-only check. Both render `HealthInterval=` (from `periodSeconds`, default 10s), `HealthTimeout=` (from `timeoutSeconds`, default 1s), `HealthRetries=` (from `failureThreshold`, default 3) and `HealthStartPeriod=` (from `initialDelaySeconds`, only when set). An httpGet probe becomes a small `sh` script that requests `<scheme>://127.0.0.1:<port><path>` with the first client the image has (curl, else wget, else python3), so it needs `/bin/sh` and one of those in the image (distroless images need an exec probe); a named port is resolved against the container's ports and an unknown name is an error. `startupProbe` maps to `HealthStartupCmd=` and its own timing keys. `tcpSocket`, `grpc`, unsupported ports/headers/hosts and a `startupProbe` without a main probe are rejected with 422. See [configuration.md](configuration.md#health-checks-probes).
 - **Port semantics**: `containerPort` is internal-only (namespace network); `hostPort` publishes to host via `PublishPort=`; a Service never binds a port, it maps selector + `targetPort` to DNS aliases and ingress backends. Ingress backends reach non-hostNetwork pods by their `<pod>.<ns>` DNS name on the namespace network; an explicit `hostPort` keeps its host publish.
 - **CrashLoopBackOff**: detected from restart count + non-zero exit, shown in pod status
-- **StartLimitBurst=5**: systemd gives up after 5 failures within 60s
+- **Crash-loop retry**: a failed Pod or Deployment unit under `restartPolicy: Always` or `OnFailure` is reset with `reset-failed` and started again after kubelet's exponential backoff (10 s, 20 s, 40 s, ... up to 5 min); the waiting status carries `CrashLoopBackOff` and the back-off message
+- **StartLimitBurst=5**: systemd gives up after 5 failures within 60s; the sync loop retries such a unit instead of leaving it failed
 - **Delete cascade**: deployment delete removes owned pods, stops units, removes quadlets; a background garbage collection pass deletes objects whose `metadata.ownerReferences` point at owners that no longer exist
 - **Propagation policy**: `DELETE` accepts `propagationPolicy` (query or `DeleteOptions` body); `Orphan` strips the owner reference from dependents and keeps them, `Background` is the default and `Foreground` is treated as `Background`
 - **Namespace delete**: stops the namespace's workload units, then stops its `{namespace}-{pvc}-volume.service` units, removes the `.volume` Quadlets and keeps the Podman volumes for `q8s doctor` to report; also stops `q8s-{ns}-network.service`, removes the `q8s-{ns}.network` Quadlet and runs `podman network rm q8s-{ns}`. The `rm` has no `--force`, so a container still joined to the network makes it fail and leaves the network for `q8s doctor` to report

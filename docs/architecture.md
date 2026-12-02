@@ -148,6 +148,17 @@ The stale file cleanup ignores leftover dot-prefixed temporary files.
 
 On startup q8s also re-renders the quadlet file of every stored Pod and Deployment instance. A file whose rendering is unchanged is left alone. A file that changed (typically after a q8s upgrade that renders units differently) is rewritten, and if its service is running it is restarted so the upgrade reaches it; a stopped or finished unit only gets the new file. To apply a change to a running pod without restarting q8s, use `kubectl rollout restart deployment/<name>`.
 
+A Deployment pod template change (PUT, PATCH, server-side apply or the
+`restartedAt` annotation of `kubectl rollout restart`) replaces each instance
+as a whole, as a rollout does in Kubernetes: every unit of the instance stops
+first, the `.pod` service and the init containers included, q8s waits until
+they are inactive, and then starts them again from the new files, so every
+container runs the new template and the init containers run again before the
+app containers. The stored Pod keeps its name but gets a new creation
+timestamp and an empty status, which is what makes `kubectl rollout status`
+wait for the new containers. An unchanged re-apply touches no unit, and a
+pure replica count change only creates or removes instances.
+
 ## Disk guard
 
 While any filesystem q8s writes to has less free space than
@@ -179,12 +190,25 @@ A background goroutine reconciles state from Podman/systemd every 30 seconds, pl
 | `failed` | Failed |
 | anything else | Pending |
 
+A unit that systemd marked failed, including `Result=start-limit-hit`, is not
+left failed for a Pod or Deployment pod whose `restartPolicy` allows another
+start. The sync loop schedules one retry per unit after kubelet's crash-loop
+backoff, computed from the container's `restartCount` and last termination
+time, then runs `systemctl reset-failed` and starts the unit. While the
+backoff waits, the container status is waiting with reason `CrashLoopBackOff`
+and the kubelet back-off message. A Podman pod resets and starts the failed
+member service, or the `.pod` service when that is the failed unit. Jobs,
+CronJob runs, `restartPolicy: Never` pods, init containers and deleted objects
+are left alone.
+
 A `restartPolicy: Never` pod whose container exits quickly still reaches
 `Succeeded`. Its `--rm` container can already be gone when the next status
 sync runs, and systemd then reports inactive with `Result=success`, exactly
 like a unit that has not started. q8s compares the unit's
 `ExecMainStartTimestamp` with the pod's creation time: a unit that started at
-or after the pod was created ran for this pod.
+or after the pod was created ran for this pod. The same rule applies to init
+containers: a run that started before the pod was created belongs to the pod
+it replaced and does not make the pod initialized.
 
 Deployment-owned pods are restored from container labels on startup if the deployment is missing from the store.
 

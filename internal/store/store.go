@@ -2346,6 +2346,46 @@ func (s *Store) UpdatePodRestartInfo(ns, name string, restartCount int32, contai
 // containerd:// in Kubernetes.
 const podmanContainerIDPrefix = "podman://"
 
+// UpdatePodContainerWaiting sets the waiting state of the named containers.
+// The reconcile loop uses it while a failed unit waits for its crash-loop
+// backoff: the container is not running, the next start belongs to q8s, and
+// kubectl shows CrashLoopBackOff with the kubelet-style back-off message.
+func (s *Store) UpdatePodContainerWaiting(ns, name string, waiting map[string]corev1.ContainerStateWaiting) {
+	if len(waiting) == 0 {
+		return
+	}
+	_ = s.mutate(func() (bool, error) {
+		key := types.NamespacedName{Namespace: ns, Name: name}
+		pod, ok := s.pods[key]
+		if !ok {
+			return false, nil
+		}
+		if configWaitPod(pod) {
+			// A marked pod has no unit; keep its configuration waiting marker.
+			return false, nil
+		}
+		changed := false
+		for i := range pod.Status.ContainerStatuses {
+			cs := &pod.Status.ContainerStatuses[i]
+			state, ok := waiting[cs.Name]
+			if !ok {
+				continue
+			}
+			if reflect.DeepEqual(cs.State.Waiting, &state) && !startedValue(cs.Started) && !cs.Ready {
+				continue
+			}
+			cs.State = corev1.ContainerState{Waiting: &state}
+			cs.Started = boolPtr(false)
+			cs.Ready = false
+			changed = true
+		}
+		if changed {
+			pod.ResourceVersion = s.incRV()
+		}
+		return changed, nil
+	})
+}
+
 // restartInfoObservation carries UpdatePodRestartInfo's arguments.
 type restartInfoObservation struct {
 	restartCount int32

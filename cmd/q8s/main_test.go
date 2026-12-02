@@ -1340,3 +1340,103 @@ func TestExitedEphemeralContainers(t *testing.T) {
 		t.Fatalf("exited ephemeral containers = %v, want only the exited debug container", got)
 	}
 }
+
+// tic-e7ca: a pod shape Deployment instance that was reset for a pod template
+// change must not report the containers of the pod it replaced. The old status
+// derivation read the previous pod's still-active plain init unit as "already
+// initialized" and Podman's still-running old containers as this pod's, so the
+// status said Running with the app waiting ContainerCreating and never
+// recovered. The replaced pod starts as Pending with the app waiting
+// PodInitializing, and then follows the new units.
+func TestReplacedPodShapeStatusFollowsTheNewUnits(t *testing.T) {
+	st := store.New()
+	if _, err := st.CreatePod(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-0", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "prepare", Image: "busybox:1.36"}},
+			Containers: []corev1.Container{
+				{Name: "app", Image: "demo-app:1"},
+				{Name: "socket-proxy", Image: "demo-proxy:1"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreatePod: %v", err)
+	}
+	st.ResetPodForRestart("default", "web-0")
+	pod, err := st.GetPod("default", "web-0")
+	if err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	old := pod.CreationTimestamp.Time.Add(-time.Hour).Truncate(time.Second)
+	oldInfos := []podman.ContainerInfo{
+		{State: "running", Status: "Up 54 minutes", StartedAt: old.Unix(),
+			Labels: map[string]string{"io.kubernetes.container.name": "app"}},
+		{State: "running", Status: "Up 54 minutes", StartedAt: old.Unix(),
+			Labels: map[string]string{"io.kubernetes.container.name": "socket-proxy"}},
+	}
+	oldUnits := fakeUnitStates(map[string]*systemd.UnitState{
+		"default_web-0_prepare.service": {Active: "active", Sub: "exited", Result: "success",
+			MainStart: old, MainExit: old.Add(time.Second)},
+	})
+
+	syncPodShapeStatus(t, st, "web-0", oldInfos, oldUnits)
+
+	got, err := st.GetPod("default", "web-0")
+	if err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	if got.Status.Phase != corev1.PodPending {
+		t.Errorf("phase = %q, want Pending while the replaced pod starts", got.Status.Phase)
+	}
+	for _, cs := range got.Status.ContainerStatuses {
+		if cs.State.Running != nil {
+			t.Errorf("container %s reported running while it is still the previous pod's", cs.Name)
+		}
+		if cs.State.Waiting == nil || cs.State.Waiting.Reason != "PodInitializing" {
+			t.Errorf("container %s state = %+v, want waiting PodInitializing", cs.Name, cs.State)
+		}
+		if cs.Ready {
+			t.Errorf("container %s reported ready", cs.Name)
+		}
+	}
+	if len(got.Status.InitContainerStatuses) != 1 {
+		t.Fatalf("init container statuses = %v", got.Status.InitContainerStatuses)
+	}
+	if init := got.Status.InitContainerStatuses[0]; init.State.Waiting == nil || init.State.Waiting.Reason != "ContainerCreating" {
+		t.Errorf("init container state = %+v, want waiting ContainerCreating", init.State)
+	}
+
+	// The replacement ran: the init unit restarted and every container is new.
+	fresh := pod.CreationTimestamp.Time.Add(2 * time.Second).Truncate(time.Second)
+	newInfos := []podman.ContainerInfo{
+		{State: "running", Status: "Up 1 second", StartedAt: fresh.Unix(),
+			Labels: map[string]string{"io.kubernetes.container.name": "app"}},
+		{State: "running", Status: "Up 1 second", StartedAt: fresh.Unix(),
+			Labels: map[string]string{"io.kubernetes.container.name": "socket-proxy"}},
+	}
+	newUnits := fakeUnitStates(map[string]*systemd.UnitState{
+		"default_web-0_prepare.service": {Active: "active", Sub: "exited", Result: "success",
+			MainStart: fresh, MainExit: fresh},
+	})
+
+	syncPodShapeStatus(t, st, "web-0", newInfos, newUnits)
+
+	got, err = st.GetPod("default", "web-0")
+	if err != nil {
+		t.Fatalf("GetPod: %v", err)
+	}
+	if got.Status.Phase != corev1.PodRunning {
+		t.Errorf("phase = %q, want Running after the replacement", got.Status.Phase)
+	}
+	for _, cs := range got.Status.ContainerStatuses {
+		if cs.State.Waiting != nil {
+			t.Errorf("container %s waiting with %q while it runs", cs.Name, cs.State.Waiting.Reason)
+		}
+		if cs.State.Running == nil {
+			t.Errorf("container %s state = %+v, want running", cs.Name, cs.State)
+		}
+	}
+	if init := got.Status.InitContainerStatuses[0]; init.State.Terminated == nil || init.State.Terminated.Reason != "Completed" {
+		t.Errorf("init container state = %+v, want terminated Completed", init.State)
+	}
+}

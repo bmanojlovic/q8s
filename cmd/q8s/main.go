@@ -653,7 +653,11 @@ func cmdServe() {
 	srv.FinishTerminatingPVCs()
 	srv.ReconcileNetworkAttachments()
 	srv.ReconcileIngressConfigs()
-	reconcilePodmanPods(st, mgr)
+	if mgr != nil {
+		reconcilePodmanPods(st, mgr)
+	} else {
+		reconcilePodmanPods(st, nil)
+	}
 	if namesMigrationPending {
 		// ReconcileQuadlets starts only units whose file was missing. A
 		// crash after writing the new files but before starting their units
@@ -798,7 +802,7 @@ func restoreConfigMapFiles(configDir string, st *store.Store) {
 // is owned by the Pod API). Deployment-derived pods are also pruned once
 // their container disappears (scale down, rollout restart, deployment
 // delete), since nothing else notices that on their behalf.
-func reconcilePodmanPods(st *store.Store, mgr *systemd.Manager) map[string][]podman.ContainerInfo {
+func reconcilePodmanPods(st *store.Store, mgr unitManager) map[string][]podman.ContainerInfo {
 	containers, err := podman.ListOwnedWithEphemeral()
 	if err != nil {
 		fmt.Printf("reconcile pods: %v\n", err)
@@ -983,7 +987,14 @@ func boolPtr(b bool) *bool { return &b }
 // It returns the live Podman containers it found, keyed by namespace/name, so
 // the sync loop can update its health check watch set without another podman
 // call.
-func reconcileOnce(st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc) map[string][]podman.ContainerInfo {
+func reconcileOnce(st *store.Store, mgr unitManager, jobRuns jobRunsFunc, retriers ...*unitRetrier) map[string][]podman.ContainerInfo {
+	var retrier *unitRetrier
+	if len(retriers) > 0 {
+		retrier = retriers[0]
+	}
+	if retrier == nil {
+		retrier = newUnitRetrier(context.Background())
+	}
 	live := reconcilePodmanPods(st, mgr)
 	for _, pod := range st.AllPods() {
 		infos := live[pod.Namespace+"/"+pod.Name]
@@ -1013,6 +1024,7 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc) m
 			// observed from Podman like app containers.
 			initStates := initContainerStates(pod, appInfos, mgr.UnitState)
 			phase, states := podShapeStates(pod, appInfos, initStates)
+			initComplete := podShapeInitComplete(pod, initStates)
 			if complete, _ := initProgress(pod, initStates); complete && len(appInfos) == 0 {
 				// Every init container finished but Podman reports no app
 				// container: derive the app phase from the app container
@@ -1021,6 +1033,10 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc) m
 				phase, states = appContainerStatesFromUnits(pod, mgr.UnitState)
 			}
 			st.UpdatePodContainerPhases(pod.Namespace, pod.Name, phase, states, initStates)
+			if mgr != nil {
+				candidates := podShapeCrashLoopCandidates(pod, appInfos, initComplete, mgr)
+				applyCrashLoopBackoff(st, mgr, retrier, pod, candidates)
+			}
 			continue
 		}
 		health := ""
@@ -1073,6 +1089,10 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc) m
 			appID = appInfos[0].ID
 		}
 		st.UpdatePodRestartInfo(pod.Namespace, pod.Name, int32(state.NRestarts), appID, int32(state.ExitCode), state.Sub == "auto-restart")
+		if mgr != nil {
+			unit := names.Host(names.KindPodService, pod.Namespace, pod.Name)
+			applyCrashLoopBackoff(st, mgr, retrier, pod, crashLoopCandidatesForUnit(pod, unit, state))
+		}
 	}
 	for _, dep := range st.AllDeployments() {
 		n := int32(1)
@@ -1307,11 +1327,12 @@ func syncUnitMatcher(quadletDir string, ids *atomic.Pointer[map[string]struct{}]
 // Unit changes arrive over a dedicated D-Bus connection to systemd: no child
 // process is started and the journal is never read, so a host with a large
 // journal costs q8s nothing extra.
-func syncLoop(ctx context.Context, st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc, mode systemd.Mode, quadletDir string, backendsChanged func(ns string), startPodsWaitingForClaims, finishTerminatingPVCs func(), garbageCollectors ...func(context.Context)) {
+func syncLoop(ctx context.Context, st *store.Store, mgr unitManager, jobRuns jobRunsFunc, mode systemd.Mode, quadletDir string, backendsChanged func(ns string), startPodsWaitingForClaims, finishTerminatingPVCs func(), garbageCollectors ...func(context.Context)) {
 	var collectGarbage func(context.Context)
 	if len(garbageCollectors) > 0 {
 		collectGarbage = garbageCollectors[0]
 	}
+	retrier := newUnitRetrier(ctx)
 	// Podman runs each health check as a transient systemd unit whose name
 	// carries the container ID (see healthCheckContainerID). Which containers
 	// are worth watching is recomputed after every reconcile pass, because it
@@ -1326,7 +1347,7 @@ func syncLoop(ctx context.Context, st *store.Store, mgr *systemd.Manager, jobRun
 	// some API object changes.
 	reconcile := func() {
 		before := servablePods(st.AllPods())
-		live := reconcileOnce(st, mgr, jobRuns)
+		live := reconcileOnce(st, mgr, jobRuns, retrier)
 		if startPodsWaitingForClaims != nil {
 			// Retry pods held back by a missing claim, Secret or ConfigMap.
 			// The callback walks the in-memory store and does nothing when
@@ -1406,6 +1427,12 @@ func unitPhase(pod *corev1.Pod, s *systemd.UnitState, infos []podman.ContainerIn
 		// inactive/success with no container can also mean the unit has not
 		// started yet; stay Pending unless systemd says it ran for this pod.
 		return corev1.PodPending
+	}
+	// A failed unit of a pod that restarts its containers is crash looping:
+	// the backoff retry starts it again, and the kubelet keeps such a pod
+	// Running (its container waits in CrashLoopBackOff), never Failed.
+	if phase == corev1.PodFailed && !jobOwnedPod(pod) && restartPolicyRetries(pod, s) {
+		return corev1.PodRunning
 	}
 	return phase
 }
@@ -1691,7 +1718,10 @@ func plainInitContainerState(unit *systemd.UnitState) store.ContainerSyncState {
 // plain init container failed. A plain init container counts as finished when
 // it terminated with exit 0; a native sidecar counts as finished once it has
 // started, matching Kubernetes, where the next init or app container starts as
-// soon as the sidecar is up.
+// soon as the sidecar is up. An observation from a run that started before the
+// pod was created belongs to the pod this one replaced (a pod template change
+// resets the pod before its units restart), so it does not count as this
+// pod's initialization.
 func initProgress(pod *corev1.Pod, states map[string]store.ContainerSyncState) (complete, failed bool) {
 	if len(pod.Spec.InitContainers) == 0 {
 		return true, false
@@ -1703,6 +1733,12 @@ func initProgress(pod *corev1.Pod, states map[string]store.ContainerSyncState) (
 	complete = true
 	for _, c := range pod.Spec.InitContainers {
 		obs := states[c.Name]
+		if initRunPredatesPod(pod, obs) {
+			// The unit still reports the previous pod's run: the init
+			// container has not run for this pod yet.
+			complete = false
+			continue
+		}
 		if quadlet.IsNativeSidecar(c) {
 			started := obs.Seen || obs.Phase == corev1.PodRunning ||
 				obs.Phase == corev1.PodSucceeded || obs.Phase == corev1.PodFailed
@@ -1726,6 +1762,17 @@ func initProgress(pod *corev1.Pod, states map[string]store.ContainerSyncState) (
 		}
 	}
 	return complete, failed
+}
+
+// initRunPredatesPod reports whether an init container observation belongs to
+// the pod this one replaced: its run started before this pod existed. Podman
+// and systemd report start times in whole seconds, hence the truncation. An
+// unknown start time is treated as this pod's run, as before.
+func initRunPredatesPod(pod *corev1.Pod, obs store.ContainerSyncState) bool {
+	if pod.CreationTimestamp.IsZero() || obs.StartedAt.IsZero() {
+		return false
+	}
+	return obs.StartedAt.Before(pod.CreationTimestamp.Time.Truncate(time.Second))
 }
 
 // appContainerStatesFromUnits derives the app container observation from

@@ -115,20 +115,27 @@ func TestAPIDeleteDeploymentReplicaRestartsInitContainers(t *testing.T) {
 	srv.generateDeploymentQuadlets(created)
 	recordPodmanCommand(t)
 
-	var restarts []string
-	srv.restartUnitHook = func(name string) { restarts = append(restarts, name) }
+	var calls []string
+	srv.stopUnitHook = func(name string) { calls = append(calls, "stop "+name) }
+	srv.startUnitHook = func(name string) { calls = append(calls, "start "+name) }
 
 	rec := deletePodViaAPI(t, srv, "web-0")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete status = %d, body %s", rec.Code, rec.Body.String())
 	}
-	// A recreate must restart the units, not only start them: the deleted
-	// pod's plain init container unit is Type=oneshot with RemainAfterExit,
-	// so a start while it is still active is a no-op and the new pod would
-	// not run its init container again.
+	// A recreate must stop the units before starting them: the deleted pod's
+	// plain init container unit is Type=oneshot with RemainAfterExit, so a
+	// start while it is still active is a no-op and the new pod would not
+	// run its init container again.
 	for _, want := range []string{"default_web-0_prepare.service", "default_web-0_app.service"} {
-		if !hasCall(restarts, want) {
-			t.Errorf("recreated replica did not restart %s, restarts %v", want, restarts)
+		stopIdx := callIndex(calls, "stop "+want)
+		startIdx := callIndex(calls, "start "+want)
+		if stopIdx < 0 || startIdx < 0 {
+			t.Errorf("recreated replica did not stop then start %s, calls %v", want, calls)
+			continue
+		}
+		if stopIdx > startIdx {
+			t.Errorf("recreated replica started %s before stopping it, calls %v", want, calls)
 		}
 	}
 }
