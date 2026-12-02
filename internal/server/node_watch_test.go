@@ -268,7 +268,12 @@ func TestNodeWatchPeriodicBookmark(t *testing.T) {
 	t.Cleanup(ts.Close)
 
 	events := startNodeWatch(t, ts.URL+"/api/v1/nodes?watch=true&allowWatchBookmarks=true", "")
+	// A real node change (MODIFIED) may arrive first on a busy host; the
+	// bookmark must still follow.
 	ev := nextNodeWatchEvent(t, events)
+	for i := 0; ev.Type == "MODIFIED" && i < 20; i++ {
+		ev = nextNodeWatchEvent(t, events)
+	}
 	if ev.Type != "BOOKMARK" {
 		t.Fatalf("event type = %q, want BOOKMARK", ev.Type)
 	}
