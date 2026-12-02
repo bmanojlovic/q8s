@@ -124,6 +124,18 @@ broken file to `store.json.corrupt-<unix time>` and rewrites `store.json`.
 Each delete advances the resourceVersion as well, so a version names exactly
 one state.
 
+A write that produces the same object as the stored one is not a mutation. The
+update paths copy the server-owned fields (resourceVersion, uid,
+creationTimestamp, generation, managedFields and, for a main-resource write,
+the status of a kind with a status subresource), apply the usual defaulting
+and compare the result with the stored object. When they are equal the stored
+object is returned unchanged: nothing is written to `store.json`, the
+resourceVersion does not advance and no watch event is sent. This is the
+Kubernetes behaviour behind `kubectl patch` printing `patched (no change)`, and
+it keeps a controller that re-applies the objects it owns from reconciling
+itself in a loop. Custom resources and CRDs follow the same rule in
+`internal/crstore`, including `/status` writes.
+
 Generated files are written atomically too, through `internal/fsutil`
 (temporary file in the same directory, `fsync`, `rename`): Quadlet units,
 systemd units, ConfigMap and Secret data files, Secret-derived env files,

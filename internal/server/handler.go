@@ -2313,6 +2313,68 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		// this lock. The shared Namespace lock is still held.
 		s.unlockAndRefreshCronJobs(unlock, ns, created.Name, "")
 		encode(w, created, http.StatusCreated)
+	case http.MethodPut:
+		// Controllers update Secrets they own (controller-runtime Update);
+		// before this branch a PUT answered 405.
+		unlock := s.lockObject("Secret", ns, name)
+		defer unlock()
+		var secret corev1.Secret
+		if !s.decodeOrRespond(w, r, &secret) {
+			return
+		}
+		secret.APIVersion = "v1"
+		secret.Kind = "Secret"
+		if !s.objectIdentityMatchesURL(w, &secret, ns, name) {
+			return
+		}
+		if err := validateName("namespace", secret.Namespace); err != nil {
+			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := validateName("name", secret.Name); err != nil {
+			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := validateLabels("metadata.labels", secret.Labels); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := validateDataKeys(secret.StringData, secret.Data); err != nil {
+			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := validateSecretSize(&secret); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		existing, err := s.config.Store.GetSecret(ns, name)
+		if err != nil {
+			s.respondStatus(w, http.StatusNotFound, "NotFound", "secrets %q not found", name)
+			return
+		}
+		normalizeSecret(&secret)
+		// A Secret stored before q8s defaulted the type has type "": the
+		// same as Opaque.
+		existingType := existing.Type
+		if existingType == "" {
+			existingType = corev1.SecretTypeOpaque
+		}
+		if secret.Type != existingType {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid",
+				"Secret %q is invalid: type: Invalid value: %q: field is immutable", name, secret.Type)
+			return
+		}
+		updated, err := s.config.Store.UpdateSecret(&secret)
+		if err != nil {
+			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
+			return
+		}
+		s.removeStaleSecretFiles(updated)
+		s.writeSecretFiles(updated)
+		s.refreshProjectedVolumes("Secret", updated.Namespace, updated.Name)
+		// See the POST branch: unlock before the CronJob refresh.
+		s.unlockAndRefreshCronJobs(unlock, ns, updated.Name, "")
+		encode(w, updated, http.StatusOK)
 	case http.MethodPatch:
 		unlock := s.lockObject("Secret", ns, name)
 		defer unlock()
@@ -6446,6 +6508,10 @@ func (s *Server) secretBaseDir() string {
 // restoreSecretFiles (Data-only) can't rewrite after a restart, silently
 // emptying the on-disk files. See tic-b31a.
 func normalizeSecret(sec *corev1.Secret) {
+	// Kubernetes defaults an omitted type to Opaque.
+	if sec.Type == "" {
+		sec.Type = corev1.SecretTypeOpaque
+	}
 	if len(sec.StringData) == 0 {
 		return
 	}

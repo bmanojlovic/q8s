@@ -498,8 +498,10 @@ therefore never rewrite the main store. The API validates that the CRD name is
 q8s, that the scope is `Namespaced` or `Cluster`, that exactly one version is
 the storage version and that the conversion strategy is `None`. `spec.scope`
 is immutable after creation. `Established` and `NamesAccepted` conditions and
-`status.acceptedNames` are set on create, and deleting a CRD deletes all of
-its objects.
+`status.acceptedNames` are set on create. A CRD update keeps the stored status
+and, when the spec is unchanged, keeps the resourceVersion without sending a
+watch event; the status subresource changes only status. Deleting a CRD
+deletes all of its objects.
 
 For every served version q8s serves the namespaced resources at
 `/apis/<group>/<version>/namespaces/<namespace>/<plural>` and the
@@ -514,10 +516,14 @@ are DNS labels, `_cluster` can never collide with one. Create,
 get, list, watch, update, patch, delete, label and field selectors,
 optimistic concurrency, generation changes on spec edits, `additionalPrinterColumns`
 for `kubectl get`, and the `status` subresource when the CRD declares it are
-supported. Finalizers are honored on delete, and deleting a namespace leaves
-cluster-scoped objects alone. q8s does not validate custom
-resources against `openAPIV3Schema`, does not apply schema defaults and does
-not render custom resources into Podman units.
+supported. A main-resource write keeps the stored status when the version
+declares a status subresource, an update that changes nothing keeps the stored
+resourceVersion and sends no watch event, and generation changes only on spec
+edits. Custom resource `/status` writes follow the same no-op rule. Finalizers
+are honored on delete, and deleting a namespace leaves cluster-scoped objects
+alone. q8s does not validate custom resources against `openAPIV3Schema`, does
+not apply schema defaults and does not render custom resources into Podman
+units.
 
 The embedded Traefik CRD list remains so clients that build type information
 from CRD schemas (Terraform's `kubernetes_manifest`, for example) can plan
@@ -538,6 +544,7 @@ Traefik Middleware, TLSOption and IngressRouteTCP objects.
 - **Label selectors**: `key=value`, `key==value`, `key!=value`, `key`, `!key` on all list endpoints
 - **Patch**: JSON merge patch and strategic merge patch (array-merge-by-name for containers/env/volumes); RFC 6902 JSON Patch (`application/json-patch+json`) on all resources; Terraform's provider patches Secret `data` keys and container/spec changes this way
 - **Server-side apply**: `PATCH` with `Content-Type: application/apply-patch+yaml` is translated to a create or merge patch. q8s has no managed fields, so apply uses a single-manager model: the applier owns `spec`, `data`, `binaryData`, `stringData`, `metadata.labels` and `metadata.annotations`. `fieldManager` and `force` are accepted and ignored, and `dryRun` is rejected
+- **No-op writes**: a `PUT`, patch or apply that produces the same object as the stored one (after server defaulting and copying server-owned fields) returns the stored object with the same resourceVersion and generation, writes nothing and sends no watch event. `metadata.generation` still changes only when the spec changes
 - **Resource limits**: `resources.limits.memory` → `PodmanArgs=--memory=N --memory-swap=-1`, `resources.limits.cpu` → `PodmanArgs=--cpus=N` (via PodmanArgs for podman-version portability; skipped when cgroup controllers not delegated)
 - **GPU**: `resources.limits["nvidia.com/gpu"]` of at least 1 → `AddDevice=nvidia.com/gpu=all` (CDI; podman resolves the GPU devices). The count is not allocated, so any request of 1 or more exposes every CDI GPU on the host.
 - **Shared memory**: an `emptyDir` with `medium: Memory` mounted at `/dev/shm` → `ShmSize=<bytes>` from `sizeLimit`; no `Volume=` line is generated for it. Without a `sizeLimit`, nothing is emitted.

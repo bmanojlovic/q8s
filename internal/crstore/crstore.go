@@ -562,17 +562,27 @@ func (s *Store) UpdateCRD(obj *unstructured.Unstructured, expectedRV string) (*u
 	setTypeMeta(updated, "apiextensions.k8s.io/v1", "CustomResourceDefinition")
 	updated.SetUID(existing.GetUID())
 	setMetadataString(updated, "creationTimestamp", existing.GetCreationTimestamp().UTC().Format(time.RFC3339))
+	// Status is server-owned and has its own subresource: a main-resource
+	// write keeps the stored status instead of restamping conditions.
+	if status, ok := existing.Object["status"]; ok {
+		updated.Object["status"] = deepCopyJSON(status)
+	} else {
+		delete(updated.Object, "status")
+	}
+	specChanged := !jsonValueEqual(nestedValue(existing.Object, "spec"), nestedValue(updated.Object, "spec"))
+	if serverObjectUnchanged(existing, updated) {
+		return existing.DeepCopy(), nil
+	}
 	generation := int64(1)
 	if n, ok := metadataInt(existing.Object, "generation"); ok {
 		generation = n
 	}
-	if !reflect.DeepEqual(nestedValue(existing.Object, "spec"), nestedValue(updated.Object, "spec")) {
+	if specChanged {
 		generation++
 	}
 	setMetadataInt(updated, "generation", generation)
 	newRV := s.rv + 1
 	setMetadataString(updated, "resourceVersion", strconv.Itoa(newRV))
-	setCRDStatus(updated, def, time.Now().UTC().Format(time.RFC3339))
 	if err := s.writeCRD(updated, newRV); err != nil {
 		return nil, err
 	}
@@ -601,6 +611,9 @@ func (s *Store) UpdateCRDStatus(name string, status map[string]interface{}, expe
 		delete(updated.Object, "status")
 	} else {
 		updated.Object["status"] = status
+	}
+	if serverObjectUnchanged(existing, updated) {
+		return existing.DeepCopy(), nil
 	}
 	newRV := s.rv + 1
 	setMetadataString(updated, "resourceVersion", strconv.Itoa(newRV))
@@ -769,6 +782,7 @@ func (s *Store) UpdateObject(group, plural string, obj *unstructured.Unstructure
 	}
 
 	var updated *unstructured.Unstructured
+	specChanged := false
 	if opts.StatusOnly {
 		updated = existing.DeepCopy()
 		if status, ok := obj.Object["status"]; ok {
@@ -795,14 +809,7 @@ func (s *Store) UpdateObject(group, plural string, obj *unstructured.Unstructure
 		if ts := existing.GetDeletionTimestamp(); ts != nil {
 			setMetadataString(updated, "deletionTimestamp", ts.UTC().Format(time.RFC3339))
 		}
-		gen := int64(1)
-		if n, ok := metadataInt(existing.Object, "generation"); ok {
-			gen = n
-		}
-		if !reflect.DeepEqual(generationContent(existing.Object), generationContent(updated.Object)) {
-			gen++
-		}
-		setMetadataInt(updated, "generation", gen)
+		specChanged = !jsonValueEqual(generationContent(existing.Object), generationContent(updated.Object))
 	}
 
 	// A finalizer removal on an object that is already being deleted finishes
@@ -818,6 +825,17 @@ func (s *Store) UpdateObject(group, plural string, obj *unstructured.Unstructure
 		delete(s.objects, key)
 		s.appendEventLocked("DELETED", updated, newRV, group, plural, key.namespace)
 		return updated.DeepCopy(), nil
+	}
+
+	if serverObjectUnchanged(existing, updated) {
+		return existing.DeepCopy(), nil
+	}
+	if specChanged {
+		generation := int64(1)
+		if n, ok := metadataInt(existing.Object, "generation"); ok {
+			generation = n
+		}
+		setMetadataInt(updated, "generation", generation+1)
 	}
 
 	newRV := s.rv + 1
@@ -1579,6 +1597,73 @@ func deepCopyJSON(value interface{}) interface{} {
 		return value
 	}
 	return out
+}
+
+// serverObjectUnchanged copies the server-owned metadata from existing into
+// updated and reports whether the two objects are semantically equal. The
+// resourceVersion is compared too: callers run this before assigning the new
+// one, so an unchanged write keeps the stored version. Empty maps and slices
+// count as absent, matching how a typed object round-trips through JSON.
+func serverObjectUnchanged(existing, updated *unstructured.Unstructured) bool {
+	updated.SetUID(existing.GetUID())
+	updated.SetResourceVersion(existing.GetResourceVersion())
+	updated.SetCreationTimestamp(existing.GetCreationTimestamp())
+	// GetGeneration only accepts int64, while a number loaded from disk is
+	// float64. metadataInt handles every numeric shape, and SetGeneration
+	// still writes a value JSON compares as the same number.
+	if generation, ok := metadataInt(existing.Object, "generation"); ok {
+		updated.SetGeneration(generation)
+	} else {
+		updated.SetGeneration(0)
+	}
+	updated.SetManagedFields(existing.GetManagedFields())
+	return reflect.DeepEqual(normalizeEmpty(jsonNormalize(existing.Object)), normalizeEmpty(jsonNormalize(updated.Object)))
+}
+
+// jsonNormalize round-trips value through JSON so numbers loaded from disk
+// (float64) and numbers set by the setters (int64) compare the same.
+func jsonValueEqual(a, b interface{}) bool {
+	return reflect.DeepEqual(normalizeEmpty(jsonNormalize(a)), normalizeEmpty(jsonNormalize(b)))
+}
+
+func jsonNormalize(value interface{}) interface{} {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return value
+	}
+	var out interface{}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return value
+	}
+	return out
+}
+
+// normalizeEmpty returns a copy of value with empty maps and slices replaced
+// by nil. Decoding the same object twice can yield either an absent field or
+// an empty one; for comparison they are the same.
+func normalizeEmpty(value interface{}) interface{} {
+	switch v := value.(type) {
+	case map[string]interface{}:
+		if len(v) == 0 {
+			return nil
+		}
+		out := make(map[string]interface{}, len(v))
+		for key, item := range v {
+			out[key] = normalizeEmpty(item)
+		}
+		return out
+	case []interface{}:
+		if len(v) == 0 {
+			return nil
+		}
+		out := make([]interface{}, len(v))
+		for i, item := range v {
+			out[i] = normalizeEmpty(item)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 func newUID() string {

@@ -21,6 +21,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
@@ -678,6 +679,60 @@ func (s *Store) mutate(fn func() (bool, error)) error {
 	return s.persistLocked()
 }
 
+// copyStatusField copies the top-level Status field of existing over the one
+// in updated when the type has one. It is reflective because the Update
+// methods share this helper across their different object types.
+func copyStatusField(existing, updated metav1.Object) {
+	ev := reflect.ValueOf(existing)
+	uv := reflect.ValueOf(updated)
+	if ev.Kind() != reflect.Ptr || uv.Kind() != reflect.Ptr {
+		return
+	}
+	ev, uv = ev.Elem(), uv.Elem()
+	if ev.Kind() != reflect.Struct || uv.Kind() != reflect.Struct || ev.Type() != uv.Type() {
+		return
+	}
+	ef := ev.FieldByName("Status")
+	uf := uv.FieldByName("Status")
+	if !ef.IsValid() || !uf.IsValid() || !uf.CanSet() {
+		return
+	}
+	uf.Set(ef)
+}
+
+// updateUnchanged copies the fields the API server owns from existing into
+// updated and reports whether the result is semantically equal to existing.
+// The Update methods use it before bumping the resourceVersion: a write that
+// produces the same object must not persist, bump the resourceVersion or wake
+// watchers. keepStatus is true for a write to the main resource of a kind that
+// has a status subresource; the stored status then stays untouched.
+func updateUnchanged[T metav1.Object](existing, updated T, keepStatus bool) bool {
+	updated.SetUID(existing.GetUID())
+	updated.SetResourceVersion(existing.GetResourceVersion())
+	updated.SetCreationTimestamp(existing.GetCreationTimestamp())
+	updated.SetGeneration(existing.GetGeneration())
+	updated.SetManagedFields(existing.GetManagedFields())
+	if keepStatus {
+		copyStatusField(existing, updated)
+	}
+	if equality.Semantic.DeepEqual(existing, updated) {
+		return true
+	}
+	// Semantic.DeepEqual treats a nil map or slice as different from an empty
+	// one. The API types' JSON tags use omitempty, so a JSON comparison sees
+	// data: {} and an absent data as the same object, which is what a client
+	// sees after a round trip.
+	a, err := json.Marshal(existing)
+	if err != nil {
+		return false
+	}
+	b, err := json.Marshal(updated)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(a, b)
+}
+
 // persist acquires saveMu and writes the store. Only startup paths that are
 // not themselves mutations use this; mutating methods go through mutate.
 func (s *Store) persist() error {
@@ -1111,11 +1166,11 @@ func (s *Store) UpdateNamespace(ns *corev1.Namespace) (*corev1.Namespace, error)
 		if !ok {
 			return false, fmt.Errorf("namespace %q not found", ns.Name)
 		}
-		ns.UID = existing.UID
-		ns.ResourceVersion = s.incRV()
-		if ns.CreationTimestamp.IsZero() {
-			ns.CreationTimestamp = existing.CreationTimestamp
+		if updateUnchanged(existing, ns, true) {
+			out = existing.DeepCopy()
+			return false, nil
 		}
+		ns.ResourceVersion = s.incRV()
 		s.namespaces[key] = ns
 		out = ns.DeepCopy()
 		return true, nil
@@ -1534,7 +1589,14 @@ func (s *Store) UpdatePod(pod *corev1.Pod) (*corev1.Pod, error) {
 			ownerKind, ownerName); err != nil {
 			return false, err
 		}
-		pod.UID = existing.UID
+		// A pod read through GetPod carries the API server defaults; compare
+		// against the same shape so a PUT of an unchanged pod is a no-op.
+		podWithDefaults(pod)
+		existingDefaulted := podWithDefaults(existing.DeepCopy())
+		if updateUnchanged(existingDefaulted, pod, false) {
+			out = existingDefaulted.DeepCopy()
+			return false, nil
+		}
 		pod.ResourceVersion = s.incRV()
 		s.pods[key] = pod
 		out = pod.DeepCopy()
@@ -2722,7 +2784,6 @@ func (s *Store) UpdateService(svc *corev1.Service) (*corev1.Service, error) {
 			return false, fmt.Errorf("service %q not found in namespace %q", svc.Name, svc.Namespace)
 		}
 		svc.UID = existing.UID
-		svc.ResourceVersion = s.incRV()
 		// Preserve the original creation time across updates (a full-object PUT
 		// or the post-create NodePort re-store would otherwise blank it), then
 		// re-default clusterIP/protocol so an update can't strip them either.
@@ -2730,6 +2791,11 @@ func (s *Store) UpdateService(svc *corev1.Service) (*corev1.Service, error) {
 			svc.CreationTimestamp = existing.CreationTimestamp
 		}
 		defaultServiceFields(svc)
+		if updateUnchanged(existing, svc, true) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
+		svc.ResourceVersion = s.incRV()
 		s.services[key] = svc
 		out = svc.DeepCopy()
 		return true, nil
@@ -2851,6 +2917,10 @@ func (s *Store) UpdatePVC(pvc *corev1.PersistentVolumeClaim) (*corev1.Persistent
 		if pvc.CreationTimestamp.IsZero() {
 			pvc.CreationTimestamp = existing.CreationTimestamp
 		}
+		if updateUnchanged(existing, pvc, false) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
 		pvc.ResourceVersion = s.incRV()
 		s.pvcs[key] = pvc
 		out = pvc.DeepCopy()
@@ -2926,6 +2996,10 @@ func (s *Store) UpdateConfigMap(cm *corev1.ConfigMap) (*corev1.ConfigMap, error)
 		cm.UID = existing.UID
 		if cm.CreationTimestamp.IsZero() {
 			cm.CreationTimestamp = existing.CreationTimestamp
+		}
+		if updateUnchanged(existing, cm, false) {
+			out = existing.DeepCopy()
+			return false, nil
 		}
 		cm.ResourceVersion = s.incRV()
 		s.configmaps[key] = cm
@@ -3055,6 +3129,10 @@ func (s *Store) UpdateSecret(sec *corev1.Secret) (*corev1.Secret, error) {
 		if sec.CreationTimestamp.IsZero() {
 			sec.CreationTimestamp = existing.CreationTimestamp
 		}
+		if updateUnchanged(existing, sec, false) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
 		sec.ResourceVersion = s.incRV()
 		s.secrets[key] = sec
 		out = sec.DeepCopy()
@@ -3156,6 +3234,10 @@ func (s *Store) UpdateServiceAccount(sa *corev1.ServiceAccount) (*corev1.Service
 		sa.UID = existing.UID
 		if sa.CreationTimestamp.IsZero() {
 			sa.CreationTimestamp = existing.CreationTimestamp
+		}
+		if updateUnchanged(existing, sa, false) {
+			out = existing.DeepCopy()
+			return false, nil
 		}
 		sa.ResourceVersion = s.incRV()
 		s.serviceAccounts[key] = sa
@@ -3276,6 +3358,10 @@ func (s *Store) UpdateJob(job *batchv1.Job) (*batchv1.Job, error) {
 			return false, err
 		}
 		job.UID = existing.UID
+		if updateUnchanged(existing, job, false) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
 		job.ResourceVersion = s.incRV()
 		s.jobs[key] = job
 		out = job.DeepCopy()
@@ -3501,6 +3587,10 @@ func (s *Store) UpdateCronJob(cj *batchv1.CronJob) (*batchv1.CronJob, error) {
 			return false, err
 		}
 		cj.UID = existing.UID
+		if updateUnchanged(existing, cj, false) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
 		cj.ResourceVersion = s.incRV()
 		s.cronjobs[key] = cj
 		out = cj.DeepCopy()
@@ -3600,6 +3690,10 @@ func (s *Store) UpdateIngress(ing *networkingv1.Ingress) (*networkingv1.Ingress,
 			return false, fmt.Errorf("ingress %q not found in namespace %q", ing.Name, ing.Namespace)
 		}
 		ing.UID = existing.UID
+		if updateUnchanged(existing, ing, true) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
 		ing.ResourceVersion = s.incRV()
 		s.ingresses[key] = ing
 		out = ing.DeepCopy()
@@ -3703,6 +3797,10 @@ func (s *Store) UpdateMiddleware(mw *traefik.Middleware) (*traefik.Middleware, e
 		mw.UID = existing.UID
 		if mw.CreationTimestamp.IsZero() {
 			mw.CreationTimestamp = existing.CreationTimestamp
+		}
+		if updateUnchanged(existing, mw, false) {
+			out = existing.DeepCopy()
+			return false, nil
 		}
 		mw.ResourceVersion = s.incRV()
 		s.middlewares[key] = mw
@@ -3808,6 +3906,10 @@ func (s *Store) UpdateTLSOption(opt *traefik.TLSOption) (*traefik.TLSOption, err
 		if opt.CreationTimestamp.IsZero() {
 			opt.CreationTimestamp = existing.CreationTimestamp
 		}
+		if updateUnchanged(existing, opt, false) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
 		opt.ResourceVersion = s.incRV()
 		s.tlsOptions[key] = opt
 		out = opt.DeepCopy()
@@ -3909,6 +4011,10 @@ func (s *Store) UpdateIngressRouteTCP(irt *traefik.IngressRouteTCP) (*traefik.In
 		if irt.CreationTimestamp.IsZero() {
 			irt.CreationTimestamp = existing.CreationTimestamp
 		}
+		if updateUnchanged(existing, irt, false) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
 		irt.ResourceVersion = s.incRV()
 		s.ingressRouteTCPs[key] = irt
 		out = irt.DeepCopy()
@@ -3998,7 +4104,6 @@ func (s *Store) UpdateDeployment(dep *appsv1.Deployment) (*appsv1.Deployment, er
 			return false, err
 		}
 		dep.UID = existing.UID
-		dep.ResourceVersion = s.incRV()
 		// Preserve creationTimestamp across updates (a full-object PUT may omit
 		// it), and manage metadata.generation like a real API server: bump it
 		// only when the spec actually changed, carry it forward otherwise. This
@@ -4007,11 +4112,17 @@ func (s *Store) UpdateDeployment(dep *appsv1.Deployment) (*appsv1.Deployment, er
 		if dep.CreationTimestamp.IsZero() {
 			dep.CreationTimestamp = existing.CreationTimestamp
 		}
-		if reflect.DeepEqual(dep.Spec, existing.Spec) {
-			dep.Generation = existing.Generation
-		} else {
-			dep.Generation = existing.Generation + 1
+		specChanged := !reflect.DeepEqual(dep.Spec, existing.Spec)
+		if updateUnchanged(existing, dep, true) {
+			out = existing.DeepCopy()
+			return false, nil
 		}
+		if specChanged {
+			dep.Generation = existing.Generation + 1
+		} else {
+			dep.Generation = existing.Generation
+		}
+		dep.ResourceVersion = s.incRV()
 		s.deployments[key] = dep
 		out = dep.DeepCopy()
 		return true, nil
@@ -4226,6 +4337,10 @@ func (s *Store) UpdateRole(role *rbacv1.Role) (*rbacv1.Role, error) {
 		if role.CreationTimestamp.IsZero() {
 			role.CreationTimestamp = existing.CreationTimestamp
 		}
+		if updateUnchanged(existing, role, false) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
 		role.ResourceVersion = s.incRV()
 		s.roles[key] = role
 		out = role.DeepCopy()
@@ -4327,6 +4442,10 @@ func (s *Store) UpdateRoleBinding(rb *rbacv1.RoleBinding) (*rbacv1.RoleBinding, 
 		if rb.CreationTimestamp.IsZero() {
 			rb.CreationTimestamp = existing.CreationTimestamp
 		}
+		if updateUnchanged(existing, rb, false) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
 		rb.ResourceVersion = s.incRV()
 		s.roleBindings[key] = rb
 		out = rb.DeepCopy()
@@ -4412,6 +4531,10 @@ func (s *Store) UpdateClusterRole(cr *rbacv1.ClusterRole) (*rbacv1.ClusterRole, 
 		if cr.CreationTimestamp.IsZero() {
 			cr.CreationTimestamp = existing.CreationTimestamp
 		}
+		if updateUnchanged(existing, cr, false) {
+			out = existing.DeepCopy()
+			return false, nil
+		}
 		cr.ResourceVersion = s.incRV()
 		s.clusterRoles[cr.Name] = cr
 		out = cr.DeepCopy()
@@ -4496,6 +4619,10 @@ func (s *Store) UpdateClusterRoleBinding(crb *rbacv1.ClusterRoleBinding) (*rbacv
 		crb.UID = existing.UID
 		if crb.CreationTimestamp.IsZero() {
 			crb.CreationTimestamp = existing.CreationTimestamp
+		}
+		if updateUnchanged(existing, crb, false) {
+			out = existing.DeepCopy()
+			return false, nil
 		}
 		crb.ResourceVersion = s.incRV()
 		s.clusterRoleBindings[crb.Name] = crb
