@@ -1427,7 +1427,7 @@ func (s *Store) AllPods() []*corev1.Pod {
 	defer s.mu.RUnlock()
 	result := make([]*corev1.Pod, 0, len(s.pods))
 	for _, p := range s.pods {
-		result = append(result, p.DeepCopy())
+		result = append(result, podWithDefaults(p.DeepCopy()))
 	}
 	return result
 }
@@ -1439,7 +1439,7 @@ func (s *Store) Pods(ns string) []*corev1.Pod {
 	var result []*corev1.Pod
 	for key, p := range s.pods {
 		if key.Namespace == ns {
-			result = append(result, p.DeepCopy())
+			result = append(result, podWithDefaults(p.DeepCopy()))
 		}
 	}
 	return result
@@ -1488,7 +1488,7 @@ func (s *Store) GetPod(ns, name string) (*corev1.Pod, error) {
 	if !ok {
 		return nil, fmt.Errorf("pod %q not found in namespace %q", name, ns)
 	}
-	return pod.DeepCopy(), nil
+	return podWithDefaults(pod.DeepCopy()), nil
 }
 
 // DeletePod deletes a pod.
@@ -1561,14 +1561,20 @@ func (s *Store) SyncPodTemplate(pod *corev1.Pod) bool {
 			return false, nil
 		}
 		found = true
-		if reflect.DeepEqual(existing.Spec, pod.Spec) &&
+		// Ephemeral containers belong to the pod, not to the Deployment
+		// template. A template sync must keep whatever the debug subresource
+		// added, and must not look like a spec change when that list is the
+		// only difference.
+		incomingSpec := *pod.Spec.DeepCopy()
+		incomingSpec.EphemeralContainers = append([]corev1.EphemeralContainer(nil), existing.Spec.EphemeralContainers...)
+		if reflect.DeepEqual(existing.Spec, incomingSpec) &&
 			reflect.DeepEqual(existing.Labels, pod.Labels) &&
 			reflect.DeepEqual(existing.Annotations, pod.Annotations) &&
 			reflect.DeepEqual(existing.OwnerReferences, pod.OwnerReferences) {
 			return false, nil
 		}
 		updated := existing.DeepCopy()
-		updated.Spec = *pod.Spec.DeepCopy()
+		updated.Spec = incomingSpec
 		updated.Labels = copyStringMap(pod.Labels)
 		updated.Annotations = copyStringMap(pod.Annotations)
 		updated.OwnerReferences = append([]metav1.OwnerReference(nil), pod.OwnerReferences...)
@@ -1678,6 +1684,9 @@ type ContainerSyncState struct {
 	ExitedAt  time.Time
 	ExitCode  int
 	Seen      bool
+	// ImageID is the image id Podman reported for the container, if any.
+	// Ephemeral container statuses carry it when known.
+	ImageID string
 	// RestartCount is the number of automatic restarts observed for the
 	// container. Only init containers derive it from systemd (NRestarts);
 	// Podman's listing has no equivalent field, so app containers leave it 0.
@@ -1937,6 +1946,124 @@ func (s *Store) UpdatePodContainerPhases(ns, name string, phase corev1.PodPhase,
 		if evType, reason, msg, ok := podPhaseEvent(ns, name, phase); ok {
 			s.recordEvent("Pod", ns, name, uid, evType, reason, msg)
 		}
+	}
+}
+
+// UpdatePodEphemeralContainerStatuses rebuilds status.ephemeralContainerStatuses
+// from per-container observations keyed by ephemeral container name. Every
+// spec entry gets one status, in spec order. An entry with no observation keeps
+// the state already stored (so a stopped container that is no longer listed
+// does not move back to waiting); a new entry without an observation is
+// waiting. Ephemeral containers are never ready, as in Kubernetes.
+// ephemeralGoneGrace is how long a running debug container may be missing
+// from the podman listing before its status becomes terminated.
+const ephemeralGoneGrace = 10 * time.Second
+
+func (s *Store) UpdatePodEphemeralContainerStatuses(ns, name string, states map[string]ContainerSyncState) {
+	_ = s.mutate(func() (bool, error) {
+		key := types.NamespacedName{Namespace: ns, Name: name}
+		pod, ok := s.pods[key]
+		if !ok {
+			return false, nil
+		}
+		if len(pod.Spec.EphemeralContainers) == 0 {
+			if len(pod.Status.EphemeralContainerStatuses) == 0 {
+				return false, nil
+			}
+			pod.Status.EphemeralContainerStatuses = nil
+			pod.ResourceVersion = s.incRV()
+			return true, nil
+		}
+		changed := false
+		old := make(map[string]corev1.ContainerStatus, len(pod.Status.EphemeralContainerStatuses))
+		for _, cs := range pod.Status.EphemeralContainerStatuses {
+			old[cs.Name] = cs
+		}
+		statuses := make([]corev1.ContainerStatus, 0, len(pod.Spec.EphemeralContainers))
+		for _, c := range pod.Spec.EphemeralContainers {
+			cs, ok := old[c.Name]
+			if !ok {
+				cs = corev1.ContainerStatus{Name: c.Name, Image: c.Image}
+				changed = true
+			}
+			if cs.Image == "" {
+				cs.Image = c.Image
+				changed = true
+			}
+			if cs.Ready {
+				cs.Ready = false
+				changed = true
+			}
+			if obs, observed := states[c.Name]; observed && obs.Seen {
+				if obs.ImageID != "" && cs.ImageID != obs.ImageID {
+					cs.ImageID = obs.ImageID
+					changed = true
+				}
+				state, started := ephemeralContainerState(obs, cs)
+				if !reflect.DeepEqual(cs.State, state) {
+					cs.State = state
+					changed = true
+				}
+				if startedValue(cs.Started) != started {
+					cs.Started = boolPtr(started)
+					changed = true
+				}
+			} else if cs.State.Running != nil && time.Since(cs.State.Running.StartedAt.Time) > ephemeralGoneGrace {
+				// A debug container that is no longer listed has exited
+				// and was removed before a listing saw it exit, so its exit
+				// code is unknown. The grace period covers a listing read
+				// just before the container started.
+				cs.State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode:   0,
+					Reason:     "Completed",
+					Message:    "the ephemeral container exited and was removed",
+					StartedAt:  cs.State.Running.StartedAt,
+					FinishedAt: metav1.Now(),
+				}}
+				changed = true
+			} else if cs.State.Running == nil && cs.State.Terminated == nil && cs.State.Waiting == nil {
+				cs.State = waitingState(&cs)
+				cs.Started = boolPtr(false)
+				changed = true
+			}
+			statuses = append(statuses, cs)
+		}
+		if len(statuses) != len(pod.Status.EphemeralContainerStatuses) {
+			changed = true
+		} else {
+			for i := range statuses {
+				if statuses[i].Name != pod.Status.EphemeralContainerStatuses[i].Name {
+					changed = true
+					break
+				}
+			}
+		}
+		pod.Status.EphemeralContainerStatuses = statuses
+		if !changed {
+			return false, nil
+		}
+		pod.ResourceVersion = s.incRV()
+		return true, nil
+	})
+}
+
+// ephemeralContainerState maps one Podman observation to the Kubernetes state
+// of an ephemeral container. An ephemeral container never restarts, so there
+// is no crash-loop reason: it is running, terminated, or still being created.
+func ephemeralContainerState(obs ContainerSyncState, cs corev1.ContainerStatus) (corev1.ContainerState, bool) {
+	switch obs.Phase {
+	case corev1.PodRunning:
+		startedAt := obs.StartedAt
+		if startedAt.IsZero() && cs.State.Running != nil {
+			startedAt = cs.State.Running.StartedAt.Time
+		}
+		return corev1.ContainerState{Running: &corev1.ContainerStateRunning{
+			StartedAt: metav1.NewTime(startedAt),
+		}}, true
+	case corev1.PodSucceeded, corev1.PodFailed:
+		return terminatedFromObservation(&cs, obs), true
+	default:
+		return corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}, false
 	}
 }
 
@@ -3103,6 +3230,18 @@ func syncJobConditions(job *batchv1.Job) bool {
 	})
 	job.Status.Conditions = conditions
 	return true
+}
+
+// podWithDefaults fills fields a Kubernetes API server always defaults on a
+// Pod, so clients that dereference them do not crash. kubectl debug, for
+// example, reads spec.securityContext without a nil check. q8s renders
+// nothing from the pod-level security context, so the empty value changes no
+// unit file.
+func podWithDefaults(p *corev1.Pod) *corev1.Pod {
+	if p.Spec.SecurityContext == nil {
+		p.Spec.SecurityContext = &corev1.PodSecurityContext{}
+	}
+	return p
 }
 
 // --- CronJobs ---

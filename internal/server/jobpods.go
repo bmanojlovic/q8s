@@ -285,6 +285,9 @@ func (s *Server) jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Po
 		},
 		Spec: *podSpec,
 	}
+	if pod.Spec.SecurityContext == nil {
+		pod.Spec.SecurityContext = &corev1.PodSecurityContext{}
+	}
 	pod.Status.Phase = phase
 	pod.Status.StartTime = start
 

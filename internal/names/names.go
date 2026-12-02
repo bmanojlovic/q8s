@@ -37,6 +37,12 @@ const (
 	KindPodContainerService Kind = "pod-container-service"
 	KindPodUnit             Kind = "pod-unit"
 
+	// KindPodEphemeralContainer is the Podman container name of one ephemeral
+	// container (kubectl debug) of a Pod. The fixed "__debug_" segment cannot
+	// occur in a Kubernetes container name, so it can never equal a pod
+	// container (KindPodContainer) or a Podman pod member.
+	KindPodEphemeralContainer Kind = "pod-ephemeral-container"
+
 	// Job and CronJob families. The base already carries the fixed "__job" or
 	// "__cron" segment; the file and unit kinds append only their extension.
 	KindJob        Kind = "job"
@@ -355,6 +361,20 @@ func layoutFor(kind Kind, namespace, name string, extra []string) (nameLayout, b
 			parts:           []string{namespace, name},
 			extension:       ".service",
 			hashFamily:      KindPod,
+			compact:         true,
+		}, true
+
+	case KindPodEphemeralContainer:
+		// <ns>_<pod>__debug_<container>. The container name is part of the
+		// second component so the fixed "__debug_" segment stays between the
+		// pod name and the debug container name. Both names are RFC 1123
+		// labels, so neither can contain "_" and the "__" segment can never
+		// collide with KindPod or KindPodContainer output.
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "_",
+			parts:           []string{namespace, name + "__debug_" + containerComponent(extra)},
+			hashFamily:      KindPodEphemeralContainer,
 			compact:         true,
 		}, true
 

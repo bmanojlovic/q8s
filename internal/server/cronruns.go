@@ -384,6 +384,9 @@ func (s *Server) cronRunObjectFor(cj *batchv1.CronJob, run cronruns.Run, jobName
 		Spec: *podSpec,
 	}
 	pod.Status.StartTime = &start
+	if pod.Spec.SecurityContext == nil {
+		pod.Spec.SecurityContext = &corev1.PodSecurityContext{}
+	}
 	pod.Status.InitContainerStatuses = cronRunInitContainerStatuses(podSpec, run)
 	containerStatus := corev1.ContainerStatus{
 		Name:  containerName,

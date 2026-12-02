@@ -1129,3 +1129,75 @@ func TestJobStatusCountsRemainAfterExit(t *testing.T) {
 		})
 	}
 }
+
+// --- ephemeral container status ---
+
+func TestPodmanContainerStatesIgnoresEphemeral(t *testing.T) {
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app"}},
+			EphemeralContainers: []corev1.EphemeralContainer{{
+				EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debugger"},
+			}},
+		},
+	}
+	infos := []podman.ContainerInfo{
+		{State: "running", Labels: map[string]string{
+			podman.EphemeralContainerLabel: "debugger",
+			"io.kubernetes.container.name": "debugger",
+		}},
+	}
+	phase, states := podmanContainerStates(pod, infos)
+	if phase != corev1.PodPending {
+		t.Fatalf("an ephemeral container must not make the pod Running, got %q", phase)
+	}
+	if _, ok := states["debugger"]; ok {
+		t.Fatal("ephemeral container leaked into app container states")
+	}
+	if len(nonEphemeralContainers(infos)) != 0 {
+		t.Fatal("nonEphemeralContainers kept a debug container")
+	}
+}
+
+func TestEphemeralContainerStatesMatchByLabel(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app"}},
+			EphemeralContainers: []corev1.EphemeralContainer{{
+				EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debugger", Image: "busybox:1.36"},
+			}},
+		},
+	}
+	infos := []podman.ContainerInfo{
+		{State: "running", Image: "sha256:abc", Labels: map[string]string{
+			podman.EphemeralContainerLabel: "debugger",
+		}},
+		{State: "running", Labels: map[string]string{
+			"io.kubernetes.container.name": "app",
+		}},
+	}
+	states := ephemeralContainerStates(pod, infos)
+	got, ok := states["debugger"]
+	if !ok {
+		t.Fatalf("no state for the ephemeral container: %+v", states)
+	}
+	if got.Phase != corev1.PodRunning || got.ImageID != "sha256:abc" {
+		t.Fatalf("ephemeral state = %+v", got)
+	}
+	if _, ok := states["app"]; ok {
+		t.Fatal("app container was reported as ephemeral")
+	}
+}
+
+func TestExitedEphemeralContainers(t *testing.T) {
+	infos := []podman.ContainerInfo{
+		{Names: []string{"default_web"}, State: "exited", Labels: map[string]string{}},
+		{Names: []string{"default_web__debug_a"}, State: "running", Labels: map[string]string{podman.EphemeralContainerLabel: "a"}},
+		{Names: []string{"default_web__debug_b"}, State: "exited", Labels: map[string]string{podman.EphemeralContainerLabel: "b"}},
+	}
+	got := exitedEphemeralContainers(infos)
+	if len(got) != 1 || got[0] != "default_web__debug_b" {
+		t.Fatalf("exited ephemeral containers = %v, want only the exited debug container", got)
+	}
+}

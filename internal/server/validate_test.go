@@ -170,14 +170,20 @@ func TestValidateInitContainerNameClash(t *testing.T) {
 	}
 }
 
-func TestValidateEphemeralContainersStillRejected(t *testing.T) {
+func TestValidateEphemeralContainersRejectedInPodTemplates(t *testing.T) {
 	spec := &corev1.PodSpec{
 		Containers: []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
 		EphemeralContainers: []corev1.EphemeralContainer{{
 			EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", Image: "busybox:1.36"},
 		}},
 	}
-	if err := validateSingleContainer("pod spec", spec, true); err == nil {
-		t.Fatal("ephemeralContainers were accepted")
+	// A Pod create or patch passes allowEphemeral; a Deployment, Job or
+	// CronJob template does not, because it has no ephemeral container
+	// subresource.
+	if err := validateSingleContainer("deployment spec.template.spec", spec, true); err == nil {
+		t.Fatal("ephemeralContainers were accepted in a pod template")
+	}
+	if err := validateSingleContainer("pod spec", spec, true, true); err != nil {
+		t.Fatalf("a Pod with stored ephemeral containers was rejected: %v", err)
 	}
 }

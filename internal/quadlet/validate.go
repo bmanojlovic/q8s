@@ -76,6 +76,11 @@ func validateImage(image string) error {
 	return nil
 }
 
+// ValidateImage is the image reference check every rendered container uses.
+// The API calls it for ephemeral containers, whose image reaches a podman
+// argv instead of a quadlet file, so the same rule applies.
+func ValidateImage(image string) error { return validateImage(image) }
+
 // envNameRE matches POSIX environment variable name rules (same as real k8s).
 var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -85,6 +90,15 @@ func validateEnvName(name string) error {
 	}
 	return nil
 }
+
+// ValidateEnvName is the environment variable name check every rendered
+// container uses. Ephemeral container env values reach a podman argv, so the
+// same rule applies there.
+func ValidateEnvName(name string) error { return validateEnvName(name) }
+
+// ValidateWorkingDir is the absolute path check every rendered container's
+// workingDir uses. Ephemeral container workingDir reaches a podman argv.
+func ValidateWorkingDir(value string) error { return validatePath("workingDir", value) }
 
 // nameRE matches the RFC 1123 label rules q8s enforces on Namespace/Name at
 // the API boundary (see internal/server/validate.go). Used here for values

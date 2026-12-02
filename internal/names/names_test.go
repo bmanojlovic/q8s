@@ -32,6 +32,7 @@ func kindCases() []kindCase {
 		{names.KindPodContainerFile, "team", "a", nil, "team_a.container", "team-a.container"},
 		{names.KindPodContainerService, "team", "a", []string{"b-c"}, "team_a_b-c.service", "team-a-b-c.service"},
 		{names.KindPodContainerService, "team", "a", nil, "team_a.service", "team-a.service"},
+		{names.KindPodEphemeralContainer, "team", "app", []string{"debugger"}, "team_app__debug_debugger", "team_app__debug_debugger"},
 		{names.KindJob, "team", "x", nil, "team_x__job", "team-x-job"},
 		{names.KindJobFile, "team", "x", nil, "team_x__job.container", "team-x-job.container"},
 		{names.KindJobService, "team", "x", nil, "team_x__job.service", "team-x-job.service"},
@@ -133,6 +134,27 @@ func TestJobAndPodNamesDiffer(t *testing.T) {
 // would not separate: a Job x and a multi-container Pod x with a member named
 // "job" (likewise "cron"). The kind suffix uses "__", which no Kubernetes name
 // can contain, so the two stay distinct.
+// TestEphemeralContainerNameNeverCollides covers the fixed "__debug_" segment:
+// it cannot occur in a Pod container name or in a Podman pod member name, so
+// a debug container can never replace an app container.
+func TestEphemeralContainerNameNeverCollides(t *testing.T) {
+	ephemeral := names.Host(names.KindPodEphemeralContainer, "team", "app", "debugger")
+	seen := map[string]bool{
+		names.Host(names.KindPod, "team", "app"):                         true,
+		names.Host(names.KindPodContainer, "team", "app", ""):            true,
+		names.Host(names.KindPodContainer, "team", "app", "debugger"):    true,
+		names.Host(names.KindPodContainer, "team", "app", "debug_debug"): true,
+	}
+	for name := range seen {
+		if ephemeral == name {
+			t.Fatalf("ephemeral container name %q collides with %q", ephemeral, name)
+		}
+	}
+	if want := "team_app__debug_debugger"; ephemeral != want {
+		t.Fatalf("ephemeral container name = %q, want %q", ephemeral, want)
+	}
+}
+
 func TestKindSuffixDiffersFromMemberName(t *testing.T) {
 	if a, b := names.Host(names.KindJob, "team", "x"), names.Host(names.KindPodContainer, "team", "x", "job"); a == b {
 		t.Errorf("Job x and Pod x/container job both became %q", a)
@@ -255,6 +277,7 @@ func TestLongNamesAreCapped(t *testing.T) {
 		{names.KindPodFile, obj, nil},
 		{names.KindPodService, obj, nil},
 		{names.KindPodUnit, obj, nil},
+		{names.KindPodEphemeralContainer, obj, []string{container}},
 		{names.KindPodContainerFile, obj, []string{container}},
 		{names.KindPodContainerService, obj, []string{container}},
 		{names.KindJob, obj, nil},

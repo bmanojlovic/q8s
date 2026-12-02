@@ -62,6 +62,7 @@ func encoder() *jsonser.Serializer {
 // can tell an already-absent object ("network not found") from a real failure.
 var podmanCommand = func(ctx context.Context, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "podman", args...)
+	cmd.Env = podmanEnv(os.Environ())
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok && len(exitErr.Stderr) > 0 {
@@ -69,6 +70,24 @@ var podmanCommand = func(ctx context.Context, args ...string) ([]byte, error) {
 		}
 	}
 	return out, err
+}
+
+// podmanEnv drops the variables systemd gives the q8s service itself. With
+// NOTIFY_SOCKET set, `podman run` behaves as if systemd had started it and
+// sets up sd_notify handling for the new container, and the LISTEN_* socket
+// activation variables describe q8s's own listening sockets. A container q8s
+// starts directly (an ephemeral debug container) must not inherit either.
+func podmanEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		switch name {
+		case "NOTIFY_SOCKET", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "LISTEN_PIDFDID":
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 // readBody reads the request body, mapping MaxBytesReader overflow to a
@@ -946,6 +965,8 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.handlePodExec(w, r, ns, podName)
 		case "attach":
 			s.handlePodAttach(w, r, ns, podName)
+		case "ephemeralcontainers":
+			s.handlePodEphemeralContainers(w, r, ns, podName)
 		default:
 			s.respondStatus(w, http.StatusNotFound, "NotFound", "subresource %q not supported", sub)
 		}
@@ -1013,7 +1034,10 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
-		if err := validateSingleContainer("pod spec", &pod.Spec, true); err != nil {
+		// A new pod starts with no ephemeral containers. They are added only
+		// through the pods/<name>/ephemeralcontainers subresource.
+		pod.Spec.EphemeralContainers = nil
+		if err := validateSingleContainer("pod spec", &pod.Spec, true, true); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
@@ -1110,6 +1134,10 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 			return
 		}
+		// ephemeralContainers are owned by the ephemeralcontainers subresource.
+		// A regular pod update keeps the stored list and can neither add nor
+		// remove an entry.
+		patched.Spec.EphemeralContainers = append([]corev1.EphemeralContainer(nil), pod.Spec.EphemeralContainers...)
 		if patched.Spec.RestartPolicy == "" {
 			patched.Spec.RestartPolicy = corev1.RestartPolicyAlways
 		}
@@ -1124,7 +1152,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
-		if err := validateSingleContainer("pod spec", &patched.Spec, true); err != nil {
+		if err := validateSingleContainer("pod spec", &patched.Spec, true, true); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
@@ -1208,7 +1236,15 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 // behaviour.
 func (s *Server) podContainerName(ns, podName, requested string) string {
 	pod, err := s.config.Store.GetPod(ns, podName)
-	if err != nil || !quadlet.IsPodShape(&pod.Spec) {
+	if err != nil {
+		return names.Host(names.KindPodContainer, ns, podName, "")
+	}
+	// An ephemeral container is not part of the quadlet pod shape: it has
+	// its own Podman name, whether the pod is single-container or a pod.
+	if requested != "" && ephemeralContainerExists(pod, requested) {
+		return ephemeralContainerName(pod, requested)
+	}
+	if !quadlet.IsPodShape(&pod.Spec) {
 		return names.Host(names.KindPodContainer, ns, podName, "")
 	}
 	if requested == "" {
@@ -1236,6 +1272,11 @@ func validateRequestedContainer(pod *corev1.Pod, requested string) error {
 			return nil
 		}
 	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		if c.Name == requested {
+			return nil
+		}
+	}
 	return fmt.Errorf("container %s is not valid for pod %s", requested, pod.Name)
 }
 
@@ -1244,6 +1285,11 @@ func validateRequestedContainer(pod *corev1.Pod, requested string) error {
 // podUnitNames and podContainerName: a single-container pod keeps the
 // pod-only names, a multi-container pod names the requested member.
 func podLogUnit(pod *corev1.Pod, requested string) (unit, container string) {
+	if requested != "" && ephemeralContainerExists(pod, requested) {
+		// An ephemeral container is not a systemd unit and has no journal
+		// invocation. The empty unit makes the caller stay on podman logs.
+		return "", ephemeralContainerName(pod, requested)
+	}
 	container = names.Host(names.KindPodContainer, pod.Namespace, pod.Name, "")
 	unit = names.Host(names.KindPodService, pod.Namespace, pod.Name)
 	if !quadlet.IsPodShape(&pod.Spec) {
@@ -1299,11 +1345,14 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 	// every line with CONTAINER_NAME, so read those lines instead. A Pending
 	// pod has not run anything yet and keeps the podman error.
 	if pod != nil && s.config.CronRuns != nil && pod.Status.Phase != corev1.PodPending &&
+		!ephemeralContainerExists(pod, q.Get("container")) &&
 		!podmanContainerExists(r.Context(), containerName) {
 		unit, container := podLogUnit(pod, q.Get("container"))
-		s.handleJournalPodLogs(w, r, pod, unit, container,
-			pod.CreationTimestamp.Time.Truncate(time.Second))
-		return
+		if unit != "" {
+			s.handleJournalPodLogs(w, r, pod, unit, container,
+				pod.CreationTimestamp.Time.Truncate(time.Second))
+			return
+		}
 	}
 
 	args := []string{"logs"}
@@ -3055,6 +3104,9 @@ func (s *Server) handleNamespaceCreate(w http.ResponseWriter, r *http.Request) {
 // delete removes from the store; see stopOrphanedPVCVolumeUnits.
 func (s *Server) cleanupNamespaceResources(ns string) []corev1.PodSpec {
 	var specs []corev1.PodSpec
+	// One label-filtered removal covers every debug container in the
+	// namespace, including replicas that no longer have a stored pod.
+	s.removeNamespaceEphemeralContainers(ns)
 	for _, pod := range s.config.Store.Pods(ns) {
 		specs = append(specs, pod.Spec)
 		s.stopPodUnit(pod)
@@ -4767,6 +4819,16 @@ func (s *Server) stopPodUnit(pod *corev1.Pod) {
 // containers. A Podman pod is torn down as a unit (podman pod rm -f), while
 // a single-container pod keeps the historical rm of its one container.
 func (s *Server) stopPodByName(ns, name string, spec *corev1.PodSpec) {
+	// Debug containers are not part of any systemd unit or quadlet file, so
+	// stopping the pod has to remove them explicitly. The stored instance pod
+	// is checked because a Deployment template spec never carries them.
+	hasEphemeral := spec != nil && len(spec.EphemeralContainers) > 0
+	if pod, err := s.config.Store.GetPod(ns, name); err == nil {
+		hasEphemeral = len(pod.Spec.EphemeralContainers) > 0
+	}
+	if hasEphemeral {
+		s.removeEphemeralContainers(ns, name)
+	}
 	if !quadlet.IsPodShape(spec) {
 		s.stopAndRemoveUnit(names.Host(names.KindPodService, ns, name), names.Host(names.KindPod, ns, name))
 		return

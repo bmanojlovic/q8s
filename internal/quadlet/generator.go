@@ -259,6 +259,12 @@ func podUsesUserNS(spec corev1.PodSpec) bool {
 	return true
 }
 
+// PodUsesUserNS reports whether a pod renders with UserNS=auto. Ephemeral
+// containers use it to decide whether they must join the target's user
+// namespace by path: a rootless q8s or a pod without a user namespace must
+// not, because joining your own user namespace by path fails with EINVAL.
+func PodUsesUserNS(spec corev1.PodSpec) bool { return podUsesUserNS(spec) }
+
 // writeUserNS emits the UserNS= line for a pod that owns its user namespace.
 // The size is part of the line because podman's auto sizing reads the image's
 // /etc/passwd and /etc/group, so a small image (for example python:alpine)

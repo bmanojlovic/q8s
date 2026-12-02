@@ -640,9 +640,11 @@ func validateIngress(ing *networkingv1.Ingress) error {
 // timer, run history and logs are all keyed on that one app unit. An additional
 // app container would be silently never started, so it stays rejected with a
 // message that points at the supported sidecar shape.
-// ephemeralContainers are unsupported everywhere. Rejecting them at the API
-// boundary makes kubectl apply fail loudly instead.
-func validateSingleContainer(kind string, spec *corev1.PodSpec, allowMultipleContainers bool) error {
+// ephemeralContainers are owned by the pods/<name>/ephemeralcontainers
+// subresource for Pods. A Pod create or patch passes allowEphemeral so the
+// stored list can survive a regular update; every other kind keeps rejecting
+// them, because a pod template has no ephemeral container subresource.
+func validateSingleContainer(kind string, spec *corev1.PodSpec, allowMultipleContainers bool, allowEphemeral ...bool) error {
 	n := 0
 	if spec != nil {
 		n = len(spec.Containers)
@@ -653,7 +655,7 @@ func validateSingleContainer(kind string, spec *corev1.PodSpec, allowMultipleCon
 	if n > 1 && !allowMultipleContainers {
 		return fmt.Errorf("%s has %d containers: sidecars in Jobs/CronJobs must be native sidecars (initContainers with restartPolicy: Always)", kind, n)
 	}
-	if len(spec.EphemeralContainers) > 0 {
+	if len(spec.EphemeralContainers) > 0 && !(len(allowEphemeral) > 0 && allowEphemeral[0]) {
 		return fmt.Errorf("%s has %d ephemeralContainers: ephemeralContainers are not supported", kind, len(spec.EphemeralContainers))
 	}
 	return nil

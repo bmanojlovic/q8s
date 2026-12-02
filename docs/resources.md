@@ -1,6 +1,6 @@
 # Supported Resources
 
-Pods and Deployments accept one or more app containers and any number of `initContainers`; multiple containers run as one Podman pod. Jobs and CronJobs accept any number of `initContainers` (including native sidecars) and exactly one app container. `ephemeralContainers` are rejected everywhere.
+Pods and Deployments accept one or more app containers and any number of `initContainers`; multiple containers run as one Podman pod. Jobs and CronJobs accept any number of `initContainers` (including native sidecars) and exactly one app container. Pods also accept ephemeral containers through the `ephemeralcontainers` subresource; the other kinds reject them.
 
 ## Init containers and native sidecars
 
@@ -258,6 +258,49 @@ Only `metadata.labels` values that satisfy the Kubernetes label rule are
 stored, because pod labels are copied onto the generated container as a
 whitespace-separated `Label=` list.
 
+## Ephemeral containers (kubectl debug)
+
+`kubectl debug -it POD --image=IMAGE --target=CONTAINER` works. q8s serves
+GET, PATCH and PUT on `pods/<name>/ephemeralcontainers`; the body is the whole
+Pod. Only `spec.ephemeralContainers` changes: the list may only grow, and an
+existing entry may neither be changed nor removed. A regular Pod PATCH or
+apply keeps the stored ephemeral containers. `kubectl exec`, `kubectl attach`
+and `kubectl logs -c <debugger>` use the same container selector as any other
+pod container.
+
+The debug container is started with `podman run -d`, never through systemd
+or a quadlet file, and it is never restarted. A single-container pod has no
+Podman pod, so the debug container joins the target's network, IPC and UTS
+namespaces with `container:<target>`, and its user namespace too when a
+rootful pod runs with `UserNS=auto`. A pod that renders as a Podman pod is
+joined with `--pod`. With `--target`, the target's PID namespace is joined as
+well, so the debugger sees the target's processes as in Kubernetes.
+
+Joining with `container:` makes the debug container a Podman dependent of the
+target, and Podman refuses to remove a container that still has dependents.
+When the debug container exits, q8s records its exit code in the status and
+then removes it. When the target's main process ends, everything in its PID
+namespace is killed, so the debug container exits too and is removed before
+the target's unit restarts (RestartSec is 5 s). Deleting the pod, a
+Deployment replica or a namespace, and uninstalling, remove the debug
+containers first. Logs of a debug container are available until it is removed.
+
+Commands, args, environment and the working directory are passed as a plain
+podman argv. The following fields are rejected with 422:
+- ports, probes, lifecycle, resources, resize policy and restart policy;
+- volume mounts, volume devices, `envFrom` and `env[].valueFrom`, which answer
+  that they are not supported by q8s;
+- a privileged security context, and any added capability other than
+  `SYS_PTRACE`. kubectl debug's default profile adds `SYS_PTRACE`, and it is
+  passed to podman as `--cap-add`.
+
+A missing or stopped target answers 422 and stores nothing.
+
+`status.ephemeralContainerStatuses` is refreshed from the same Podman listing
+that updates the other containers. Ephemeral containers never count as app
+containers, so they do not affect the pod phase, the READY column or
+`containerStatuses`.
+
 ## apiextensions.k8s.io/v1
 
 | Resource | kubectl verbs | Notes |
@@ -276,6 +319,7 @@ IngressRouteTCP objects.
 | `log` | `kubectl logs [-f] [--tail N] [--timestamps]` | Live containers stream `podman logs`; a finished or removed container is read from the journal (the pod's unit and `CONTAINER_NAME`), limited to lines since the pod was created |
 | `exec` | `kubectl exec [-it] pod -- cmd` | WebSocket v5.channel.k8s.io |
 | `attach` | `kubectl attach pod` | WebSocket attach to the container's main process |
+| `ephemeralcontainers` | `kubectl debug -it pod --image=IMAGE --target=CONTAINER` | GET, PATCH and PUT of the whole Pod; starts one `podman run -d` container per new entry |
 
 ## Features
 

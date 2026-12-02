@@ -67,6 +67,20 @@ func (c ContainerInfo) ContainerName() string {
 	return c.Labels["io.kubernetes.container.name"]
 }
 
+// EphemeralContainerLabel marks a container started by `podman run` for
+// kubectl debug (an ephemeral container), not by a quadlet unit. Its value is
+// the Kubernetes ephemeral container name. Every grouping of pod containers
+// must skip these: they are not app containers, have no systemd unit and are
+// not owned by a quadlet file.
+const EphemeralContainerLabel = "q8s.io/ephemeral-container"
+
+// EphemeralName returns the ephemeral container name, or "" for an ordinary
+// pod container.
+func (c ContainerInfo) EphemeralName() string { return c.Labels[EphemeralContainerLabel] }
+
+// IsEphemeral reports whether the container is an ephemeral container.
+func (c ContainerInfo) IsEphemeral() bool { return c.EphemeralName() != "" }
+
 // List returns all containers (running and stopped).
 func List() ([]ContainerInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
@@ -137,17 +151,64 @@ func InspectLabels(id string) (map[string]string, error) {
 	return items[0].Config.Labels, nil
 }
 
-// ListOwned returns only containers that carry q8s pod labels.
+// RemoveEphemeralContainers force-removes every ephemeral container of one
+// pod, selected by label. It is a no-op when none exists. Callers run it when
+// the pod goes away: an ephemeral container is not part of any quadlet unit,
+// so the unit stop does not remove it.
+func RemoveEphemeralContainers(ns, pod string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "podman", "rm", "-f",
+		"--filter", "label=io.kubernetes.pod.namespace="+ns,
+		"--filter", "label=io.kubernetes.pod.name="+pod,
+		"--filter", "label="+EphemeralContainerLabel).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("podman rm ephemeral containers of %s/%s: %w: %s", ns, pod, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// RemoveContainer force-removes one container by name. A container that is
+// already gone is not an error.
+func RemoveContainer(name string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "podman", "rm", "-f", "--ignore", name).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("podman rm %s: %w: %s", name, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// ListOwned returns the q8s pod containers that are not ephemeral. Callers
+// that group containers by pod label (pod import, pruning, migrate and
+// orphan detection) use this, so a debug container can never be mistaken for
+// an app container.
 func ListOwned() ([]ContainerInfo, error) {
+	return listOwned(false)
+}
+
+// ListOwnedWithEphemeral is ListOwned plus the ephemeral containers. The
+// reconcile loop uses it because it also refreshes
+// status.ephemeralContainerStatuses.
+func ListOwnedWithEphemeral() ([]ContainerInfo, error) {
+	return listOwned(true)
+}
+
+func listOwned(includeEphemeral bool) ([]ContainerInfo, error) {
 	all, err := List()
 	if err != nil {
 		return nil, err
 	}
 	var owned []ContainerInfo
 	for _, c := range all {
-		if c.PodName() != "" && c.PodNamespace() != "" {
-			owned = append(owned, c)
+		if c.PodName() == "" || c.PodNamespace() == "" {
+			continue
 		}
+		if !includeEphemeral && c.IsEphemeral() {
+			continue
+		}
+		owned = append(owned, c)
 	}
 	return owned, nil
 }

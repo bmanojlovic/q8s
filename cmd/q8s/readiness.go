@@ -121,6 +121,9 @@ func containerReady(pod *corev1.Pod, name string) bool {
 // because older containers carry only the pod labels.
 func matchContainer(pod *corev1.Pod, infos []podman.ContainerInfo, name string) (podman.ContainerInfo, bool) {
 	for _, ci := range infos {
+		if ci.IsEphemeral() {
+			continue
+		}
 		containerName := ci.ContainerName()
 		if containerName == "" && len(pod.Spec.Containers) == 1 {
 			containerName = pod.Spec.Containers[0].Name

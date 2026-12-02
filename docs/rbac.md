@@ -42,7 +42,9 @@ resource; `resourceNames` is an exact list of names and never grants a request
 without a name, so it cannot grant a collection request but can grant `exec`,
 `attach` or `portforward` (verb `create`) on the named pod it lists; `pods/*`
 grants every pod subresource, and a rule naming `pods` does not grant
-`pods/log`. A `POST` to a named object URL is answered with 405
+`pods/log`. The built-in `view` and `edit` roles do not grant
+`pods/ephemeralcontainers`; only a rule that names it (or `pods/*`) does. A
+`POST` to a named object URL is answered with 405
 MethodNotAllowed after authentication and authorization, so an unauthenticated
 request still gets 401 and an unauthorized one 403; only the collection URL
 creates an object, and the named subresources that take POST (`pods/exec`,

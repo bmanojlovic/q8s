@@ -758,7 +758,7 @@ func restoreConfigMapFiles(configDir string, st *store.Store) {
 // their container disappears (scale down, rollout restart, deployment
 // delete), since nothing else notices that on their behalf.
 func reconcilePodmanPods(st *store.Store, mgr *systemd.Manager) map[string][]podman.ContainerInfo {
-	containers, err := podman.ListOwned()
+	containers, err := podman.ListOwnedWithEphemeral()
 	if err != nil {
 		fmt.Printf("reconcile pods: %v\n", err)
 		return nil
@@ -767,8 +767,12 @@ func reconcilePodmanPods(st *store.Store, mgr *systemd.Manager) map[string][]pod
 	// byPod is the live containers for each q8s pod, returned so callers
 	// can read container state (e.g. health) without another podman call.
 	// A multi-container pod has one entry per member, matched later by the
-	// io.kubernetes.container.name label.
+	// io.kubernetes.container.name label. Ephemeral containers are included
+	// here so their status can be refreshed, but appByPod (which drives pod
+	// import and pruning) deliberately excludes them: they are not app
+	// containers and must never make a gone pod look alive.
 	byPod := make(map[string][]podman.ContainerInfo, len(containers))
+	appByPod := make(map[string]bool, len(containers))
 	imported := 0
 	for _, c := range containers {
 		ns, name := c.PodNamespace(), c.PodName()
@@ -785,6 +789,12 @@ func reconcilePodmanPods(st *store.Store, mgr *systemd.Manager) map[string][]pod
 			continue
 		}
 		byPod[ns+"/"+name] = append(byPod[ns+"/"+name], c)
+		if c.IsEphemeral() {
+			// An ephemeral container is never imported as a pod, never
+			// restores a Deployment and never keeps a pod from being pruned.
+			continue
+		}
+		appByPod[ns+"/"+name] = true
 		// Only import into namespaces that exist — prevents re-importing
 		// containers whose pods were explicitly deleted.
 		if _, err := st.GetNamespace(ns); err != nil {
@@ -859,7 +869,7 @@ func reconcilePodmanPods(st *store.Store, mgr *systemd.Manager) map[string][]pod
 		if !isDeploymentOwned(pod) {
 			continue
 		}
-		if _, ok := byPod[pod.Namespace+"/"+pod.Name]; ok {
+		if appByPod[pod.Namespace+"/"+pod.Name] {
 			continue
 		}
 		// Don't prune if the systemd unit still exists — the container may
@@ -875,7 +885,16 @@ func reconcilePodmanPods(st *store.Store, mgr *systemd.Manager) map[string][]pod
 				continue
 			}
 		}
+		hadEphemeral := len(pod.Spec.EphemeralContainers) > 0
 		if err := st.DeletePod(pod.Namespace, pod.Name); err == nil {
+			// The debug container is not part of any unit, so removing the
+			// pod has to remove it explicitly. Best effort: the pod is
+			// already gone and a leftover is reported by q8s doctor.
+			if hadEphemeral {
+				if err := podman.RemoveEphemeralContainers(pod.Namespace, pod.Name); err != nil {
+					fmt.Printf("prune ephemeral containers of %s/%s: %v\n", pod.Namespace, pod.Name, err)
+				}
+			}
 			fmt.Printf("pruned deployment pod: %s/%s (container gone)\n", pod.Namespace, pod.Name)
 		}
 	}
@@ -927,15 +946,33 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc) m
 	live := reconcilePodmanPods(st, mgr)
 	for _, pod := range st.AllPods() {
 		infos := live[pod.Namespace+"/"+pod.Name]
+		// Ephemeral containers are independent of the pod phase and of
+		// every quadlet unit. Their status comes from the same listing the
+		// app containers use, matched by their label. Everything that
+		// describes the app containers uses appInfos, so a debug container
+		// can never stand in for an app container or keep a pod Pending.
+		if len(pod.Spec.EphemeralContainers) > 0 || len(pod.Status.EphemeralContainerStatuses) > 0 {
+			st.UpdatePodEphemeralContainerStatuses(pod.Namespace, pod.Name, ephemeralContainerStates(pod, infos))
+			// The exit is now recorded, so a finished debug container can
+			// go. While it exists it is a Podman dependent of the target
+			// (container:<target> joins), and Podman would refuse to remove
+			// or replace the target, so its unit could not restart.
+			for _, name := range exitedEphemeralContainers(infos) {
+				if err := podman.RemoveContainer(name); err != nil {
+					fmt.Printf("remove finished ephemeral container %s: %v\n", name, err)
+				}
+			}
+		}
+		appInfos := nonEphemeralContainers(infos)
 		if quadlet.IsPodShape(&pod.Spec) {
 			// A Podman pod: one systemd service per container (init
 			// containers included). Plain init containers are run by quadlet
 			// with --rm and are not in the Podman listing once finished, so
 			// their state comes from their systemd unit; native sidecars are
 			// observed from Podman like app containers.
-			initStates := initContainerStates(pod, infos, mgr.UnitState)
-			phase, states := podShapeStates(pod, infos, initStates)
-			if complete, _ := initProgress(pod, initStates); complete && len(infos) == 0 {
+			initStates := initContainerStates(pod, appInfos, mgr.UnitState)
+			phase, states := podShapeStates(pod, appInfos, initStates)
+			if complete, _ := initProgress(pod, initStates); complete && len(appInfos) == 0 {
 				// Every init container finished but Podman reports no app
 				// container: derive the app phase from the app container
 				// units instead, so a restartPolicy Never pod still reaches
@@ -946,8 +983,8 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc) m
 			continue
 		}
 		health := ""
-		if len(infos) > 0 {
-			health = infos[0].Health()
+		if len(appInfos) > 0 {
+			health = appInfos[0].Health()
 		}
 		state, err := mgr.UnitState(names.Host(names.KindPodService, pod.Namespace, pod.Name))
 		if err != nil || state == nil {
@@ -957,8 +994,8 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc) m
 			if perr == nil {
 				phase := podmanStateToPhase(cs.State, cs.ExitCode)
 				obs := store.ContainerSyncState{Phase: phase, Health: health, ExitCode: cs.ExitCode, Seen: true}
-				if len(infos) > 0 {
-					obs = podmanContainerSyncState(infos[0])
+				if len(appInfos) > 0 {
+					obs = podmanContainerSyncState(appInfos[0])
 					obs.Phase = phase
 					obs.Health = health
 					obs.ExitCode = cs.ExitCode
@@ -978,15 +1015,15 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc) m
 			health = containerDown
 		}
 		obs := store.ContainerSyncState{Health: health}
-		if len(infos) > 0 {
-			obs = podmanContainerSyncState(infos[0])
+		if len(appInfos) > 0 {
+			obs = podmanContainerSyncState(appInfos[0])
 			obs.Health = health
 		} else {
 			// No container to observe: keep the unit's exit code so a
 			// terminal pod can still report the terminated state.
 			obs.ExitCode = int(state.ExitCode)
 		}
-		st.UpdatePodPhaseState(pod.Namespace, pod.Name, unitPhase(pod, state, infos), obs)
+		st.UpdatePodPhaseState(pod.Namespace, pod.Name, unitPhase(pod, state, appInfos), obs)
 		// Exited is systemd's auto-restart window, the only time the ended
 		// run's exit status is still readable.
 		st.UpdatePodRestartInfo(pod.Namespace, pod.Name, int32(state.NRestarts), int32(state.ExitCode), state.Sub == "auto-restart")
@@ -1363,8 +1400,32 @@ func podmanContainerSyncState(ci podman.ContainerInfo) store.ContainerSyncState 
 		StartedAt: unixSeconds(ci.StartedAt),
 		ExitedAt:  unixSeconds(ci.ExitedAt),
 		ExitCode:  ci.ExitCode,
+		ImageID:   ci.Image,
 		Seen:      true,
 	}
+}
+
+// ephemeralContainerStates matches the live Podman containers to a pod's
+// ephemeral containers by the q8s.io/ephemeral-container label. Ephemeral
+// containers carry no io.kubernetes.container.name based state handling: they
+// have no systemd unit and never restart.
+func ephemeralContainerStates(pod *corev1.Pod, infos []podman.ContainerInfo) map[string]store.ContainerSyncState {
+	if len(pod.Spec.EphemeralContainers) == 0 || len(infos) == 0 {
+		return nil
+	}
+	byName := make(map[string]podman.ContainerInfo, len(infos))
+	for _, ci := range infos {
+		if name := ci.EphemeralName(); name != "" {
+			byName[name] = ci
+		}
+	}
+	states := make(map[string]store.ContainerSyncState, len(byName))
+	for _, c := range pod.Spec.EphemeralContainers {
+		if ci, ok := byName[c.Name]; ok {
+			states[c.Name] = podmanContainerSyncState(ci)
+		}
+	}
+	return states
 }
 
 func unixSeconds(sec int64) time.Time {
@@ -1372,6 +1433,37 @@ func unixSeconds(sec int64) time.Time {
 		return time.Time{}
 	}
 	return time.Unix(sec, 0).UTC()
+}
+
+// exitedEphemeralContainers returns the Podman names of the debug containers
+// in infos that have exited.
+func exitedEphemeralContainers(infos []podman.ContainerInfo) []string {
+	var out []string
+	for _, ci := range infos {
+		if ci.EphemeralName() == "" {
+			continue
+		}
+		if ci.State == "exited" || ci.State == "stopped" {
+			out = append(out, ci.Name())
+		}
+	}
+	return out
+}
+
+// nonEphemeralContainers filters out debug containers. Everything that
+// derives pod or app container status must use this, not the raw listing.
+func nonEphemeralContainers(infos []podman.ContainerInfo) []podman.ContainerInfo {
+	if len(infos) == 0 {
+		return infos
+	}
+	out := make([]podman.ContainerInfo, 0, len(infos))
+	for _, ci := range infos {
+		if ci.IsEphemeral() {
+			continue
+		}
+		out = append(out, ci)
+	}
+	return out
 }
 
 // podmanContainerStates maps the live Podman containers of a multi-container
@@ -1382,6 +1474,9 @@ func unixSeconds(sec int64) time.Time {
 func podmanContainerStates(pod *corev1.Pod, infos []podman.ContainerInfo) (corev1.PodPhase, map[string]store.ContainerSyncState) {
 	byName := make(map[string]podman.ContainerInfo, len(infos))
 	for _, ci := range infos {
+		if ci.IsEphemeral() {
+			continue
+		}
 		name := ci.ContainerName()
 		// Containers created before multi-container support (or imported
 		// from live Podman state) carry only the pod labels; in a pod with
@@ -1436,6 +1531,9 @@ func podmanContainerStates(pod *corev1.Pod, infos []podman.ContainerInfo) (corev
 func initContainerStates(pod *corev1.Pod, infos []podman.ContainerInfo, unitState func(string) (*systemd.UnitState, error)) map[string]store.ContainerSyncState {
 	byName := make(map[string]podman.ContainerInfo, len(infos))
 	for _, ci := range infos {
+		if ci.IsEphemeral() {
+			continue
+		}
 		if name := ci.ContainerName(); name != "" {
 			byName[name] = ci
 		}
