@@ -183,6 +183,44 @@ func ValidateSubPath(value string) error {
 	return nil
 }
 
+// namedVolumeSubPathRE matches the subPath values q8s may interpolate into
+// the shell command of an ExecStartPre= that creates the directory inside a
+// named Podman volume. It is deliberately narrower than ValidateSubPath: a
+// shell command cannot carry a space, quote, '$', '%' or backtick safely, and
+// the kubelet's own subPath values in practice use only these characters.
+var namedVolumeSubPathRE = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`)
+
+// ValidateNamedVolumeSubPath applies the extra rule for a subPath on a named
+// Podman volume (a standard or standard-shared PVC, or an emptyDir). The
+// renderer writes an ExecStartPre= that mkdirs the directory, so the value
+// must be safe to interpolate into a shell command. The API calls it so the
+// value is rejected with 422 before it is stored; the generator calls it
+// again for objects that bypassed admission.
+func ValidateNamedVolumeSubPath(value string) error {
+	if err := ValidateSubPath(value); err != nil {
+		return err
+	}
+	if !namedVolumeSubPathRE.MatchString(value) {
+		return fmt.Errorf("must contain only letters, digits, '.', '_' and '-' in each path element")
+	}
+	return nil
+}
+
+// namedVolumeNameRE matches the names q8s generates for a named Podman
+// volume: namespace and object names joined with '_', with an optional
+// truncation hash. The leading alphanumeric keeps a generated name from
+// looking like an option when it is passed to podman.
+var namedVolumeNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// validateNamedVolumeName checks a Podman volume name before the renderer
+// puts it into a Mount= line or a shell command.
+func validateNamedVolumeName(value string) error {
+	if value == "" || len(value) > 255 || !namedVolumeNameRE.MatchString(value) {
+		return fmt.Errorf("volume name %q is invalid", value)
+	}
+	return nil
+}
+
 // noControlChars rejects newlines, carriage returns, and NUL bytes - the
 // characters that let a value break out of a single "Key=Value" line. It is
 // for fields that must stay on one line and are not free-form argv or env

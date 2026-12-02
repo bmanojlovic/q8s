@@ -409,6 +409,7 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 	ns := job.Namespace
 	userNS := podUsesUserNS(spec)
 	workloadMount := workloadMountArg(workload)
+	var volumeSubPaths []namedVolumeSubPath
 
 	if err := validateRefName("job name", name); err != nil {
 		return nil, err
@@ -499,8 +500,17 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 							return nil, err
 						}
 						b.WriteString(line)
+						if mount, ok := pvcNamedVolumeSubPath(pvc, subPath); ok {
+							volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, mount)
+						}
 					} else if subPath != "" {
-						b.WriteString(namedVolumeMountDirective(names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, subPath, readOnly, "z", userNS))
+						volumeName := names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName)
+						line, err := namedVolumeMountDirective(volumeName, vm.MountPath, subPath, readOnly, "z", userNS)
+						if err != nil {
+							return nil, err
+						}
+						b.WriteString(line)
+						volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volumeName, volumeBase: volumeName, subPath: subPath})
 					} else {
 						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 					}
@@ -530,11 +540,17 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 					if err := validateRefName("volume.name", vol.Name); err != nil {
 						return nil, err
 					}
+					volumeName := EmptyDirVolumeName(ns, name, vol.Name)
 					if subPath != "" {
-						b.WriteString(namedVolumeMountDirective(EmptyDirVolumeName(ns, name, vol.Name), vm.MountPath, subPath, readOnly, "", userNS))
+						line, err := namedVolumeMountDirective(volumeName, vm.MountPath, subPath, readOnly, "", userNS)
+						if err != nil {
+							return nil, err
+						}
+						b.WriteString(line)
+						volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volumeName, subPath: subPath})
 						break
 					}
-					b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", EmptyDirVolumeName(ns, name, vol.Name), vm.MountPath, volumeOptions(readOnly, "", userNS)))
+					b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", volumeName, vm.MountPath, volumeOptions(readOnly, "", userNS)))
 				}
 			}
 		}
@@ -564,6 +580,7 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 	// race the --env-file target q8s re-renders before READY. tic-1507.
 	b.WriteString("Wants=q8s-api.service\n")
 	b.WriteString("After=q8s-api.service\n")
+	writeNamedVolumeSubPathDeps(&b, volumeSubPaths)
 
 	// Jobs don't restart; Type=oneshot is handled by the container exiting cleanly.
 	b.WriteString("\n[Service]\n")
@@ -573,6 +590,7 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 	// right away, often before q8s reads it, and its result is lost (a failed
 	// unit stays loaded anyway). The unit goes away when the Job is deleted.
 	b.WriteString("RemainAfterExit=yes\n")
+	writeNamedVolumeSubPathExecStartPre(&b, volumeSubPaths)
 
 	// No [Install] — the job is started on demand, not by a target.
 
@@ -773,6 +791,7 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 	ns := cj.Namespace
 	userNS := podUsesUserNS(spec)
 	workloadMount := workloadMountArg(workload)
+	var volumeSubPaths []namedVolumeSubPath
 
 	if err := validateRefName("cronjob name", name); err != nil {
 		return nil, err
@@ -863,8 +882,17 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 							return nil, err
 						}
 						b.WriteString(line)
+						if mount, ok := pvcNamedVolumeSubPath(pvc, subPath); ok {
+							volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, mount)
+						}
 					} else if subPath != "" {
-						b.WriteString(namedVolumeMountDirective(names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, subPath, readOnly, "z", userNS))
+						volumeName := names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName)
+						line, err := namedVolumeMountDirective(volumeName, vm.MountPath, subPath, readOnly, "z", userNS)
+						if err != nil {
+							return nil, err
+						}
+						b.WriteString(line)
+						volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volumeName, volumeBase: volumeName, subPath: subPath})
 					} else {
 						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 					}
@@ -894,11 +922,17 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 					if err := validateRefName("volume.name", vol.Name); err != nil {
 						return nil, err
 					}
+					volumeName := EmptyDirVolumeName(ns, name, vol.Name)
 					if subPath != "" {
-						b.WriteString(namedVolumeMountDirective(EmptyDirVolumeName(ns, name, vol.Name), vm.MountPath, subPath, readOnly, "", userNS))
+						line, err := namedVolumeMountDirective(volumeName, vm.MountPath, subPath, readOnly, "", userNS)
+						if err != nil {
+							return nil, err
+						}
+						b.WriteString(line)
+						volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volumeName, subPath: subPath})
 						break
 					}
-					b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", EmptyDirVolumeName(ns, name, vol.Name), vm.MountPath, volumeOptions(readOnly, "", userNS)))
+					b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", volumeName, vm.MountPath, volumeOptions(readOnly, "", userNS)))
 				}
 			}
 		}
@@ -928,9 +962,11 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 	// race the --env-file target q8s re-renders before READY. tic-1507.
 	b.WriteString("Wants=q8s-api.service\n")
 	b.WriteString("After=q8s-api.service\n")
+	writeNamedVolumeSubPathDeps(&b, volumeSubPaths)
 
 	b.WriteString("\n[Service]\n")
 	b.WriteString("Restart=no\n")
+	writeNamedVolumeSubPathExecStartPre(&b, volumeSubPaths)
 
 	// No [Install] — activated by the timer.
 
@@ -1362,13 +1398,106 @@ func volumeMountSubPath(vol corev1.Volume, vm corev1.VolumeMount) (string, error
 	return vm.SubPath, nil
 }
 
+// namedVolumeSubPath records one subPath mount of a named Podman volume in
+// a container unit. volumeBase is the basename of the PVC's .volume file, so
+// the unit can depend on the volume service quadlet derives from it; it is
+// empty for an emptyDir, which has no .volume unit.
+type namedVolumeSubPath struct {
+	volumeName string
+	volumeBase string
+	subPath    string
+}
+
+// addNamedVolumeSubPath appends a mount unless the same volume and subPath is
+// already present, so a volume mounted twice with the same subPath emits one
+// ExecStartPre= and one dependency.
+func addNamedVolumeSubPath(mounts []namedVolumeSubPath, mount namedVolumeSubPath) []namedVolumeSubPath {
+	for _, existing := range mounts {
+		if existing.volumeName == mount.volumeName && existing.subPath == mount.subPath {
+			return mounts
+		}
+	}
+	return append(mounts, mount)
+}
+
+// pvcNamedVolumeSubPath reports the named-volume subPath mount a PVC produces
+// when it is not a hostpath claim. A hostpath PVC is a bind mount and needs no
+// volume service or directory creation, so it reports false.
+func pvcNamedVolumeSubPath(pvc *corev1.PersistentVolumeClaim, subPath string) (namedVolumeSubPath, bool) {
+	if subPath == "" || pvcStorageClass(pvc) == StorageClassHostPath {
+		return namedVolumeSubPath{}, false
+	}
+	return namedVolumeSubPath{
+		volumeName: effectivePVCVolumeName(pvc),
+		volumeBase: effectivePVCFileBase(pvc),
+		subPath:    subPath,
+	}, true
+}
+
+// writeNamedVolumeSubPathDeps makes a container unit wait for the quadlet
+// volume services its named-volume subPath mounts live in. A Mount= line
+// names the volume, not the .volume unit, so unlike Volume=<base>.volume it
+// does not give quadlet the chance to add these itself.
+func writeNamedVolumeSubPathDeps(b *strings.Builder, mounts []namedVolumeSubPath) {
+	bases := make([]string, 0, len(mounts))
+	seen := make(map[string]bool, len(mounts))
+	for _, mount := range mounts {
+		if mount.volumeBase == "" || seen[mount.volumeBase] {
+			continue
+		}
+		seen[mount.volumeBase] = true
+		bases = append(bases, mount.volumeBase)
+	}
+	sort.Strings(bases)
+	for _, base := range bases {
+		service := base + "-volume.service"
+		b.WriteString(fmt.Sprintf("Requires=%s\n", service))
+		b.WriteString(fmt.Sprintf("After=%s\n", service))
+	}
+}
+
+// writeNamedVolumeSubPathExecStartPre makes the containers get what Kubernetes
+// gives them: a subPath directory that exists inside the volume before the
+// container starts. Podman does not create it, so each distinct (volume,
+// subPath) mount gets one ExecStartPre= that creates the volume if missing,
+// reads its mountpoint and mkdirs the directory there. MANAGERPID is set only
+// for services of a user manager, so $${MANAGERPID:+podman unshare } selects
+// podman unshare on a rootless host, where the volume's _data may be owned by
+// a mapped uid, and a plain mkdir when rootful. $$ is systemd's escape for a
+// literal $.
+func writeNamedVolumeSubPathExecStartPre(b *strings.Builder, mounts []namedVolumeSubPath) {
+	if len(mounts) == 0 {
+		return
+	}
+	sorted := append([]namedVolumeSubPath(nil), mounts...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].volumeName != sorted[j].volumeName {
+			return sorted[i].volumeName < sorted[j].volumeName
+		}
+		return sorted[i].subPath < sorted[j].subPath
+	})
+	for _, mount := range sorted {
+		b.WriteString(fmt.Sprintf("ExecStartPre=/bin/sh -c 'podman volume create --ignore %s && p=$$(podman volume inspect --format \"{{.Mountpoint}}\" %s) && $${MANAGERPID:+podman unshare }mkdir -p \"$$p/%s\"'\n",
+			mount.volumeName, mount.volumeName, mount.subPath))
+	}
+}
+
 // namedVolumeMountDirective returns the Mount= line for a named Podman volume
 // with a subPath. Quadlet's Volume= syntax cannot express a subpath for a named
 // volume, but podman 5 (the minimum q8s requires) supports subpath= for
-// --mount type=volume, and quadlet passes Mount= through to that flag. Options
+// --mount type=volume, and quadlet passes Mount= through to that flag. The
+// source is the exact VolumeName= of the volume, not its .volume file base, so
+// the name cannot disagree with what the volume service creates; the caller
+// adds the Requires=/After= dependency on that service separately. Options
 // are comma separated, matching the --mount syntax, in the same order as the
 // Volume= options: read-only, SELinux relabel, idmap.
-func namedVolumeMountDirective(volumeName, mountPath, subPath string, readOnly bool, relabel string, userNS bool) string {
+func namedVolumeMountDirective(volumeName, mountPath, subPath string, readOnly bool, relabel string, userNS bool) (string, error) {
+	if err := validateNamedVolumeName(volumeName); err != nil {
+		return "", err
+	}
+	if err := ValidateNamedVolumeSubPath(subPath); err != nil {
+		return "", fmt.Errorf("subPath %q %v", subPath, err)
+	}
 	opts := ""
 	if readOnly {
 		opts += ",ro"
@@ -1379,7 +1508,7 @@ func namedVolumeMountDirective(volumeName, mountPath, subPath string, readOnly b
 	if userNS {
 		opts += ",idmap"
 	}
-	return fmt.Sprintf("Mount=type=volume,source=%s,destination=%s,subpath=%s%s\n", volumeName, mountPath, subPath, opts)
+	return fmt.Sprintf("Mount=type=volume,source=%s,destination=%s,subpath=%s%s\n", volumeName, mountPath, subPath, opts), nil
 }
 
 // volumeMountReadOnly reports whether a mount must be read-only. Kubernetes
@@ -1461,12 +1590,12 @@ func pvcVolumeDirective(ns string, pvc *corev1.PersistentVolumeClaim, mountPath,
 	switch class {
 	case StorageClassStandard:
 		if subPath != "" {
-			return namedVolumeMountDirective(effectivePVCFileBase(pvc), mountPath, subPath, readOnly, "z", userNS), nil
+			return namedVolumeMountDirective(effectivePVCVolumeName(pvc), mountPath, subPath, readOnly, "z", userNS)
 		}
 		return fmt.Sprintf("Volume=%s.volume:%s%s\n", effectivePVCFileBase(pvc), mountPath, volumeOptions(readOnly, "z", userNS)), nil
 	case StorageClassShared:
 		if subPath != "" {
-			return namedVolumeMountDirective(effectivePVCFileBase(pvc), mountPath, subPath, readOnly, "z", userNS), nil
+			return namedVolumeMountDirective(effectivePVCVolumeName(pvc), mountPath, subPath, readOnly, "z", userNS)
 		}
 		return fmt.Sprintf("Volume=%s.volume:%s%s\n", effectivePVCFileBase(pvc), mountPath, volumeOptions(readOnly, "z", userNS)), nil
 	case StorageClassHostPath:
@@ -1493,7 +1622,7 @@ func pvcVolumeDirective(ns string, pvc *corev1.PersistentVolumeClaim, mountPath,
 		// Unknown class — fall back to named volume without SELinux option
 		// for forward compatibility.
 		if subPath != "" {
-			return namedVolumeMountDirective(effectivePVCFileBase(pvc), mountPath, subPath, readOnly, "", userNS), nil
+			return namedVolumeMountDirective(effectivePVCVolumeName(pvc), mountPath, subPath, readOnly, "", userNS)
 		}
 		return fmt.Sprintf("Volume=%s.volume:%s%s\n", effectivePVCFileBase(pvc), mountPath, volumeOptions(readOnly, "", userNS)), nil
 	}

@@ -564,7 +564,8 @@ func renderContainer(r containerRender) ([]byte, error) {
 		writePublishPorts(&b, c.Ports)
 	}
 
-	if err := writeContainerVolumes(&b, r); err != nil {
+	volumeSubPaths, err := writeContainerVolumes(&b, r)
+	if err != nil {
 		return nil, err
 	}
 
@@ -619,6 +620,7 @@ func renderContainer(r containerRender) ([]byte, error) {
 	b.WriteString("After=q8s-api.service\n")
 
 	writeInitOrdering(&b, r)
+	writeNamedVolumeSubPathDeps(&b, volumeSubPaths)
 
 	// Socket activation: the pod's .socket units hand it listening fds via
 	// LISTEN_FDS. Podman only passes those through when the socket unit is
@@ -699,6 +701,8 @@ func renderContainer(r containerRender) ([]byte, error) {
 		b.WriteString("RestartSec=5\n")
 	}
 
+	writeNamedVolumeSubPathExecStartPre(&b, volumeSubPaths)
+
 	if !r.noInstall {
 		b.WriteString("\n[Install]\n")
 		b.WriteString("WantedBy=default.target\n")
@@ -777,8 +781,9 @@ func (r containerRender) emptyDirOwner() string {
 // A memory-backed emptyDir at /dev/shm is not a Volume= line: standalone it
 // becomes ShmSize= on the container, and in a pod it is rendered once on the
 // pod by renderPod.
-func writeContainerVolumes(b *strings.Builder, r containerRender) error {
+func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolumeSubPath, error) {
 	pod := r.pod
+	var volumeSubPaths []namedVolumeSubPath
 	// A member of a userns pod needs idmap just like a standalone unit: the
 	// namespace is inherited from the pod, the volume options are not.
 	userNS := podUsesUserNS(pod.Spec)
@@ -788,11 +793,11 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 				continue
 			}
 			if err := validatePath("mountPath", vm.MountPath); err != nil {
-				return err
+				return nil, err
 			}
 			subPath, err := volumeMountSubPath(vol, vm)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if isEmptyDirShm(vol, vm.MountPath) {
 				if r.standalone && vol.EmptyDir.SizeLimit != nil && vol.EmptyDir.SizeLimit.Sign() > 0 {
@@ -804,46 +809,55 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 			switch {
 			case vol.PersistentVolumeClaim != nil:
 				if err := validateRefName("persistentVolumeClaim.claimName", vol.PersistentVolumeClaim.ClaimName); err != nil {
-					return err
+					return nil, err
 				}
 				if pvc, ok := r.pvcMap[vol.PersistentVolumeClaim.ClaimName]; ok {
 					line, err := pvcVolumeDirective(pod.Namespace, pvc, vm.MountPath, subPath, readOnly, userNS)
 					if err != nil {
-						return err
+						return nil, err
 					}
 					b.WriteString(line)
+					if mount, ok := pvcNamedVolumeSubPath(pvc, subPath); ok {
+						volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, mount)
+					}
 				} else if subPath != "" {
 					// PVC not found in map - fall back to named volume with :z
-					b.WriteString(namedVolumeMountDirective(names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, subPath, readOnly, "z", userNS))
+					volumeName := names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName)
+					line, err := namedVolumeMountDirective(volumeName, vm.MountPath, subPath, readOnly, "z", userNS)
+					if err != nil {
+						return nil, err
+					}
+					b.WriteString(line)
+					volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volumeName, volumeBase: volumeName, subPath: subPath})
 				} else {
 					// PVC not found in map - fall back to named volume with :z
 					b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 				}
 			case vol.ConfigMap != nil:
 				if err := validateRefName("configMap.name", vol.ConfigMap.Name); err != nil {
-					return err
+					return nil, err
 				}
 				if err := validateProjectedVolumeName(&vol); err != nil {
-					return err
+					return nil, err
 				}
 				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS)
 			case vol.Secret != nil:
 				if err := validateRefName("secret.secretName", vol.Secret.SecretName); err != nil {
-					return err
+					return nil, err
 				}
 				if err := validateProjectedVolumeName(&vol); err != nil {
-					return err
+					return nil, err
 				}
 				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS)
 			case vol.HostPath != nil:
 				line, err := hostPathVolumeDirective(vol, vm.MountPath, subPath, readOnly)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				b.WriteString(line)
 			default:
 				if err := validateRefName("volume.name", vol.Name); err != nil {
-					return err
+					return nil, err
 				}
 				// emptyDir and any other stored volume source q8s does
 				// not render as a bind mount get a namespace-scoped,
@@ -851,14 +865,19 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 				// host-global volume shared with every other namespace.
 				volName := EmptyDirVolumeName(pod.Namespace, r.emptyDirOwner(), vol.Name)
 				if subPath != "" {
-					b.WriteString(namedVolumeMountDirective(volName, vm.MountPath, subPath, readOnly, "", userNS))
+					line, err := namedVolumeMountDirective(volName, vm.MountPath, subPath, readOnly, "", userNS)
+					if err != nil {
+						return nil, err
+					}
+					b.WriteString(line)
+					volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volName, subPath: subPath})
 					break
 				}
 				b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", volName, vm.MountPath, volumeOptions(readOnly, "", userNS)))
 			}
 		}
 	}
-	return nil
+	return volumeSubPaths, nil
 }
 
 // podShmSize returns the size limit of a memory-backed emptyDir mounted at

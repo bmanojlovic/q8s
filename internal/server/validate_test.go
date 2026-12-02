@@ -282,6 +282,14 @@ func TestValidateVolumesSubPath(t *testing.T) {
 		{name: "hostPath entry on an init container", init: true, vol: hostPathVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/host/etc", SubPath: "etc"}},
 		{name: "emptyDir entry", vol: emptyDirVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/cache/logs", SubPath: "logs"}},
 		{name: "PVC entry", vol: pvcVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data/logs", SubPath: "logs"}},
+		// A configMap or hostPath subPath is not turned into an
+		// ExecStartPre= shell command, so a space stays valid there.
+		{name: "configMap entry with a space", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data/options file.json", SubPath: "options file.json"}},
+		{name: "hostPath entry with a space", vol: hostPathVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/host/dir with space", SubPath: "dir with space"}},
+		{name: "emptyDir space", vol: emptyDirVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/cache/logs", SubPath: "logs dir"}, wantErr: `spec.containers[0].volumeMounts[0].subPath: Invalid value: "logs dir": must contain only letters, digits, '.', '_' and '-' in each path element`},
+		{name: "PVC shell metacharacter", vol: pvcVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data/logs", SubPath: "logs;id"}, wantErr: `spec.containers[0].volumeMounts[0].subPath: Invalid value: "logs;id": must contain only letters, digits, '.', '_' and '-' in each path element`},
+		{name: "PVC dollar", vol: pvcVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data/logs", SubPath: "logs$(id)"}, wantErr: `spec.containers[0].volumeMounts[0].subPath: Invalid value: "logs$(id)": must contain only letters, digits, '.', '_' and '-' in each path element`},
+		{name: "PVC double quote", vol: pvcVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data/logs", SubPath: `a"b`}, wantErr: "must not contain control characters or double quotes"},
 		{name: "absolute path", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "/etc/passwd"}, wantErr: `spec.containers[0].volumeMounts[0].subPath: Invalid value: "/etc/passwd": must be a relative path`},
 		{name: "parent element", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "a/../../secret"}, wantErr: "must not contain '..'"},
 		{name: "empty element", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "a//b"}, wantErr: "must not contain an empty path element"},

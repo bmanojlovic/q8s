@@ -295,6 +295,14 @@ control characters or `"`, and no `:` or `,`. Invalid values are rejected
 with 422. `subPathExpr` is not implemented and is also rejected with 422
 instead of being ignored.
 
+On a `persistentVolumeClaim` or `emptyDir` mount the subPath is also written
+into an `ExecStartPre=` shell command (see below), so it must match
+`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`. A space, quote, `$`, `%`, backtick or
+another shell metacharacter is rejected with 422 there, as Kubernetes does
+for a subPath that is not a valid path element. A `configMap`, `secret` or
+`hostPath` subPath keeps the wider rule above, because it only becomes part of
+a `Volume=` source path.
+
 For a `configMap` or `secret` volume the source is `<projected directory>/<subPath>`
 and the line is a read-only bind mount, for example:
 
@@ -323,14 +331,40 @@ For a `hostPath` volume or a `hostpath` class PVC, the source is
 access remains administrator-only, and the SELinux relabel behaviour of the
 PVC class is unchanged.
 
-For a standard or `standard-shared` PVC, and for an `emptyDir`, the volume is
-a named Podman volume. Quadlet's `Volume=` syntax has no subpath option, so a
-`subPath` is rendered as `Mount=type=volume,source=<volume>,destination=<mountPath>,subpath=<subPath>`
+For a standard or `standard-shared` PVC, for a PVC with an unknown storage
+class, and for an `emptyDir`, the volume is a named Podman volume. Quadlet's
+`Volume=` syntax has no subpath option, so a `subPath` is rendered as
+`Mount=type=volume,source=<volume name>,destination=<mountPath>,subpath=<subPath>`
 with the usual `ro`, `z`/`Z` and `idmap` options. This relies on podman 5's
 `subpath` support for `--mount type=volume`; podman 5 is the minimum q8s
 requires. A `subPath` on a memory-backed `emptyDir` mounted at `/dev/shm` is
 rejected with 422, because that volume is rendered as `ShmSize=` and has no
 mount point of its own.
+
+The `source=` value is the volume's exact `VolumeName=`, not the bare file
+base. A PVC unit therefore also gets
+`Requires=<base>-volume.service` and `After=<base>-volume.service`, the
+service quadlet derives from its `<base>.volume` file, so the volume exists
+and carries the name and labels of that unit before the container starts.
+An `emptyDir` has no `.volume` file and gets no such dependency.
+
+Kubernetes has the kubelet create a missing subPath directory inside the
+volume before the container starts; podman does not. Every named-volume
+subPath mount therefore adds one `ExecStartPre=` to the container unit's
+`[Service]` section. There is one line per distinct (volume, subPath) pair in
+that unit, sorted so the rendered unit is deterministic:
+
+```ini
+ExecStartPre=/bin/sh -c 'podman volume create --ignore <volume> && p=$$(podman volume inspect --format "{{.Mountpoint}}" <volume>) && $${MANAGERPID:+podman unshare }mkdir -p "$$p/<subPath>"'
+```
+
+The `podman volume create --ignore` keeps the line safe when the volume does
+not exist yet (the normal case for an `emptyDir`; a PVC is already created by
+the volume service it depends on). `MANAGERPID` is set only for a user-manager
+service, so a rootless host runs `podman unshare mkdir -p`, which can write
+the volume's `_data` directory even when it is owned by a mapped uid, while a
+rootful host runs `mkdir -p` directly. A unit whose mounts have no subPath
+renders byte for byte as before.
 
 `kubectl debug node/<node> --image=busybox -it` creates this shape for an
 administrator, with `/` mounted at `/host` and `hostPID`, `hostNetwork`,
