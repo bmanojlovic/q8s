@@ -103,7 +103,10 @@ jobs:
         run: |
           echo "== q8s serve log"; tail -n 200 /tmp/q8s-e2e.log || true
           echo "== user units"; systemctl --user list-units --all 'e2e-test*' 'q8s*' --no-pager || true
-          echo "== user journal"; journalctl --user -n 300 --no-pager || true
+          echo "== hook and socket journal lines"; journalctl --user --no-pager | grep -E 'hook|q8s\.socket|q8s-api|Listening|Closed' | head -150 || true
+          echo "== first unit failures"; journalctl --user --no-pager | grep -E 'e2e-test_' | grep -vE 'podman\[' | head -60 || true
+          echo "== serve log hook lines"; grep -n -iE 'hook|refused' /tmp/q8s-e2e.log | head -60 || true
+          echo "== runtime dir"; ls -la "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/q8s/" || true
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
