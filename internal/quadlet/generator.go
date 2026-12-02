@@ -590,7 +590,7 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 	// right away, often before q8s reads it, and its result is lost (a failed
 	// unit stays loaded anyway). The unit goes away when the Job is deleted.
 	b.WriteString("RemainAfterExit=yes\n")
-	writeNamedVolumeSubPathExecStartPre(&b, volumeSubPaths)
+	writeHookLines(&b)
 
 	// No [Install] — the job is started on demand, not by a target.
 
@@ -966,7 +966,7 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 
 	b.WriteString("\n[Service]\n")
 	b.WriteString("Restart=no\n")
-	writeNamedVolumeSubPathExecStartPre(&b, volumeSubPaths)
+	writeHookLines(&b)
 
 	// No [Install] — activated by the timer.
 
@@ -1410,7 +1410,7 @@ type namedVolumeSubPath struct {
 
 // addNamedVolumeSubPath appends a mount unless the same volume and subPath is
 // already present, so a volume mounted twice with the same subPath emits one
-// ExecStartPre= and one dependency.
+// dependency and needs one directory creation.
 func addNamedVolumeSubPath(mounts []namedVolumeSubPath, mount namedVolumeSubPath) []namedVolumeSubPath {
 	for _, existing := range mounts {
 		if existing.volumeName == mount.volumeName && existing.subPath == mount.subPath {
@@ -1453,32 +1453,6 @@ func writeNamedVolumeSubPathDeps(b *strings.Builder, mounts []namedVolumeSubPath
 		service := base + "-volume.service"
 		b.WriteString(fmt.Sprintf("Requires=%s\n", service))
 		b.WriteString(fmt.Sprintf("After=%s\n", service))
-	}
-}
-
-// writeNamedVolumeSubPathExecStartPre makes the containers get what Kubernetes
-// gives them: a subPath directory that exists inside the volume before the
-// container starts. Podman does not create it, so each distinct (volume,
-// subPath) mount gets one ExecStartPre= that creates the volume if missing,
-// reads its mountpoint and mkdirs the directory there. MANAGERPID is set only
-// for services of a user manager, so $${MANAGERPID:+podman unshare } selects
-// podman unshare on a rootless host, where the volume's _data may be owned by
-// a mapped uid, and a plain mkdir when rootful. $$ is systemd's escape for a
-// literal $.
-func writeNamedVolumeSubPathExecStartPre(b *strings.Builder, mounts []namedVolumeSubPath) {
-	if len(mounts) == 0 {
-		return
-	}
-	sorted := append([]namedVolumeSubPath(nil), mounts...)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		if sorted[i].volumeName != sorted[j].volumeName {
-			return sorted[i].volumeName < sorted[j].volumeName
-		}
-		return sorted[i].subPath < sorted[j].subPath
-	})
-	for _, mount := range sorted {
-		b.WriteString(fmt.Sprintf("ExecStartPre=/bin/sh -c 'podman volume create --ignore %s && p=$$(podman volume inspect --format \"{{.Mountpoint}}\" %s) && $${MANAGERPID:+podman unshare }mkdir -p \"$$p/%s\"'\n",
-			mount.volumeName, mount.volumeName, mount.subPath))
 	}
 }
 

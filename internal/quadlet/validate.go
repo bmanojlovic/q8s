@@ -183,19 +183,18 @@ func ValidateSubPath(value string) error {
 	return nil
 }
 
-// namedVolumeSubPathRE matches the subPath values q8s may interpolate into
-// the shell command of an ExecStartPre= that creates the directory inside a
-// named Podman volume. It is deliberately narrower than ValidateSubPath: a
-// shell command cannot carry a space, quote, '$', '%' or backtick safely, and
+// namedVolumeSubPathRE matches the subPath values q8s accepts for a directory
+// it creates inside a named Podman volume. It is deliberately narrower than
+// ValidateSubPath: the path is still a host path built by the pre hook, and
 // the kubelet's own subPath values in practice use only these characters.
 var namedVolumeSubPathRE = regexp.MustCompile(`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`)
 
 // ValidateNamedVolumeSubPath applies the extra rule for a subPath on a named
-// Podman volume (a standard or standard-shared PVC, or an emptyDir). The
-// renderer writes an ExecStartPre= that mkdirs the directory, so the value
-// must be safe to interpolate into a shell command. The API calls it so the
-// value is rejected with 422 before it is stored; the generator calls it
-// again for objects that bypassed admission.
+// Podman volume (a standard or standard-shared PVC, or an emptyDir). The pre
+// hook mkdirs this directory, so the value must stay a simple path. The API
+// calls it so the value is rejected with 422 before it is stored; the generator
+// calls it again for objects that bypassed admission, and the hook action
+// validates it once more before touching the host.
 func ValidateNamedVolumeSubPath(value string) error {
 	if err := ValidateSubPath(value); err != nil {
 		return err
@@ -213,7 +212,7 @@ func ValidateNamedVolumeSubPath(value string) error {
 var namedVolumeNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 // validateNamedVolumeName checks a Podman volume name before the renderer
-// puts it into a Mount= line or a shell command.
+// puts it into a Mount= line or the hook action passes it to podman.
 func validateNamedVolumeName(value string) error {
 	if value == "" || len(value) > 255 || !namedVolumeNameRE.MatchString(value) {
 		return fmt.Errorf("volume name %q is invalid", value)

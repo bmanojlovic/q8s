@@ -62,16 +62,26 @@ The helper waits at most 30 s for the answer.
 
 ## Failure semantics
 
-- The hook socket is a third `ListenStream=` of `q8s.socket`
-  (`FileDescriptorName=hook`), so connecting starts q8s when it is not
-  running (boot, crash): units no longer race q8s's startup.
+- The hook socket is socket activated (`q8s-hook.socket`), so connecting
+  starts q8s when it is not running (boot, crash): units no longer race
+  q8s's startup.
 - Actions are **required** or **best effort**. A required action that fails
   (a subPath directory that cannot be created) fails the start; systemd's
   `Restart=` retries it, as it would retry a failing container. A best-effort
   action (later: hairpin) only logs.
 - If q8s cannot be reached at all within the timeout, `hook pre` fails (the
-  unit's required actions are unknown), `hook post` succeeds with a journal
-  warning.
+  unit's required actions are unknown).
+- `hook post` never fails the unit: any error (unreachable, refused, failed
+  action) is a journal warning and exit 0. An `ExecStartPost=` failure would
+  fail an already running unit and push it toward systemd's start limit.
+- `ExecStartPre=`/`ExecStartPost=` of a unit with `Delegate=yes` (podman's
+  quadlet units) run in the `<unit>/.control` sub-cgroup; the unit is the
+  element above it.
+- Units get one `ExecStartPre`/`ExecStartPost` pair; the hook socket is its
+  own socket unit, `q8s-hook.socket` (`FileDescriptorName=hook`,
+  `SocketMode=0600`), pulled in by `q8s.socket` (`Wants=`) and stopped with
+  it (`PartOf=`), because systemd gives one name and one mode to all streams
+  of a socket unit.
 - A unit with nothing to do gets `OK` immediately; the cost is one exec of
   the q8s binary and one round trip (tens of milliseconds).
 

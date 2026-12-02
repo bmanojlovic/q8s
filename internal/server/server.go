@@ -64,6 +64,12 @@ type Config struct {
 	// the workload credential socket. Nil uses the real /proc and podman
 	// implementation; tests inject a fake.
 	WorkloadPeers ContainerLabelResolver
+	// HookPeers resolves the cgroup of a process connecting to the hook
+	// socket. Nil uses the real /proc implementation; tests inject a fake.
+	HookPeers HookCgroupResolver
+	// HookPodman runs one podman command for a hook action. Nil runs the real
+	// podman binary; tests inject a fake.
+	HookPodman func(ctx context.Context, args ...string) ([]byte, error)
 }
 
 // Server is the k8s-compatible API server.

@@ -630,8 +630,13 @@ func installSystemdUnits(cfg InstallConfig) error {
 	if port == 0 {
 		port = DefaultPort
 	}
+	// q8s.socket pulls in q8s-hook.socket, the unit hook socket
+	// (docs/design-unit-hooks.md). It is its own unit because systemd gives
+	// one FileDescriptorName= and one SocketMode= to all streams of a socket
+	// unit, and the hook socket needs its own name and 0600.
 	socketUnit := fmt.Sprintf(`[Unit]
 Description=q8s API Server Socket
+Wants=q8s-hook.socket
 
 [Socket]
 ListenStream=%d
@@ -642,6 +647,17 @@ RemoveOnStop=yes
 [Install]
 WantedBy=sockets.target
 `, port)
+	hookSocketUnit := `[Unit]
+Description=q8s unit hook socket
+PartOf=q8s.socket
+
+[Socket]
+ListenStream=%t/q8s/hook.sock
+FileDescriptorName=hook
+SocketMode=0600
+Service=q8s-api.service
+RemoveOnStop=yes
+`
 
 	// Generate q8s-api.service
 	serviceUnit, err := renderServiceUnit(cfg, binaryPath)
@@ -651,6 +667,9 @@ WantedBy=sockets.target
 
 	// Write unit files
 	if err := os.WriteFile(filepath.Join(systemdDir, "q8s.socket"), []byte(socketUnit), 0644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(systemdDir, "q8s-hook.socket"), []byte(hookSocketUnit), 0644); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(systemdDir, "q8s-api.service"), []byte(serviceUnit), 0644); err != nil {
@@ -684,9 +703,11 @@ func renderServiceUnit(cfg InstallConfig, binaryPath string) (string, error) {
 	serviceUnit := fmt.Sprintf(`[Unit]
 Description=q8s API Server
 Requires=q8s.socket
-After=q8s.socket
+After=q8s.socket q8s-hook.socket
+Wants=q8s-hook.socket
 
 [Service]
+Sockets=q8s.socket q8s-hook.socket
 Type=notify
 ExecStart=%s serve
 NotifyAccess=main

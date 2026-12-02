@@ -247,6 +247,17 @@ and says `skipped: <reason>`. The podman call goes through the same Env
 command runner as the other checks, so the check is unit-tested without a
 real podman.
 
+### `hook-binary`
+
+Every q8s container unit calls back into the q8s binary for
+`ExecStartPre=<binary> hook pre` and `ExecStartPost=<binary> hook post`. This
+check reads the `.container` files in the quadlet directory that carry the q8s
+managed-by label, extracts that binary path and reports the units whose path no
+longer exists, for example after the binary was moved or deleted. A missing
+binary fails every start of those units, so the check warns with the path and
+the unit file names; the fix is `q8s install`. It only reads local files and
+runs no command.
+
 ### `legacy-names`
 
 Report only: it lists quadlet and systemd files, and q8s-labeled Podman

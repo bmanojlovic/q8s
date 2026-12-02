@@ -701,7 +701,7 @@ func renderContainer(r containerRender) ([]byte, error) {
 		b.WriteString("RestartSec=5\n")
 	}
 
-	writeNamedVolumeSubPathExecStartPre(&b, volumeSubPaths)
+	writeHookLines(&b)
 
 	if !r.noInstall {
 		b.WriteString("\n[Install]\n")

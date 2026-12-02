@@ -13,10 +13,13 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"q8s/internal/quadlet"
 )
 
 var testNow = time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
@@ -666,14 +669,14 @@ func TestFirewallReloadCheck(t *testing.T) {
 func TestCheckOrderAndRootfulSkipsLinger(t *testing.T) {
 	rootful := newFake(t, true)
 	got := checkIDs(Run(rootful.env))
-	want := []string{"podman", "kernel", "userns", "idmap", "cgroups", "network", "firewall-reload", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "legacy-names"}
+	want := []string{"podman", "kernel", "userns", "idmap", "cgroups", "network", "firewall-reload", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("rootful check ids = %v, want %v", got, want)
 	}
 
 	rootless := newFake(t, false)
 	got = checkIDs(Run(rootless.env))
-	want = []string{"podman", "kernel", "userns", "idmap", "linger", "cgroups", "network", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "legacy-names"}
+	want = []string{"podman", "kernel", "userns", "idmap", "linger", "cgroups", "network", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("rootless check ids = %v, want %v", got, want)
 	}
@@ -898,4 +901,74 @@ func TestIsolationSummary(t *testing.T) {
 	if !strings.Contains(got, "shared by all pods") {
 		t.Errorf("rootless isolation = %q, want shared range", got)
 	}
+}
+
+func TestHookBinaryCheck(t *testing.T) {
+	t.Run("missing binary", func(t *testing.T) {
+		f := newFake(t, true)
+		dir := t.TempDir()
+		f.env.Dirs.Quadlet = dir
+		unit := filepath.Join(dir, "default_app.container")
+		f.files[unit] = []byte(quadlet.ManagedByLabel + "\n[Service]\n" +
+			"ExecStartPre=/usr/local/bin/q8s hook pre\n" +
+			"ExecStartPost=/usr/local/bin/q8s hook post\n")
+		if err := os.WriteFile(unit, f.files[unit], 0644); err != nil {
+			t.Fatal(err)
+		}
+		f.env.ReadDir = os.ReadDir
+		f.env.Stat = func(path string) (os.FileInfo, error) {
+			return nil, os.ErrNotExist
+		}
+		c := getCheck(t, Run(f.env), "hook-binary")
+		if c.Status != StatusWarn {
+			t.Fatalf("status = %q, want warn: %+v", c.Status, c)
+		}
+		for _, want := range []string{"/usr/local/bin/q8s", "default_app.container", "q8s install"} {
+			if !strings.Contains(c.Detail+c.Fix, want) {
+				t.Errorf("report %q/%q is missing %q", c.Detail, c.Fix, want)
+			}
+		}
+	})
+
+	t.Run("binary exists", func(t *testing.T) {
+		f := newFake(t, true)
+		dir := t.TempDir()
+		f.env.Dirs.Quadlet = dir
+		unit := filepath.Join(dir, "default_app.container")
+		f.files[unit] = []byte(quadlet.ManagedByLabel + "\n[Service]\nExecStartPre=/usr/local/bin/q8s hook pre\n")
+		if err := os.WriteFile(unit, f.files[unit], 0644); err != nil {
+			t.Fatal(err)
+		}
+		f.env.ReadDir = os.ReadDir
+		info, err := os.Stat(unit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.env.Stat = func(path string) (os.FileInfo, error) {
+			if path == "/usr/local/bin/q8s" {
+				return info, nil
+			}
+			return nil, os.ErrNotExist
+		}
+		c := getCheck(t, Run(f.env), "hook-binary")
+		if c.Status != StatusOK {
+			t.Fatalf("status = %q, want ok: %+v", c.Status, c)
+		}
+	})
+
+	t.Run("unit without hooks", func(t *testing.T) {
+		f := newFake(t, true)
+		dir := t.TempDir()
+		f.env.Dirs.Quadlet = dir
+		unit := filepath.Join(dir, "default_app.container")
+		f.files[unit] = []byte(quadlet.ManagedByLabel + "\n[Service]\nRestart=always\n")
+		if err := os.WriteFile(unit, f.files[unit], 0644); err != nil {
+			t.Fatal(err)
+		}
+		f.env.ReadDir = os.ReadDir
+		c := getCheck(t, Run(f.env), "hook-binary")
+		if c.Status != StatusOK {
+			t.Fatalf("status = %q, want ok: %+v", c.Status, c)
+		}
+	})
 }

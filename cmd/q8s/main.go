@@ -447,6 +447,21 @@ func cmdServe() {
 		os.Exit(1)
 	}
 
+	// Container units call back into this binary for their pre/post hooks.
+	// Resolve symlinks so a unit keeps working when the installed name is a
+	// link to the release binary. A path systemd cannot carry disables hooks
+	// for this run with one clear warning.
+	if exe, err := os.Executable(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: cannot locate the q8s binary for unit hooks: %v\n", err)
+	} else {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		if err := quadlet.SetHookBinary(exe); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: unit hooks disabled: %v\n", err)
+		}
+	}
+
 	// Rootful pods run in their own user namespace, the podman equivalent of
 	// kubelet's pod.spec.hostUsers: false. q8s owns the host like kubelet
 	// does, so it ensures the subordinate range podman's --userns=auto
@@ -569,9 +584,15 @@ func cmdServe() {
 		}
 	}()
 
+	// The hook socket is a third stream of q8s.socket. An old activated socket
+	// set has no hook stream, and a hand-started server has no activation at
+	// all, so both create it here.
+	hookCtx, stopHook := context.WithCancel(context.Background())
+	defer stopHook()
+	var hookListener net.Listener
 	var listeners []net.Listener
 	if os.Getenv("LISTEN_FDS") != "" {
-		listeners, err = systemd.ListenersFromSystemd()
+		listeners, hookListener, err = systemd.ListenersFromSystemd()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "failed to get listeners from systemd: %v\n", err)
 			os.Exit(1)
@@ -584,6 +605,17 @@ func cmdServe() {
 		fmt.Fprintf(os.Stderr, "failed to create listeners: %v\n", err)
 		os.Exit(1)
 	}
+	go func() {
+		var hookErr error
+		if hookListener != nil {
+			hookErr = srv.ServeHookListener(hookCtx, hookListener)
+		} else {
+			hookErr = srv.ServeHookSocket(hookCtx, filepath.Dir(d.configDir))
+		}
+		if hookErr != nil {
+			fmt.Fprintf(os.Stderr, "hook socket: %v\n", hookErr)
+		}
+	}()
 
 	for _, l := range listeners {
 		fmt.Printf("Listening on: %s\n", l.Addr())

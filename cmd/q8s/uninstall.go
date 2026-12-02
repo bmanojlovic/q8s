@@ -137,7 +137,7 @@ func runUninstall(rootful bool, d dirs, purge bool, out, errOut io.Writer) {
 	flags := systemctlFlags(rootful)
 
 	// 1. The q8s units themselves, as before.
-	for _, unit := range []string{"q8s.socket", "q8s-api.service"} {
+	for _, unit := range []string{"q8s.socket", "q8s-hook.socket", "q8s-api.service"} {
 		if err := systemctlCmd(flags, "stop", unit); err != nil {
 			fmt.Fprintf(errOut, "warning: could not stop %s: %v\n", unit, err)
 		}
@@ -231,7 +231,7 @@ func runUninstall(rootful bool, d dirs, purge bool, out, errOut io.Writer) {
 			removeFile(path)
 		}
 	}
-	for _, f := range []string{"q8s.socket", "q8s-api.service"} {
+	for _, f := range []string{"q8s.socket", "q8s-hook.socket", "q8s-api.service"} {
 		if d.systemdDir != "" {
 			removeFile(filepath.Join(d.systemdDir, f))
 		}

@@ -402,3 +402,51 @@ func TestServiceUnitPreservesRuntimeDirectory(t *testing.T) {
 		})
 	}
 }
+
+// TestSocketUnitHasHookStreamAndRewritesOnUpgrade pins the activated stream
+// layout: the API TCP port keeps its list position, the Unix API socket and
+// the hook socket carry stable names, and an existing old q8s.socket is
+// replaced rather than kept.
+func TestSocketUnitHasHookStreamAndRewritesOnUpgrade(t *testing.T) {
+	home := t.TempDir()
+	systemdDir := filepath.Join(home, ".config", "systemd", "user")
+	if err := os.MkdirAll(systemdDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	unitPath := filepath.Join(systemdDir, "q8s.socket")
+	if err := os.WriteFile(unitPath, []byte("[Socket]\nListenStream=6443\nListenStream=%t/q8s/api.sock\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installSystemdUnits(InstallConfig{Home: home, Port: 6443}); err != nil {
+		t.Fatalf("installSystemdUnits: %v", err)
+	}
+	data, err := os.ReadFile(unitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := string(data)
+	for _, want := range []string{"ListenStream=6443\n", "ListenStream=%t/q8s/api.sock\n", "Wants=q8s-hook.socket\n"} {
+		if !strings.Contains(unit, want) {
+			t.Errorf("q8s.socket is missing %q:\n%s", want, unit)
+		}
+	}
+	if strings.Contains(unit, "FileDescriptorName=") || strings.Contains(unit, "q8s/hook.sock") {
+		t.Errorf("q8s.socket must not name its streams or carry the hook socket:\n%s", unit)
+	}
+	hook, err := os.ReadFile(filepath.Join(systemdDir, "q8s-hook.socket"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ListenStream=%t/q8s/hook.sock\n", "FileDescriptorName=hook\n", "SocketMode=0600\n", "Service=q8s-api.service\n", "PartOf=q8s.socket\n"} {
+		if !strings.Contains(string(hook), want) {
+			t.Errorf("q8s-hook.socket is missing %q:\n%s", want, hook)
+		}
+	}
+	svc, err := os.ReadFile(filepath.Join(systemdDir, "q8s-api.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(svc), "Sockets=q8s.socket q8s-hook.socket\n") {
+		t.Errorf("q8s-api.service does not take both sockets:\n%s", svc)
+	}
+}

@@ -81,8 +81,10 @@ type Env struct {
 	// nil means the check reports that it could not inspect the host.
 	DiskFree func(path string) (free, need uint64, err error)
 	Linger   func() (bool, error) // rootless only
-	Now      time.Time
-	Dirs     Dirs
+	// Stat reports whether a path exists. Optional: nil uses os.Stat.
+	Stat func(path string) (os.FileInfo, error)
+	Now  time.Time
+	Dirs Dirs
 }
 
 type Dirs struct{ Data, Quadlet, Config, Secret, Systemd, Traefik string }
@@ -150,6 +152,13 @@ func (e Env) lingerEnabled() (bool, error) {
 	return e.Linger()
 }
 
+func (e Env) stat(path string) (os.FileInfo, error) {
+	if e.Stat == nil {
+		return os.Stat(path)
+	}
+	return e.Stat(path)
+}
+
 // Run performs every check in a fixed order and derives the five-topic summary.
 // It never mutates host state.
 func Run(env Env) Report {
@@ -192,6 +201,7 @@ func Run(env Env) Report {
 	r.Checks = append(r.Checks, checkOrphanedVolumes(env))
 	r.Checks = append(r.Checks, checkNetworks(env))
 	r.Checks = append(r.Checks, checkOrphanedEnvFiles(env))
+	r.Checks = append(r.Checks, checkHookBinary(env))
 	r.Checks = append(r.Checks, checkLegacyNames(env))
 
 	r.Summary = buildSummary(env, r.Checks, certInfo)
@@ -1319,6 +1329,97 @@ func expectedLegacyArtifacts(env Env, st *store.Store) legacyArtifacts {
 		addFile(env.Dirs.Traefik, names.LegacyHost(names.KindIngressRouteTCPFile, irt.Namespace, irt.Name), "")
 	}
 	return out
+}
+
+// checkHookBinary reports q8s container units whose rendered hook binary no
+// longer exists. Every rendered container unit calls back into the q8s binary
+// for ExecStartPre and ExecStartPost; a moved or deleted binary would fail
+// every container start with a confusing systemd error, so doctor names the
+// units and the missing path before that happens.
+func checkHookBinary(env Env) Check {
+	c := Check{ID: "hook-binary", Title: "unit hook binary"}
+	if env.Dirs.Quadlet == "" {
+		c.Status = StatusInfo
+		c.Detail = "skipped: no quadlet directory"
+		return c
+	}
+	entries, err := env.readDir(env.Dirs.Quadlet)
+	if err != nil {
+		c.Status = StatusInfo
+		c.Detail = "skipped: cannot read " + env.Dirs.Quadlet + ": " + err.Error()
+		return c
+	}
+	units := 0
+	missing := make(map[string][]string)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".container") {
+			continue
+		}
+		path := filepath.Join(env.Dirs.Quadlet, entry.Name())
+		data, err := env.readFile(path)
+		if err != nil {
+			continue
+		}
+		content := string(data)
+		if !strings.Contains(content, quadlet.ManagedByLabel) {
+			continue
+		}
+		for _, line := range strings.Split(content, "\n") {
+			binary, ok := hookBinaryFromUnitLine(line)
+			if !ok {
+				continue
+			}
+			units++
+			if _, err := env.stat(binary); err != nil {
+				missing[binary] = append(missing[binary], entry.Name())
+			}
+		}
+	}
+	if len(missing) == 0 {
+		c.Status = StatusOK
+		if units == 0 {
+			c.Detail = "no q8s container unit references a hook binary"
+			c.Gain = "container units do not depend on a q8s callback for their start"
+			return c
+		}
+		c.Detail = fmt.Sprintf("%d hook reference(s) in q8s container units resolve", units)
+		c.Gain = "ExecStartPre/Post hooks can reach the q8s binary"
+		return c
+	}
+	binaries := make([]string, 0, len(missing))
+	for binary := range missing {
+		binaries = append(binaries, binary)
+	}
+	sort.Strings(binaries)
+	var found, fix []string
+	for _, binary := range binaries {
+		names := missing[binary]
+		sort.Strings(names)
+		found = append(found, binary+" (missing; used by "+strings.Join(names, ", ")+")")
+		fix = append(fix, "q8s install")
+	}
+	c.Status = StatusWarn
+	c.Detail = "q8s container units reference a missing hook binary: " + strings.Join(found, "; ")
+	c.Loss = "those units fail at ExecStartPre/Post because the q8s binary is gone"
+	c.Fix = strings.Join(fix, "\n")
+	return c
+}
+
+// hookBinaryFromUnitLine extracts the binary path from the fixed hook lines
+// q8s renders into a container unit's [Service] section.
+func hookBinaryFromUnitLine(line string) (string, bool) {
+	for _, prefix := range []string{"ExecStartPre=", "ExecStartPost="} {
+		value, ok := strings.CutPrefix(line, prefix)
+		if !ok {
+			continue
+		}
+		for _, suffix := range []string{" hook pre", " hook post"} {
+			if binary, ok := strings.CutSuffix(value, suffix); ok && binary != "" {
+				return binary, true
+			}
+		}
+	}
+	return "", false
 }
 
 // checkLegacyNames reports pre-upgrade quadlet/systemd files and q8s-labeled

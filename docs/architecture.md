@@ -51,6 +51,7 @@ internal/
     revocation.go Revoked certificate cache
     requestinfo.go    Request path to RBAC attributes
     workload.go   ServiceAccount credential socket
+    hooks.go      Unit hook socket and host-side pre/post actions
     table.go      Table response rendering for kubectl get
     selector.go   Label selector filtering
     exec.go       kubectl exec WebSocket handler
@@ -74,12 +75,13 @@ hack/
 
   quadlet/
     generator.go  Quadlet file generators (Container, JobContainer, CronContainer, CronTimer, Volume, Network)
+    hooks.go      ExecStartPre/Post hook lines rendered into container units
     validate.go   Input sanitization for generated unit files
 
   systemd/
     manager.go    D-Bus Manager: start/stop/enable/disable/reload units
     watch.go      D-Bus PropertiesChanged subscription: triggers the sync loop
-    activation.go Socket activation (LISTEN_FDS) and default listeners
+    activation.go Socket activation (LISTEN_FDS, API and hook streams) and default listeners
 
   podman/
     podman.go     Thin wrapper around `podman ps --format json`
@@ -374,6 +376,7 @@ user's subordinate uid range.
 
 $XDG_RUNTIME_DIR/q8s/               # runtime (tmpfs)
   api.sock
+  hook.sock                          # unit hook socket, mode 0600
   configmaps/{ns}/{name}/{key}
   secrets/{ns}/{name}/{key}          # mode 0600
   workload/kubeconfig
@@ -393,6 +396,20 @@ restart or upgrade keeps `/run/q8s` in place. Running pods keep their bind
 mounts on the ConfigMap and Secret directories under it; without the setting
 systemd would delete the tree on stop and the next start would create new
 directories, leaving those pods with empty volumes.
+
+## Unit hooks
+
+Every `[Service]` section q8s writes for a container carries
+`ExecStartPre=<q8s> hook pre` and `ExecStartPost=<q8s> hook post`. The helper
+carries no manifest argument: it connects to the hook socket and the server
+identifies the unit from the peer pid's cgroup, refuses a `libpod-` scope (a
+process inside a container) and maps the unit name back to a stored Pod, Job or
+CronJob. `q8s.socket` activates the hook socket as a third stream next to the
+TCP and Unix API streams, so connecting starts q8s when needed; a hand-started
+server creates the socket itself. The first action is creating named-volume
+subPath directories, which used to be per-unit shell text. Adding another
+pre/post action is a server change only, so the rendered unit bytes stay
+stable. See [the unit hooks design](design-unit-hooks.md).
 
 ## Design boundary: translate, don't operate
 

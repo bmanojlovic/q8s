@@ -424,16 +424,6 @@ func mustContainerBytes(t *testing.T, pod *corev1.Pod, configDir string, pvcMap 
 	return out
 }
 
-// namedVolumeSubPathExecStartPre is the exact ExecStartPre= line q8s renders
-// for one (volume, subPath) pair. It creates the volume if missing, reads its
-// mountpoint and mkdirs the directory below it. The rootless case runs the
-// mkdir through podman unshare; MANAGERPID is set only for a user manager.
-func namedVolumeSubPathExecStartPre(volume, subPath string) string {
-	return "ExecStartPre=/bin/sh -c 'podman volume create --ignore " + volume +
-		" && p=$$(podman volume inspect --format \"{{.Mountpoint}}\" " + volume +
-		") && $${MANAGERPID:+podman unshare }mkdir -p \"$$p/" + subPath + "\"'\n"
-}
-
 func TestValidateNamedVolumeSubPath(t *testing.T) {
 	for _, value := range []string{"logs", "nested/logs", "a-b_c.d", "..foo", ".hidden", "a/..b"} {
 		if err := quadlet.ValidateNamedVolumeSubPath(value); err != nil {
@@ -469,7 +459,8 @@ func TestContainerSubPathStandardPVCEnsuresDirectory(t *testing.T) {
 	// The Mount= line names the volume, not the .volume unit, so the unit
 	// depends on the volume service itself.
 	assertContains(t, out, "After=q8s-api.service\nRequires=default_my-pvc-volume.service\nAfter=default_my-pvc-volume.service\n")
-	assertContains(t, out, "[Service]\nRestart=always\nRestartSec=5\n"+namedVolumeSubPathExecStartPre("default_my-pvc", "logs"))
+	assertContains(t, out, "[Service]\nRestart=always\nRestartSec=5\n")
+	assertNotContains(t, out, "ExecStartPre=/bin/sh")
 }
 
 func TestContainerSubPathEmptyDirEnsuresDirectory(t *testing.T) {
@@ -485,10 +476,10 @@ func TestContainerSubPathEmptyDirEnsuresDirectory(t *testing.T) {
 	}}
 	out := mustContainer(t, pod, "")
 	assertContains(t, out, "Mount=type=volume,source=q8s_default_app_scratch,destination=/scratch,subpath=logs\n")
-	// An emptyDir has no .volume unit, so there is no service to depend on,
-	// and the ExecStartPre= creates the volume itself.
+	// An emptyDir has no .volume unit, so there is no service to depend on.
 	assertNotContains(t, out, "Requires=q8s_default_app_scratch-volume.service")
-	assertContains(t, out, "[Service]\nRestart=always\nRestartSec=5\n"+namedVolumeSubPathExecStartPre("q8s_default_app_scratch", "logs"))
+	assertContains(t, out, "[Service]\nRestart=always\nRestartSec=5\n")
+	assertNotContains(t, out, "ExecStartPre=/bin/sh")
 }
 
 func TestContainerSubPathSameVolumeTwoSubPaths(t *testing.T) {
@@ -512,17 +503,13 @@ func TestContainerSubPathSameVolumeTwoSubPaths(t *testing.T) {
 	out := string(mustContainerBytes(t, pod, "", map[string]*corev1.PersistentVolumeClaim{"my-pvc": pvc}))
 	assertContains(t, out, "Mount=type=volume,source=default_my-pvc,destination=/logs,subpath=tmp,z\n")
 	assertContains(t, out, "Mount=type=volume,source=default_my-pvc,destination=/more-logs,subpath=logs,z\n")
-	// One dependency pair, and the ExecStartPre= lines sorted by volume and
-	// subPath, so rendering is deterministic.
+	// One dependency pair; the duplicate volume/subPath adds no second
+	// dependency. Hook lines are not rendered unless q8s serve sets the binary.
 	deps := "Requires=default_my-pvc-volume.service\nAfter=default_my-pvc-volume.service\n"
 	if got := strings.Count(out, deps); got != 1 {
 		t.Errorf("expected one volume dependency, got %d\n%s", got, out)
 	}
-	block := namedVolumeSubPathExecStartPre("default_my-pvc", "logs") + namedVolumeSubPathExecStartPre("default_my-pvc", "tmp")
-	assertContains(t, out, block)
-	if got := strings.Count(out, "ExecStartPre="); got != 2 {
-		t.Errorf("expected two ExecStartPre= lines, got %d\n%s", got, out)
-	}
+	assertNotContains(t, out, "ExecStartPre=")
 }
 
 func TestJobAndCronContainerSubPathEnsuresDirectory(t *testing.T) {
@@ -552,7 +539,8 @@ func TestJobAndCronContainerSubPathEnsuresDirectory(t *testing.T) {
 		t.Fatalf("JobContainer: %v", err)
 	}
 	assertContains(t, string(out), "[Unit]\nDescription=Job default/batch\nWants=q8s-api.service\nAfter=q8s-api.service\nRequires=default_my-pvc-volume.service\nAfter=default_my-pvc-volume.service\n")
-	assertContains(t, string(out), "[Service]\nRestart=no\nRemainAfterExit=yes\n"+namedVolumeSubPathExecStartPre("default_my-pvc", "logs"))
+	assertContains(t, string(out), "[Service]\nRestart=no\nRemainAfterExit=yes\n")
+	assertNotContains(t, string(out), "ExecStartPre=/bin/sh")
 
 	cj := &batchv1.CronJob{
 		ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: "default"},
@@ -566,7 +554,8 @@ func TestJobAndCronContainerSubPathEnsuresDirectory(t *testing.T) {
 		t.Fatalf("CronContainer: %v", err)
 	}
 	assertContains(t, string(out), "[Unit]\nDescription=CronJob default/nightly\nWants=q8s-api.service\nAfter=q8s-api.service\nRequires=default_my-pvc-volume.service\nAfter=default_my-pvc-volume.service\n")
-	assertContains(t, string(out), "[Service]\nRestart=no\n"+namedVolumeSubPathExecStartPre("default_my-pvc", "logs"))
+	assertContains(t, string(out), "[Service]\nRestart=no\n")
+	assertNotContains(t, string(out), "ExecStartPre=/bin/sh")
 }
 
 func TestPodUnitsSubPathNamedVolumeInitAndNativeSidecar(t *testing.T) {
@@ -620,7 +609,7 @@ func TestPodUnitsSubPathNamedVolumeInitAndNativeSidecar(t *testing.T) {
 		content := string(files[tc.file])
 		assertContains(t, content, "Requires=default_my-pvc-volume.service\nAfter=default_my-pvc-volume.service\n")
 		assertContains(t, content, tc.want)
-		assertContains(t, content, namedVolumeSubPathExecStartPre("default_my-pvc", tc.subPath))
+		assertNotContains(t, content, "ExecStartPre=/bin/sh")
 	}
 }
 
@@ -739,7 +728,7 @@ func TestJobAndCronJobUnitsSubPathNamedVolume(t *testing.T) {
 			text := string(content)
 			assertContains(t, text, "Mount=type=volume,source=default_my-pvc,destination=")
 			assertContains(t, text, "Requires=default_my-pvc-volume.service\nAfter=default_my-pvc-volume.service\n")
-			assertContains(t, text, namedVolumeSubPathExecStartPre("default_my-pvc", "logs"))
+			assertNotContains(t, text, "ExecStartPre=/bin/sh")
 		}
 		if containers != 3 {
 			t.Errorf("%s: expected three member container files, got %d (%s)", kind, containers, keys(files))

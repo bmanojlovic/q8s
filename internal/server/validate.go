@@ -243,9 +243,8 @@ func validateVolumeMountSubPaths(spec *corev1.PodSpec) error {
 					return fmt.Errorf("%s.subPath: Invalid value: %q: %v", field, vm.SubPath, err)
 				}
 				// A PVC or emptyDir is a named Podman volume, and its
-				// subPath becomes part of an ExecStartPre= shell command
-				// that creates the directory, so it follows the narrower
-				// Kubernetes-style name rule.
+				// subPath becomes a directory the pre hook creates, so it
+				// follows the narrower Kubernetes-style name rule.
 				if vol, ok := volumes[vm.Name]; ok && (vol.PersistentVolumeClaim != nil || vol.EmptyDir != nil) {
 					if err := quadlet.ValidateNamedVolumeSubPath(vm.SubPath); err != nil {
 						return fmt.Errorf("%s.subPath: Invalid value: %q: %v", field, vm.SubPath, err)

@@ -313,13 +313,13 @@ control characters or `"`, and no `:` or `,`. Invalid values are rejected
 with 422. `subPathExpr` is not implemented and is also rejected with 422
 instead of being ignored.
 
-On a `persistentVolumeClaim` or `emptyDir` mount the subPath is also written
-into an `ExecStartPre=` shell command (see below), so it must match
-`^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`. A space, quote, `$`, `%`, backtick or
-another shell metacharacter is rejected with 422 there, as Kubernetes does
-for a subPath that is not a valid path element. A `configMap`, `secret` or
-`hostPath` subPath keeps the wider rule above, because it only becomes part of
-a `Volume=` source path.
+On a `persistentVolumeClaim` or `emptyDir` mount the subPath also names a
+directory q8s creates inside the named volume before the container starts (see
+below), so it must match `^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`. A space,
+quote, `$`, `%`, backtick or another shell metacharacter is rejected with 422
+there, as Kubernetes does for a subPath that is not a valid path element. A
+`configMap`, `secret` or `hostPath` subPath keeps the wider rule above, because
+it only becomes part of a `Volume=` source path.
 
 For a `configMap` or `secret` volume the source is `<projected directory>/<subPath>`
 and the line is a read-only bind mount, for example:
@@ -367,22 +367,25 @@ and carries the name and labels of that unit before the container starts.
 An `emptyDir` has no `.volume` file and gets no such dependency.
 
 Kubernetes has the kubelet create a missing subPath directory inside the
-volume before the container starts; podman does not. Every named-volume
-subPath mount therefore adds one `ExecStartPre=` to the container unit's
-`[Service]` section. There is one line per distinct (volume, subPath) pair in
-that unit, sorted so the rendered unit is deterministic:
+volume before the container starts; podman does not. q8s does it in the unit's
+pre hook. Every container unit q8s renders carries two fixed lines in its
+`[Service]` section:
 
 ```ini
-ExecStartPre=/bin/sh -c 'podman volume create --ignore <volume> && p=$$(podman volume inspect --format "{{.Mountpoint}}" <volume>) && $${MANAGERPID:+podman unshare }mkdir -p "$$p/<subPath>"'
+ExecStartPre=/path/to/q8s hook pre
+ExecStartPost=/path/to/q8s hook post
 ```
 
-The `podman volume create --ignore` keeps the line safe when the volume does
-not exist yet (the normal case for an `emptyDir`; a PVC is already created by
-the volume service it depends on). `MANAGERPID` is set only for a user-manager
-service, so a rootless host runs `podman unshare mkdir -p`, which can write
-the volume's `_data` directory even when it is owned by a mapped uid, while a
-rootful host runs `mkdir -p` directly. A unit whose mounts have no subPath
-renders byte for byte as before.
+The lines contain no value from the manifest. The helper connects to the local
+hook socket, the server identifies the unit from the caller's cgroup, and only
+then computes and creates the missing directories: one per distinct (volume,
+subPath) pair of that unit's container, with `podman volume create --ignore`,
+`podman volume inspect` for the mountpoint and `mkdir -p` there. A rootless
+host runs the mkdir through `podman unshare`, so it can write a volume `_data`
+directory owned by a mapped uid. The action is required: if it fails, the unit
+start fails and systemd retries it. No subPath value reaches a shell. See
+[the unit hooks design](design-unit-hooks.md) for the protocol, the socket
+and the failure semantics.
 
 `kubectl debug node/<node> --image=busybox -it` creates this shape for an
 administrator, with `/` mounted at `/host` and `hostPID`, `hostNetwork`,
