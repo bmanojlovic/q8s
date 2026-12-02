@@ -101,7 +101,38 @@ func (s *Server) embeddedCRDItems(w http.ResponseWriter) ([]map[string]interface
 		s.respondStatus(w, http.StatusInternalServerError, "InternalError", "embedded CRD list: %s", err.Error())
 		return nil, false
 	}
-	return doc.Items, true
+	return withEmbeddedCRDStatus(doc.Items), true
+}
+
+// withEmbeddedCRDStatus gives the built-in CRDs the status a kube-apiserver
+// reports for a served CRD: Established and NamesAccepted, the accepted names
+// and the stored versions. kubectl wait --for condition=established crd
+// --all waited forever on them without it.
+func withEmbeddedCRDStatus(items []map[string]interface{}) []map[string]interface{} {
+	for _, item := range items {
+		spec, _ := item["spec"].(map[string]interface{})
+		names, _ := spec["names"].(map[string]interface{})
+		var stored []interface{}
+		if versions, ok := spec["versions"].([]interface{}); ok {
+			for _, v := range versions {
+				if vm, ok := v.(map[string]interface{}); ok && vm["storage"] == true {
+					stored = append(stored, vm["name"])
+				}
+			}
+		}
+		cond := func(t, reason, msg string) map[string]interface{} {
+			return map[string]interface{}{"type": t, "status": "True", "reason": reason, "message": msg}
+		}
+		item["status"] = map[string]interface{}{
+			"acceptedNames":  names,
+			"storedVersions": stored,
+			"conditions": []interface{}{
+				cond("NamesAccepted", "NoConflicts", "no conflicts found"),
+				cond("Established", "InitialNamesAccepted", "the initial names have been accepted"),
+			},
+		}
+	}
+	return items
 }
 
 func (s *Server) listCRDs(w http.ResponseWriter, r *http.Request) {
@@ -320,7 +351,7 @@ func (s *Server) embeddedCRDItemsNoWrite() ([]map[string]interface{}, bool) {
 	if err := json.Unmarshal(crdsJSON, &doc); err != nil {
 		return nil, false
 	}
-	return doc.Items, true
+	return withEmbeddedCRDStatus(doc.Items), true
 }
 
 func (s *Server) serveCRDWatch(w http.ResponseWriter, r *http.Request) {
