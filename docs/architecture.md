@@ -233,6 +233,17 @@ without stopping its replica pods. `Foreground` is accepted and treated as
   for at most 60 seconds and invalidated when a namespace network is created
   or deleted. See [Nodes](resources.md#nodes).
 
+The node also has a watch endpoint. Its object gets a resourceVersion derived
+from a hash of the object content mapped to a monotonic counter, so unchanged
+reads keep the same version. A watch with `resourceVersion=0` or
+`sendInitialEvents=true` emits `ADDED` first, and `sendInitialEvents` finishes
+with the `k8s.io/initial-events-end` bookmark. While a watch is open the node
+is rebuilt at a short interval (and whenever the store changes), and a content
+change is sent as `MODIFIED`. Bookmarks are sent periodically when
+`allowWatchBookmarks=true`, `timeoutSeconds` is honored, `fieldSelector`
+filters on `metadata.name`, and Table watches serve `kubectl get nodes -w`.
+No polling runs when no node watch is open.
+
 ## Version endpoint
 
 `/version` derives the Kubernetes API version from the `k8s.io/apimachinery` module version embedded in the binary via `runtime/debug.ReadBuildInfo()`. Go version, compiler, and platform come from `runtime.*`. The version is suffixed with `+q8s`.

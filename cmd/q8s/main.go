@@ -1586,6 +1586,11 @@ func initContainerStates(pod *corev1.Pod, infos []podman.ContainerInfo, unitStat
 		}
 		states[c.Name] = plainInitContainerState(unit)
 	}
+	// A running app container also proves the plain init containers finished,
+	// so the fallback is applied here as well: initContainerStates is the
+	// single place that derives these observations.
+	_, appStates := podmanContainerStates(pod, infos)
+	initStatesCompletedByApp(pod, appStates, states)
 	return states
 }
 
@@ -1735,12 +1740,63 @@ func appContainerStatesFromUnits(pod *corev1.Pod, unitState func(string) (*syste
 	}
 }
 
+// initStatesCompletedByApp fills in a plain init container whose systemd unit
+// says nothing about the current pod. Quadlet runs a plain init container as a
+// Type=oneshot unit with RemainAfterExit=yes, so a completed run normally
+// reads back as active. After a pod is recreated under the same name the unit
+// may still carry the run of the pod it replaced, whose start timestamp is
+// older than the new pod (previousContainer discards it), or systemd may have
+// unloaded the unit entirely. No app container can start before every plain
+// init container finished, so an app container that is running for this pod
+// proves the init container completed even when its unit no longer says so.
+// This is the Pod equivalent of the Job journal fallback.
+func initStatesCompletedByApp(pod *corev1.Pod, appStates map[string]store.ContainerSyncState, initStates map[string]store.ContainerSyncState) {
+	created := pod.CreationTimestamp.Time.Truncate(time.Second)
+	var appStart time.Time
+	for _, c := range pod.Spec.Containers {
+		obs := appStates[c.Name]
+		if obs.Phase != corev1.PodRunning || obs.StartedAt.IsZero() || obs.StartedAt.Before(created) {
+			// A container that is not running, or whose run belongs to the
+			// pod this one replaced, says nothing about this pod's init
+			// containers.
+			continue
+		}
+		if appStart.IsZero() || obs.StartedAt.Before(appStart) {
+			appStart = obs.StartedAt
+		}
+	}
+	if appStart.IsZero() {
+		return
+	}
+	for _, c := range pod.Spec.InitContainers {
+		if quadlet.IsNativeSidecar(c) {
+			// A native sidecar runs for the pod's lifetime; its own
+			// observation stays authoritative.
+			continue
+		}
+		obs := initStates[c.Name]
+		if obs.Seen && (obs.StartedAt.IsZero() || !obs.StartedAt.Before(created)) {
+			continue
+		}
+		initStates[c.Name] = store.ContainerSyncState{
+			Phase:     corev1.PodSucceeded,
+			Seen:      true,
+			StartedAt: appStart,
+			ExitedAt:  appStart,
+		}
+	}
+}
+
 // podShapeStates combines the app container observation with init progress.
 // The pod stays Pending while any init container has not finished, and a
 // failed plain init container makes the pod Failed only when restartPolicy
 // Never means systemd will not retry it.
 func podShapeStates(pod *corev1.Pod, infos []podman.ContainerInfo, initStates map[string]store.ContainerSyncState) (corev1.PodPhase, map[string]store.ContainerSyncState) {
 	phase, states := podmanContainerStates(pod, infos)
+	if initStates == nil {
+		initStates = make(map[string]store.ContainerSyncState, len(pod.Spec.InitContainers))
+	}
+	initStatesCompletedByApp(pod, states, initStates)
 	complete, failed := initProgress(pod, initStates)
 	if complete {
 		return phase, states

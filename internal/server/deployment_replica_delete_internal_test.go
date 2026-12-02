@@ -96,6 +96,43 @@ func TestAPIDeleteDeploymentReplicaRecreatesItWithFreshEmptyDir(t *testing.T) {
 	}
 }
 
+func TestAPIDeleteDeploymentReplicaRestartsInitContainers(t *testing.T) {
+	st, srv := newReplicaTestServer(t)
+	one := int32(1)
+	created, err := st.CreateDeployment(&appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &one,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				InitContainers: []corev1.Container{{Name: "prepare", Image: "busybox:1.36"}},
+				Containers:     []corev1.Container{{Name: "app", Image: "demo-app:1"}},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateDeployment: %v", err)
+	}
+	srv.generateDeploymentQuadlets(created)
+	recordPodmanCommand(t)
+
+	var restarts []string
+	srv.restartUnitHook = func(name string) { restarts = append(restarts, name) }
+
+	rec := deletePodViaAPI(t, srv, "web-0")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	// A recreate must restart the units, not only start them: the deleted
+	// pod's plain init container unit is Type=oneshot with RemainAfterExit,
+	// so a start while it is still active is a no-op and the new pod would
+	// not run its init container again.
+	for _, want := range []string{"default_web-0_prepare.service", "default_web-0_app.service"} {
+		if !hasCall(restarts, want) {
+			t.Errorf("recreated replica did not restart %s, restarts %v", want, restarts)
+		}
+	}
+}
+
 func TestCollectionDeleteRecreatesEveryDeploymentReplica(t *testing.T) {
 	st, srv := newReplicaTestServer(t)
 	created, err := st.CreateDeployment(replicaDeployment("web", 2, "cache"))

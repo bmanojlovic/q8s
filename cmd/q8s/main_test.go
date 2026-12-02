@@ -672,6 +672,145 @@ func TestInitContainerStatesPlainFromUnits(t *testing.T) {
 	}
 }
 
+// syncPodShapeStatus runs one reconcile pass worth of status derivation for a
+// Podman pod and stores the result, the way reconcileOnce does.
+func syncPodShapeStatus(t *testing.T, st *store.Store, name string, infos []podman.ContainerInfo, unitState func(string) (*systemd.UnitState, error)) {
+	t.Helper()
+	pod, err := st.GetPod("default", name)
+	if err != nil {
+		t.Fatalf("GetPod %s: %v", name, err)
+	}
+	appInfos := nonEphemeralContainers(infos)
+	initStates := initContainerStates(pod, appInfos, unitState)
+	phase, states := podShapeStates(pod, appInfos, initStates)
+	st.UpdatePodContainerPhases(pod.Namespace, pod.Name, phase, states, initStates)
+}
+
+func assertRecreatedPodInitStatus(t *testing.T, st *store.Store, name string) {
+	t.Helper()
+	pod, err := st.GetPod("default", name)
+	if err != nil {
+		t.Fatalf("GetPod %s: %v", name, err)
+	}
+	if pod.Status.Phase != corev1.PodRunning {
+		t.Errorf("phase = %q, want Running", pod.Status.Phase)
+	}
+	if len(pod.Status.InitContainerStatuses) != 1 {
+		t.Fatalf("initContainerStatuses = %+v, want one entry", pod.Status.InitContainerStatuses)
+	}
+	init := pod.Status.InitContainerStatuses[0]
+	if init.State.Terminated == nil {
+		t.Fatalf("init state = %+v, want terminated", init.State)
+	} else if init.State.Terminated.ExitCode != 0 || init.State.Terminated.Reason != "Completed" {
+		t.Errorf("init terminated = %+v, want exit 0 Completed", *init.State.Terminated)
+	}
+	if init.Started == nil || !*init.Started {
+		t.Errorf("init Started = %v, want true", init.Started)
+	}
+	if !init.Ready {
+		t.Errorf("init Ready = false, want true")
+	}
+	if len(pod.Status.ContainerStatuses) != 1 {
+		t.Fatalf("containerStatuses = %+v, want one entry", pod.Status.ContainerStatuses)
+	}
+	app := pod.Status.ContainerStatuses[0]
+	if app.State.Running == nil {
+		t.Errorf("app state = %+v, want running", app.State)
+	}
+	if !app.Ready {
+		t.Errorf("app Ready = false, want true")
+	}
+	if !store.PodReady(pod) {
+		t.Errorf("pod Ready = false, want true; conditions %+v", pod.Status.Conditions)
+	}
+}
+
+// TestRecreatedPodReportsInitCompleted is the tic-e7ca regression: after a
+// Deployment pod is deleted and recreated under the same name, the init
+// container unit may still carry its previous run or have been unloaded by
+// systemd. The app container of the recreated pod running proves the init
+// container finished, so kubectl must not keep showing Init:0/1.
+func TestRecreatedPodReportsInitCompleted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		unit *systemd.UnitState
+	}{
+		{
+			// The start of the recreated pod found the init unit still
+			// active from the pod it replaced; systemd did not run it again.
+			name: "stale run from the deleted pod",
+		},
+		{
+			// systemd garbage-collected the finished oneshot unit before a
+			// sync saw it: inactive with no timestamps.
+			name: "unit unloaded",
+			unit: &systemd.UnitState{Active: "inactive", Sub: "dead"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := store.New()
+			first := time.Unix(1700000000, 0).UTC()
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "demo-app-0", Namespace: "default",
+					CreationTimestamp: metav1.NewTime(first),
+				},
+				Spec: corev1.PodSpec{
+					RestartPolicy:  corev1.RestartPolicyAlways,
+					InitContainers: []corev1.Container{{Name: "prepare", Image: "busybox:1.36"}},
+					Containers:     []corev1.Container{{Name: "app", Image: "demo-app:1"}},
+				},
+			}
+			if _, err := st.CreatePod(pod); err != nil {
+				t.Fatalf("CreatePod: %v", err)
+			}
+			appInfos := func(start time.Time) []podman.ContainerInfo {
+				return []podman.ContainerInfo{{
+					State:     "running",
+					Status:    "Up 1 minute",
+					StartedAt: start.Unix(),
+					Labels:    map[string]string{"io.kubernetes.container.name": "app"},
+				}}
+			}
+			units := fakeUnitStates(map[string]*systemd.UnitState{
+				"default_demo-app-0_prepare.service": {
+					Active: "active", Sub: "exited", Result: "success",
+					MainStart: first.Add(5 * time.Second), MainExit: first.Add(6 * time.Second),
+				},
+			})
+			syncPodShapeStatus(t, st, pod.Name, appInfos(first.Add(7*time.Second)), units)
+			assertRecreatedPodInitStatus(t, st, pod.Name)
+
+			// kubectl delete pod: the replica is recreated under the same
+			// name with a new UID and creation timestamp.
+			if err := st.DeletePod("default", pod.Name); err != nil {
+				t.Fatalf("DeletePod: %v", err)
+			}
+			second := first.Add(time.Hour)
+			recreated := pod.DeepCopy()
+			recreated.UID = ""
+			recreated.CreationTimestamp = metav1.NewTime(second)
+			recreated.Status = corev1.PodStatus{}
+			if _, err := st.CreatePod(recreated); err != nil {
+				t.Fatalf("CreatePod recreated: %v", err)
+			}
+
+			stale := tc.unit
+			if stale == nil {
+				stale = &systemd.UnitState{
+					Active: "active", Sub: "exited", Result: "success",
+					MainStart: first.Add(5 * time.Second), MainExit: first.Add(6 * time.Second),
+				}
+			}
+			units = fakeUnitStates(map[string]*systemd.UnitState{
+				"default_demo-app-0_prepare.service": stale,
+			})
+			syncPodShapeStatus(t, st, pod.Name, appInfos(second.Add(10*time.Second)), units)
+			assertRecreatedPodInitStatus(t, st, pod.Name)
+		})
+	}
+}
+
 func TestInitContainerStatesFailedUnitCarriesExitCode(t *testing.T) {
 	pod := initStatusPod()
 	states := fakeUnitStates(map[string]*systemd.UnitState{

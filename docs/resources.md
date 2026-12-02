@@ -8,7 +8,7 @@ A Pod or Deployment pod template may set `spec.initContainers`. They run one at 
 
 An init container with `restartPolicy: Always` is a native sidecar. It starts in spec order like an init container, but it keeps running for the pod's lifetime and is restarted when it exits, so the next init container or the app containers start as soon as it has started. Later units order after it with `Wants=`/`After=`, not `Requires=`: systemd restarts the dependents of a `Requires=` unit together with it, while in Kubernetes a sidecar restart leaves the app containers running. Kubernetes accepts only `Always` as a container-level restartPolicy; any other value is rejected with 422. Probes are allowed on a native sidecar and rejected on a plain init container.
 
-`status.initContainerStatuses` lists every init container in spec order. `kubectl get pods` shows `Init:N/M` while init containers run, and `Init:Error` or `Init:CrashLoopBackOff` when one fails; the READY count covers app containers only. Restarting an app container does not rerun init containers, but a rollout, a recreated pod or a host reboot does.
+`status.initContainerStatuses` lists every init container in spec order. `kubectl get pods` shows `Init:N/M` while init containers run, and `Init:Error` or `Init:CrashLoopBackOff` when one fails; the READY count covers app containers only. Restarting an app container does not rerun init containers, but a rollout, a recreated pod or a host reboot does. A recreated Deployment replica restarts its units instead of issuing a plain start, because the deleted pod's plain init unit is a `Type=oneshot` service with `RemainAfterExit=yes` that may still be active, and starting an already active oneshot unit is a no-op. When systemd has already unloaded that unit, or still reports the run of the pod it replaced, a running app container proves the init container completed: `initContainerStatuses` reports it as `Terminated` with reason `Completed` and the pod becomes `Running`, `Initialized` and Ready, as in Kubernetes.
 
 A Job or CronJob with `spec.initContainers` (or `spec.jobTemplate.spec.template.spec.initContainers`) also renders as a Podman pod. The pod has its own generated name, `<ns>_<job>__jobpod` or `<ns>_<cronjob>__cronpod`, so it can never collide with a Pod or Deployment instance. The init containers use the same `<ns>_<job>__jobpod_<container>` units and the same ordering as a Pod. The app container keeps exactly the unit file, service and container name it had without init containers, so the CronJob timer, the run history in the journal and the log selection do not change. Starting that app unit brings up the pod and its init containers.
 
@@ -24,7 +24,7 @@ workload in any namespace already generates that name. See
 
 | Resource | kubectl verbs | Notes |
 |---|---|---|
-| `nodes` | get, list | Synthetic single node with real machine stats and the pod network CIDR |
+| `nodes` | get, list, watch | Synthetic single node with real machine stats and the pod network CIDR |
 | `namespaces` | get, list, create, patch, delete | Creates a `q8s-{ns}.network` Podman network; delete stops `q8s-{ns}-network.service`, removes the `.network` Quadlet and runs `podman network rm q8s-{ns}`; patch updates labels and annotations |
 | `pods` | get, list, create, patch, delete | Writes a `.container` Quadlet, or `.container` units plus a `.pod` unit for a multi-container pod; patch rewrites and restarts; also lists derived CronJob runs |
 | `services` | get, list, create, patch, delete | Selector + port map: DNS aliases (NetworkAlias) and ingress backend resolution; never binds a host port |
@@ -56,6 +56,24 @@ namespace networks:
 The result is cached and refreshed when a namespace network is created or
 deleted, and at most every 60 seconds otherwise, so a node GET does not run
 `podman network inspect` for every namespace.
+
+Node watches follow the same protocol as the other built-in kinds. A watch
+with `resourceVersion=0` or `sendInitialEvents=true` starts with an `ADDED`
+event for the node, and `sendInitialEvents` ends with the `BOOKMARK` carrying
+the `k8s.io/initial-events-end` annotation. While a watch is open the node is
+rebuilt at a short interval, so a change to its conditions, addresses,
+capacity or allocatable resources, pod CIDRs or labels arrives as `MODIFIED`.
+With no watcher there is no polling. `allowWatchBookmarks=true` adds periodic
+`BOOKMARK` events, `timeoutSeconds` closes the stream, and `fieldSelector`
+matches `metadata.name`. A watch on `/api/v1/nodes/<name>?watch=true` is the
+same stream restricted to that node, and `kubectl get nodes -w` uses Table
+watch events.
+
+The node's `resourceVersion` advances only when the object content changes.
+Repeated reads of an unchanged node return the same version, so a client can
+resume a watch from the version returned by its list call. The condition
+`lastHeartbeatTime` is the host boot time rather than the request time, so a
+read does not change the object by itself.
 
 A ServiceAccount is only an identity: q8s stores no token Secret for it and
 runs no token controller. See
@@ -398,7 +416,9 @@ because the existing redeploy path restarts the unit in place rather than
 stopping it and starting a new pod. Deleting a single Deployment replica pod
 through the API also recreates that replica in the same request when the
 Deployment still exists and its index is below `spec.replicas`; there is no
-controller that would do it later. A volume that stays behind is reported by
+controller that would do it later. The recreated pod restarts its units, so it
+runs its init containers again instead of inheriting the deleted pod's
+finished oneshot units. A volume that stays behind is reported by
 `q8s doctor`, which prints the `podman volume rm` command to clean it up.
 
 Only `metadata.labels` values that satisfy the Kubernetes label rule are

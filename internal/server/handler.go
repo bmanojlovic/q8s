@@ -623,7 +623,7 @@ func (s *Server) deployPodFiles(dir, ns, podName string, files map[string][]byte
 // is set when removeStaleOwnedUnits already reloaded after removing files.
 func (s *Server) reloadAndRun(units []string, restart, skipReload, force bool, changed map[string]bool) {
 	mgr := s.config.Manager
-	if mgr == nil && s.startUnitHook == nil {
+	if mgr == nil && s.startUnitHook == nil && s.restartUnitHook == nil {
 		return
 	}
 	if !skipReload && mgr != nil {
@@ -647,6 +647,9 @@ func (s *Server) reloadAndRun(units []string, restart, skipReload, force bool, c
 			base := strings.TrimSuffix(unit, ".service")
 			if !force && !podChanged && !changed[base+".container"] {
 				continue
+			}
+			if s.restartUnitHook != nil {
+				s.restartUnitHook(unit)
 			}
 			if mgr == nil {
 				s.startUnit(unit)
@@ -7191,7 +7194,13 @@ func (s *Server) recreateDeploymentReplica(pod *corev1.Pod) {
 	if index >= deploymentReplicas(dep) {
 		return
 	}
-	s.deployDeploymentInstance(dep, index, false)
+	// Restart, not start: the deleted pod's plain init container units are
+	// Type=oneshot with RemainAfterExit=yes and may still be active when the
+	// replica is recreated. Starting an already active oneshot unit is a
+	// no-op, so the recreated pod would keep the previous pod's init run (and
+	// skip the init work) until the next full restart. A recreated pod reruns
+	// its init containers, as in Kubernetes.
+	s.redeployDeploymentInstanceQuadlet(dep, index)
 	s.regenerateIngressConfigs(dep.Namespace)
 }
 

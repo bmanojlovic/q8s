@@ -68,7 +68,7 @@ func (s *Server) handleAPIV1(w http.ResponseWriter, r *http.Request) {
 		},
 		GroupVersion: "v1",
 		APIResources: []metav1.APIResource{
-			{Name: "nodes", SingularName: "node", Namespaced: false, Kind: "Node", Verbs: []string{"get", "list"}, ShortNames: []string{"no"}},
+			{Name: "nodes", SingularName: "node", Namespaced: false, Kind: "Node", Verbs: []string{"get", "list", "watch"}, ShortNames: []string{"no"}},
 			{Name: "pods", SingularName: "pod", Namespaced: true, Kind: "Pod", Verbs: verbList(), ShortNames: []string{"po"}, Categories: []string{"all"}},
 			{Name: "services", SingularName: "service", Namespaced: true, Kind: "Service", Verbs: verbList(), ShortNames: []string{"svc"}, Categories: []string{"all"}},
 			{Name: "namespaces", SingularName: "namespace", Namespaced: false, Kind: "Namespace", Verbs: verbList(), ShortNames: []string{"ns"}},
@@ -458,240 +458,6 @@ func (s *Server) handleOpenAPIv3(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-// handleNodes returns a NodeList with a single synthetic node representing the
-// local machine. Hostname, OS, architecture, and kernel version are read from
-// the system at request time; kubelet version mirrors the API server version.
-func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	hostname, _ := os.Hostname()
-	var uts unix.Utsname
-	_ = unix.Uname(&uts)
-
-	kernelVersion := unix.ByteSliceToString(uts.Release[:])
-	osImage := getOSImage()
-	machineArch := unix.ByteSliceToString(uts.Machine[:])
-	architecture := runtime.GOARCH
-
-	vInfo := getVersionInfo()
-	kubeletVersion := vInfo.GitVersion
-	containerRuntime := "podman://" + getPodmanVersion()
-	now := time.Now().UTC()
-	bootTime := getBootTime()
-	internalIP := getInternalIP()
-
-	if isTableRequest(r) {
-		t := newTable("1", nodeColumns)
-		t.Rows = append(t.Rows, tableRow{
-			Cells: []interface{}{
-				hostname,         // Name
-				"Ready",          // Status
-				"<none>",         // Roles
-				age(bootTime),    // Age
-				kubeletVersion,   // Version
-				internalIP,       // Internal-IP
-				"<none>",         // External-IP
-				osImage,          // OS-Image
-				kernelVersion,    // Kernel-Version
-				containerRuntime, // Container-Runtime
-			},
-			Object: partialMeta{
-				Kind:       "Node",
-				APIVersion: "v1",
-				Metadata: metav1.ObjectMeta{
-					Name:              hostname,
-					CreationTimestamp: metav1.NewTime(bootTime),
-					Labels: map[string]string{
-						"kubernetes.io/hostname":           hostname,
-						"kubernetes.io/os":                 runtime.GOOS,
-						"kubernetes.io/arch":               architecture,
-						"node.kubernetes.io/instance-type": "q8s",
-					},
-				},
-			},
-		})
-		encodeTable(w, t)
-		return
-	}
-
-	node := map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Node",
-		"metadata": map[string]interface{}{
-			"name":              hostname,
-			"uid":               "q8s-node-" + hostname,
-			"creationTimestamp": bootTime.Format(time.RFC3339),
-			"labels": map[string]string{
-				"kubernetes.io/hostname":           hostname,
-				"kubernetes.io/os":                 runtime.GOOS,
-				"kubernetes.io/arch":               architecture,
-				"node.kubernetes.io/instance-type": "q8s",
-			},
-		},
-		"spec": s.nodeSpec(),
-		"status": map[string]interface{}{
-			"conditions": []map[string]interface{}{
-				{
-					"type":               "Ready",
-					"status":             "True",
-					"lastHeartbeatTime":  now.Format(time.RFC3339),
-					"lastTransitionTime": bootTime.Format(time.RFC3339),
-					"reason":             "KubeletReady",
-					"message":            "q8s node is always ready",
-				},
-				{
-					"type":               "MemoryPressure",
-					"status":             "False",
-					"lastHeartbeatTime":  now.Format(time.RFC3339),
-					"lastTransitionTime": bootTime.Format(time.RFC3339),
-					"reason":             "KubeletHasSufficientMemory",
-					"message":            "q8s has sufficient memory available",
-				},
-				s.diskPressureCondition(now, bootTime),
-				{
-					"type":               "PIDPressure",
-					"status":             "False",
-					"lastHeartbeatTime":  now.Format(time.RFC3339),
-					"lastTransitionTime": bootTime.Format(time.RFC3339),
-					"reason":             "KubeletHasSufficientPID",
-					"message":            "q8s has sufficient PID available",
-				},
-			},
-			"addresses": []map[string]string{
-				{"type": "Hostname", "address": hostname},
-				{"type": "InternalIP", "address": internalIP},
-			},
-			"nodeInfo": map[string]string{
-				"machineID":               getMachineID(),
-				"systemUUID":              getMachineID(),
-				"bootID":                  getBootID(),
-				"kernelVersion":           kernelVersion,
-				"osImage":                 osImage,
-				"containerRuntimeVersion": containerRuntime,
-				"kubeletVersion":          kubeletVersion,
-				"kubeProxyVersion":        kubeletVersion,
-				"operatingSystem":         runtime.GOOS,
-				"architecture":            machineArch,
-			},
-			"capacity": map[string]string{
-				"cpu":               fmt.Sprintf("%d", runtime.NumCPU()),
-				"memory":            getMemoryCapacity(),
-				"ephemeral-storage": getEphemeralStorage(),
-				"pods":              "110",
-			},
-			"allocatable": map[string]string{
-				"cpu":               fmt.Sprintf("%d", runtime.NumCPU()),
-				"memory":            getMemoryCapacity(),
-				"ephemeral-storage": getEphemeralStorageAvailable(),
-				"pods":              "110",
-			},
-		},
-	}
-
-	nodeList := map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "NodeList",
-		"metadata":   map[string]interface{}{"resourceVersion": "1"},
-		"items":      []interface{}{node},
-	}
-
-	data, _ := json.Marshal(nodeList)
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
-}
-
-// handleNodeGet handles GET /api/v1/nodes/{name} — returns the single synthetic
-// node if the name matches the hostname, 404 otherwise.
-func (s *Server) handleNodeGet(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	name := strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
-	name = strings.TrimSuffix(name, "/")
-
-	hostname, _ := os.Hostname()
-	if name != hostname {
-		http.Error(w, fmt.Sprintf(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"nodes %q not found","reason":"NotFound","code":404}`, name), http.StatusNotFound)
-		return
-	}
-
-	// Reuse handleNodes logic but return a single Node instead of NodeList
-	var uts unix.Utsname
-	_ = unix.Uname(&uts)
-
-	kernelVersion := unix.ByteSliceToString(uts.Release[:])
-	osImage := getOSImage()
-	machineArch := unix.ByteSliceToString(uts.Machine[:])
-
-	vInfo := getVersionInfo()
-	kubeletVersion := vInfo.GitVersion
-	containerRuntime := "podman://" + getPodmanVersion()
-	now := time.Now().UTC()
-	bootTime := getBootTime()
-	internalIP := getInternalIP()
-
-	node := map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Node",
-		"metadata": map[string]interface{}{
-			"name":              hostname,
-			"uid":               "q8s-node-" + hostname,
-			"creationTimestamp": bootTime.Format(time.RFC3339),
-			"labels": map[string]string{
-				"kubernetes.io/hostname":           hostname,
-				"kubernetes.io/os":                 runtime.GOOS,
-				"kubernetes.io/arch":               runtime.GOARCH,
-				"node.kubernetes.io/instance-type": "q8s",
-			},
-		},
-		"spec": s.nodeSpec(),
-		"status": map[string]interface{}{
-			"conditions": []map[string]interface{}{
-				{"type": "Ready", "status": "True", "lastHeartbeatTime": now.Format(time.RFC3339), "lastTransitionTime": bootTime.Format(time.RFC3339), "reason": "KubeletReady", "message": "q8s node is always ready"},
-				{"type": "MemoryPressure", "status": "False", "lastHeartbeatTime": now.Format(time.RFC3339), "lastTransitionTime": bootTime.Format(time.RFC3339), "reason": "KubeletHasSufficientMemory", "message": "q8s has sufficient memory available"},
-				s.diskPressureCondition(now, bootTime),
-				{"type": "PIDPressure", "status": "False", "lastHeartbeatTime": now.Format(time.RFC3339), "lastTransitionTime": bootTime.Format(time.RFC3339), "reason": "KubeletHasSufficientPID", "message": "q8s has sufficient PID available"},
-			},
-			"addresses": []map[string]string{
-				{"type": "Hostname", "address": hostname},
-				{"type": "InternalIP", "address": internalIP},
-			},
-			"nodeInfo": map[string]string{
-				"machineID":               getMachineID(),
-				"systemUUID":              getMachineID(),
-				"bootID":                  getBootID(),
-				"kernelVersion":           kernelVersion,
-				"osImage":                 osImage,
-				"containerRuntimeVersion": containerRuntime,
-				"kubeletVersion":          kubeletVersion,
-				"kubeProxyVersion":        kubeletVersion,
-				"operatingSystem":         runtime.GOOS,
-				"architecture":            machineArch,
-			},
-			"capacity": map[string]string{
-				"cpu":               fmt.Sprintf("%d", runtime.NumCPU()),
-				"memory":            getMemoryCapacity(),
-				"ephemeral-storage": getEphemeralStorage(),
-				"pods":              "110",
-			},
-			"allocatable": map[string]string{
-				"cpu":               fmt.Sprintf("%d", runtime.NumCPU()),
-				"memory":            getMemoryCapacity(),
-				"ephemeral-storage": getEphemeralStorageAvailable(),
-				"pods":              "110",
-			},
-		},
-	}
-
-	data, _ := json.Marshal(node)
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
-}
-
 // getMemoryCapacity reads total system memory from /proc/meminfo and returns
 // it in Ki (kibibytes) as a Kubernetes resource quantity string.
 func getMemoryCapacity() string {
@@ -785,7 +551,26 @@ func getBootID() string {
 
 // getPodmanVersion shells out to `podman --version` and extracts the version
 // string. Returns "unknown" if podman isn't available.
+// podmanVersionCache holds `podman --version` for a minute: the node object
+// is built on every node GET and watch refresh.
+var podmanVersionCache struct {
+	sync.Mutex
+	value string
+	at    time.Time
+}
+
 func getPodmanVersion() string {
+	podmanVersionCache.Lock()
+	defer podmanVersionCache.Unlock()
+	if podmanVersionCache.value != "" && time.Since(podmanVersionCache.at) < time.Minute {
+		return podmanVersionCache.value
+	}
+	podmanVersionCache.value = readPodmanVersion()
+	podmanVersionCache.at = time.Now()
+	return podmanVersionCache.value
+}
+
+func readPodmanVersion() string {
 	out, err := exec.Command("podman", "--version").Output()
 	if err != nil {
 		return "unknown"

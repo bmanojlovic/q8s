@@ -17,9 +17,9 @@ import (
 
 func setStatfs(t *testing.T, fn func(path string, st *unix.Statfs_t) error) {
 	t.Helper()
-	old := statfsFn
-	statfsFn = fn
-	t.Cleanup(func() { statfsFn = old })
+	old := statfsSeam.Load()
+	statfsSeam.Store(&fn)
+	t.Cleanup(func() { statfsSeam.Store(old) })
 }
 
 func statfsResult(free, size uint64) func(string, *unix.Statfs_t) error {

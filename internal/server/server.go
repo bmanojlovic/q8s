@@ -91,6 +91,9 @@ type Server struct {
 	// systemd call, so tests can check whether a start was requested without
 	// changing which call production makes.
 	startUnitHook func(name string)
+	// restartUnitHook, when set, observes systemd restarts (as opposed to a
+	// plain start). Like startUnitHook it never replaces the systemd call.
+	restartUnitHook func(name string)
 	// daemonReloadHook, enableUnitHook and disableUnitHook let tests fake the
 	// remaining systemd calls the name migration and startup reconciliation
 	// make. They are nil in production, where config.Manager is used.
@@ -99,6 +102,8 @@ type Server struct {
 	disableUnitHook  func(name string) error
 	// disk caches the short-lived disk pressure check for write requests.
 	disk diskPressureCache
+	// node holds the synthetic node's stable boot time and resourceVersion.
+	node nodeState
 	// podCIDR caches node.spec.podCIDR, refreshed when a namespace network is
 	// created or deleted and at most every podCIDRRefreshInterval.
 	podCIDR podCIDRCache

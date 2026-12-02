@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -18,11 +19,21 @@ var (
 	minFreePercent uint64 = 5
 )
 
-// statfsFn and diskPressureTTL are variables for tests.
-var (
-	statfsFn        = unix.Statfs
-	diskPressureTTL = 2 * time.Second
-)
+// diskPressureTTL is a variable for tests.
+var diskPressureTTL = 2 * time.Second
+
+// statfsSeam holds the statfs function; tests swap it while server
+// goroutines (a node watch) may be calling it, so it is atomic.
+var statfsSeam atomic.Pointer[func(string, *unix.Statfs_t) error]
+
+func init() {
+	fn := unix.Statfs
+	statfsSeam.Store(&fn)
+}
+
+func statfsFn(path string, st *unix.Statfs_t) error {
+	return (*statfsSeam.Load())(path, st)
+}
 
 // fsStat is the part of Statfs the guard needs.
 type fsStat struct {
