@@ -1,6 +1,7 @@
 package server
 
 import (
+	"q8s/internal/podman"
 	"testing"
 	"time"
 
@@ -142,5 +143,21 @@ func TestPodCIDRCacheExpires(t *testing.T) {
 	fake.mu.Unlock()
 	if got := s.nodePodCIDR(); got != "10.89.7.0/24" {
 		t.Fatalf("nodePodCIDR after expiry = %q, want 10.89.7.0/24", got)
+	}
+}
+
+// TestPodCIDRStableWithBuiltinPools: with no pool in containers.conf the
+// built-in podman pools apply, so the reported CIDR does not change when
+// namespace networks come and go.
+func TestPodCIDRStableWithBuiltinPools(t *testing.T) {
+	pools := podman.BuiltinSubnetPools()
+	for _, subnets := range [][]string{
+		{"10.89.2.0/24"},
+		{"10.89.2.0/24", "10.89.106.0/24"},
+		{"10.89.0.0/24", "10.89.7.0/24", "10.89.200.0/24"},
+	} {
+		if got := firstPoolCovering(pools, subnets); got != "10.89.0.0/16" {
+			t.Fatalf("subnets %v: pod CIDR %q, want 10.89.0.0/16", subnets, got)
+		}
 	}
 }

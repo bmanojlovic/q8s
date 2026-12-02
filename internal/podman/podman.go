@@ -342,10 +342,15 @@ var (
 	defaultSubnetRE         = regexp.MustCompile(`(?m)^[ 	]*default_subnet[ 	]*=[ 	]*"([^"]+)"`)
 )
 
+// builtinSubnetPools are podman's default_subnet_pools when containers.conf
+// sets none (containers/common defaults). Without them a host with no pool
+// configured reported the smallest CIDR covering the current namespace
+// networks, which changed every time a namespace came or went.
+var builtinSubnetPools = []string{"10.89.0.0/16", "10.90.0.0/15", "10.92.0.0/14", "10.96.0.0/11", "10.128.0.0/9"}
+
 // DefaultSubnetPools returns the configured default subnet pool bases, with
-// the highest precedence containers.conf file winning. It reads files only, so
-// it never shells out to podman. An absent or unparsable file simply
-// contributes no pool, and callers fall back to the smallest covering CIDR.
+// the highest precedence containers.conf file winning, followed by podman's
+// built-in pools. It reads files only, so it never shells out to podman.
 func DefaultSubnetPools() []string {
 	var pools []string
 	for _, path := range containersConfPaths() {
@@ -357,7 +362,12 @@ func DefaultSubnetPools() []string {
 			pools = parsed
 		}
 	}
-	return pools
+	return append(pools, builtinSubnetPools...)
+}
+
+// BuiltinSubnetPools returns a copy of podman's built-in subnet pools.
+func BuiltinSubnetPools() []string {
+	return append([]string(nil), builtinSubnetPools...)
 }
 
 // parseDefaultSubnetPools extracts [network] default_subnet_pools (or the
