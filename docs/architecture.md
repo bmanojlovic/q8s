@@ -187,8 +187,9 @@ no-op.
 
 A dependent is collected when every owner reference matches a UID that no
 longer exists. A namespaced owner must have been in the dependent's namespace;
-a cluster-scoped owner (Namespace, ClusterRole, ClusterRoleBinding) matches by
-name and UID. An owner reference with no UID is never treated as gone. If only
+a cluster-scoped owner (Namespace, ClusterRole, ClusterRoleBinding, or a
+cluster-scoped custom resource) matches by name and UID. An owner reference
+with no UID is never treated as gone. If only
 some owners are gone, those owner references are removed and the dependent is
 kept, as in Kubernetes. An owner kind the store does not know is kept unless a
 registered `OwnerResolver` reports the kind as known and missing; this is the
@@ -333,6 +334,7 @@ user's subordinate uid range.
     rv                               # custom resource store resourceVersion
     crds/<name>.json                 # one file per CRD
     objects/<group>/<plural>/<namespace>/<name>.json
+    objects/<group>/<plural>/_cluster/<name>.json  # cluster-scoped CRs
   certs/                             # TLS certificates
   revoked.json                       # revoked users and serials, after a revocation
   workload-bin/q8s                   # exec credential plugin copy

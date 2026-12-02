@@ -475,21 +475,29 @@ q8s stores user CRDs and their custom resources in a store of their own,
 `{dataDir}/crs`, not in `store.json`. Frequent status writes from an operator
 therefore never rewrite the main store. The API validates that the CRD name is
 `<plural>.<group>`, that the group is a DNS subdomain not already served by
-q8s, that the scope is `Namespaced`, that exactly one version is the storage
-version and that the conversion strategy is `None`. `Established` and
-`NamesAccepted` conditions and `status.acceptedNames` are set on create, and
-deleting a CRD deletes all of its objects.
+q8s, that the scope is `Namespaced` or `Cluster`, that exactly one version is
+the storage version and that the conversion strategy is `None`. `spec.scope`
+is immutable after creation. `Established` and `NamesAccepted` conditions and
+`status.acceptedNames` are set on create, and deleting a CRD deletes all of
+its objects.
 
-For every served version q8s serves
+For every served version q8s serves the namespaced resources at
 `/apis/<group>/<version>/namespaces/<namespace>/<plural>` and the
-all-namespaces list and watch at `/apis/<group>/<version>/<plural>`. Create,
+all-namespaces list and watch at `/apis/<group>/<version>/<plural>`. A
+cluster-scoped CRD is served at `/apis/<group>/<version>/<plural>` and
+`/apis/<group>/<version>/<plural>/<name>` instead; discovery reports
+`namespaced: false`, a namespaced path for it answers 404, and a cluster path
+for a namespaced resource answers 404. A non-empty `metadata.namespace` on a
+cluster-scoped object is cleared, as in Kubernetes. Cluster-scoped objects are
+stored under `objects/<group>/<plural>/_cluster/<name>.json`; since namespaces
+are DNS labels, `_cluster` can never collide with one. Create,
 get, list, watch, update, patch, delete, label and field selectors,
 optimistic concurrency, generation changes on spec edits, `additionalPrinterColumns`
 for `kubectl get`, and the `status` subresource when the CRD declares it are
-supported. Finalizers are honored on delete. q8s does not validate custom
+supported. Finalizers are honored on delete, and deleting a namespace leaves
+cluster-scoped objects alone. q8s does not validate custom
 resources against `openAPIV3Schema`, does not apply schema defaults and does
-not render custom resources into Podman units. Cluster-scoped custom resources
-are rejected with 422.
+not render custom resources into Podman units.
 
 The embedded Traefik CRD list remains so clients that build type information
 from CRD schemas (Terraform's `kubernetes_manifest`, for example) can plan

@@ -147,20 +147,21 @@ func (s *Server) handleCustomGroupVersion(w http.ResponseWriter, r *http.Request
 		if !ok {
 			continue
 		}
-		resources = append(resources, metav1.APIResource{
+		res := metav1.APIResource{
 			Name:         def.Plural,
 			SingularName: def.Singular,
-			Namespaced:   true,
+			Namespaced:   def.Scope != "Cluster",
 			Kind:         def.Kind,
 			Verbs:        []string{"get", "list", "watch", "create", "update", "patch", "delete"},
 			ShortNames:   def.ShortNames,
 			Categories:   def.Categories,
-		})
+		}
+		resources = append(resources, res)
 		if v.StatusSubresource {
 			resources = append(resources, metav1.APIResource{
 				Name:         def.Plural + "/status",
 				SingularName: "",
-				Namespaced:   true,
+				Namespaced:   def.Scope != "Cluster",
 				Kind:         def.Kind,
 				Verbs:        []string{"get", "update", "patch"},
 			})
@@ -188,8 +189,16 @@ func (s *Server) handleCustomResource(w http.ResponseWriter, r *http.Request, de
 		s.respondStatus(w, http.StatusNotFound, "NotFound", "the server could not find the requested resource")
 		return
 	}
-	if name != "" && namespace == "" {
-		// q8s only supports namespaced custom resources.
+	clusterScoped := def.Scope == "Cluster"
+	if clusterScoped && namespace != "" {
+		// A namespaced path for a cluster-scoped resource does not exist, as
+		// in the kube-apiserver.
+		s.respondStatus(w, http.StatusNotFound, "NotFound", "the server could not find the requested resource")
+		return
+	}
+	if !clusterScoped && namespace == "" && name != "" {
+		// A namespaced resource has no cluster-scoped object path; the
+		// collection path stays the all-namespaces list and watch.
 		s.respondStatus(w, http.StatusNotFound, "NotFound", "the server could not find the requested resource")
 		return
 	}
@@ -203,7 +212,7 @@ func (s *Server) handleCustomResource(w http.ResponseWriter, r *http.Request, de
 		case http.MethodGet:
 			s.listCustomResources(w, r, def, version, namespace)
 		case http.MethodPost:
-			if namespace == "" {
+			if !clusterScoped && namespace == "" {
 				s.respondStatus(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "the server does not allow this method on the requested resource")
 				return
 			}
@@ -287,6 +296,9 @@ func (s *Server) createCustomResource(w http.ResponseWriter, r *http.Request, de
 	if !s.customTypeMatches(w, &obj, def, version, namespace) {
 		return
 	}
+	if def.Scope == "Cluster" {
+		obj.SetNamespace("")
+	}
 	if !s.objectIdentityMatchesURL(w, &obj, namespace, "") {
 		return
 	}
@@ -294,9 +306,11 @@ func (s *Server) createCustomResource(w http.ResponseWriter, r *http.Request, de
 		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 		return
 	}
-	if _, err := s.config.Store.GetNamespace(namespace); err != nil {
-		s.respondStatus(w, http.StatusNotFound, "NotFound", "namespaces %q not found", namespace)
-		return
+	if def.Scope != "Cluster" {
+		if _, err := s.config.Store.GetNamespace(namespace); err != nil {
+			s.respondStatus(w, http.StatusNotFound, "NotFound", "namespaces %q not found", namespace)
+			return
+		}
 	}
 	created, err := s.config.CRStore.CreateObject(def.Group, def.Plural, &obj)
 	if err != nil {
@@ -334,6 +348,9 @@ func (s *Server) updateCustomResource(w http.ResponseWriter, r *http.Request, de
 	if !s.customTypeMatches(w, &obj, def, version, namespace) {
 		return
 	}
+	if def.Scope == "Cluster" {
+		obj.SetNamespace("")
+	}
 	if !s.objectIdentityMatchesURL(w, &obj, namespace, name) {
 		return
 	}
@@ -366,6 +383,9 @@ func (s *Server) patchCustomResource(w http.ResponseWriter, r *http.Request, def
 	}
 	if !s.customTypeMatches(w, patched, def, version, namespace) {
 		return
+	}
+	if def.Scope == "Cluster" {
+		patched.SetNamespace("")
 	}
 	if !s.objectIdentityMatchesURL(w, patched, namespace, name) {
 		return

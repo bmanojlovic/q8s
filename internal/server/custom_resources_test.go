@@ -310,9 +310,9 @@ func TestCustomResourceValidationAndCRDValidation(t *testing.T) {
 	assertStatus(t, resp, http.StatusUnprocessableEntity)
 	resp.Body.Close()
 
-	cluster := customCRDBody(nil)
-	cluster["spec"].(map[string]interface{})["scope"] = "Cluster"
-	resp = post(t, ts.URL+"/apis/apiextensions.k8s.io/v1/customresourcedefinitions", cluster)
+	invalidScope := customCRDBody(nil)
+	invalidScope["spec"].(map[string]interface{})["scope"] = "Both"
+	resp = post(t, ts.URL+"/apis/apiextensions.k8s.io/v1/customresourcedefinitions", invalidScope)
 	assertStatus(t, resp, http.StatusUnprocessableEntity)
 	resp.Body.Close()
 

@@ -48,6 +48,11 @@ const (
 	crdPlural = "customresourcedefinitions"
 )
 
+// clusterNamespace is the directory name used for cluster-scoped objects. It
+// cannot collide with a real namespace: namespaces are DNS labels and cannot
+// contain an underscore. Addresses in memory use the empty namespace.
+const clusterNamespace = "_cluster"
+
 // historyLimit is how many watch events are kept for resuming a watch. A
 // resourceVersion older than the retained window answers 410 Gone, like the
 // kube-apiserver watch cache. The window is in memory only: after a restart
@@ -299,10 +304,15 @@ func (s *Store) loadObjects() {
 			log.Printf("crstore: object file %s skipped: unexpected path shape", path)
 			return nil
 		}
+		clusterScoped := parts[2] == clusterNamespace
+		namespace := parts[2]
+		if clusterScoped {
+			namespace = ""
+		}
 		key := objectKey{
 			group:     parts[0],
 			plural:    parts[1],
-			namespace: parts[2],
+			namespace: namespace,
 			name:      strings.TrimSuffix(parts[3], ".json"),
 		}
 		data, err := os.ReadFile(path)
@@ -318,7 +328,11 @@ func (s *Store) loadObjects() {
 		if obj.GetName() == "" {
 			obj.SetName(key.name)
 		}
-		if obj.GetNamespace() == "" {
+		if clusterScoped {
+			// Cluster-scoped objects never carry a namespace, even when an
+			// older file was written with one.
+			obj.SetNamespace("")
+		} else if obj.GetNamespace() == "" {
 			obj.SetNamespace(key.namespace)
 		}
 		s.objects[key] = &obj
@@ -537,8 +551,11 @@ func (s *Store) UpdateCRD(obj *unstructured.Unstructured, expectedRV string) (*u
 		return nil, fmt.Errorf("%w: Operation cannot be fulfilled on customresourcedefinitions.apiextensions.k8s.io %q: the object has been modified; please apply your changes to the latest version and try again", ErrConflict, name)
 	}
 	if old := s.defs[name]; old != nil {
-		if old.Group != def.Group || old.Plural != def.Plural || old.Kind != def.Kind || old.Scope != def.Scope {
-			return nil, fmt.Errorf("%w: spec.group, spec.names.plural, spec.names.kind and spec.scope are immutable", ErrInvalid)
+		if old.Group != def.Group || old.Plural != def.Plural || old.Kind != def.Kind {
+			return nil, fmt.Errorf("%w: spec.group, spec.names.plural and spec.names.kind are immutable", ErrInvalid)
+		}
+		if old.Scope != def.Scope {
+			return nil, fmt.Errorf("%w: spec.scope: Invalid value: %q: field is immutable", ErrInvalid, def.Scope)
 		}
 	}
 	updated := obj.DeepCopy()
@@ -675,10 +692,21 @@ func (s *Store) ListObjects(group, plural, namespace string) []*unstructured.Uns
 	return out
 }
 
+// storageNamespaceLocked returns the namespace an object of group/plural is
+// stored under. Cluster-scoped objects always use the empty namespace. The
+// caller holds s.mu.
+func (s *Store) storageNamespaceLocked(group, plural, namespace string) string {
+	if def := s.byGroupPlural[group+"/"+plural]; def != nil && def.Scope == "Cluster" {
+		return ""
+	}
+	return namespace
+}
+
 // GetObject returns a deep copy of one custom resource.
 func (s *Store) GetObject(group, plural, namespace, name string) (*unstructured.Unstructured, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	namespace = s.storageNamespaceLocked(group, plural, namespace)
 	obj := s.objects[objectKey{group: group, plural: plural, namespace: namespace, name: name}]
 	if obj == nil {
 		return nil, fmt.Errorf("%w: %s %q not found", ErrNotFound, plural, name)
@@ -690,11 +718,13 @@ func (s *Store) GetObject(group, plural, namespace, name string) (*unstructured.
 func (s *Store) CreateObject(group, plural string, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := objectKey{group: group, plural: plural, namespace: obj.GetNamespace(), name: obj.GetName()}
+	namespace := s.storageNamespaceLocked(group, plural, obj.GetNamespace())
+	key := objectKey{group: group, plural: plural, namespace: namespace, name: obj.GetName()}
 	if _, ok := s.objects[key]; ok {
 		return nil, fmt.Errorf("%w: %s %q already exists", ErrAlreadyExists, plural, obj.GetName())
 	}
 	created := obj.DeepCopy()
+	created.SetNamespace(namespace)
 	now := time.Now().UTC().Format(time.RFC3339)
 	setMetadataString(created, "uid", string(types.UID(newUID())))
 	setMetadataString(created, "creationTimestamp", now)
@@ -728,7 +758,8 @@ type UpdateOptions struct {
 func (s *Store) UpdateObject(group, plural string, obj *unstructured.Unstructured, opts UpdateOptions) (*unstructured.Unstructured, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := objectKey{group: group, plural: plural, namespace: obj.GetNamespace(), name: obj.GetName()}
+	namespace := s.storageNamespaceLocked(group, plural, obj.GetNamespace())
+	key := objectKey{group: group, plural: plural, namespace: namespace, name: obj.GetName()}
 	existing, ok := s.objects[key]
 	if !ok {
 		return nil, fmt.Errorf("%w: %s %q not found", ErrNotFound, plural, obj.GetName())
@@ -807,6 +838,7 @@ func (s *Store) UpdateObject(group, plural string, obj *unstructured.Unstructure
 func (s *Store) DeleteObject(group, plural, namespace, name string) (*unstructured.Unstructured, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	namespace = s.storageNamespaceLocked(group, plural, namespace)
 	key := objectKey{group: group, plural: plural, namespace: namespace, name: name}
 	existing, ok := s.objects[key]
 	if !ok {
@@ -848,6 +880,11 @@ func (s *Store) DeleteObject(group, plural, namespace, name string) (*unstructur
 func (s *Store) DeleteNamespace(namespace string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if namespace == "" {
+		// Cluster-scoped objects use the empty namespace and are not part of
+		// any namespace's deletion.
+		return nil
+	}
 	var keys []objectKey
 	for key := range s.objects {
 		if key.namespace == namespace {
@@ -897,6 +934,11 @@ func (s *Store) Exists(apiVersion, kind, namespace, name string, uid types.UID) 
 			return true, false
 		}
 		return false, false
+	}
+	if def.Scope == "Cluster" {
+		// A cluster-scoped owner matches by name and UID; the namespace of
+		// the dependent is irrelevant, as in Kubernetes.
+		namespace = ""
 	}
 	obj := s.objects[objectKey{group: def.Group, plural: def.Plural, namespace: namespace, name: name}]
 	if obj == nil {
@@ -1179,7 +1221,11 @@ func (s *Store) crdFile(name string) string {
 }
 
 func (s *Store) objectFile(key objectKey) string {
-	return filepath.Join(s.dir, "objects", key.group, key.plural, key.namespace, key.name+".json")
+	namespace := key.namespace
+	if namespace == "" {
+		namespace = clusterNamespace
+	}
+	return filepath.Join(s.dir, "objects", key.group, key.plural, namespace, key.name+".json")
 }
 
 func keyString(key objectKey) string {
@@ -1208,6 +1254,11 @@ func ValidateCRD(obj *unstructured.Unstructured) (*Definition, error) {
 	plural, ok := nestedString(obj.Object, "spec", "names", "plural")
 	if !ok || plural == "" {
 		return nil, fmt.Errorf("%w: spec.names.plural is required", ErrInvalid)
+	}
+	// /apis/<group>/<version>/namespaces/... is the namespaced path prefix,
+	// so a resource named "namespaces" would make the routes ambiguous.
+	if plural == "namespaces" {
+		return nil, fmt.Errorf("%w: spec.names.plural: Invalid value: %q: q8s reserves this name for namespaced paths", ErrInvalid, plural)
 	}
 	kind, ok := nestedString(obj.Object, "spec", "names", "kind")
 	if !ok || kind == "" {
@@ -1259,11 +1310,9 @@ func ValidateCRD(obj *unstructured.Unstructured) (*Definition, error) {
 
 	scope, _ := nestedString(obj.Object, "spec", "scope")
 	switch scope {
-	case "Namespaced":
-	case "Cluster":
-		return nil, fmt.Errorf("%w: spec.scope: Cluster-scoped custom resources are not supported by q8s", ErrInvalid)
+	case "Namespaced", "Cluster":
 	default:
-		return nil, fmt.Errorf("%w: spec.scope must be Namespaced", ErrInvalid)
+		return nil, fmt.Errorf("%w: spec.scope: Unsupported value: %q: supported values: \"Cluster\", \"Namespaced\"", ErrInvalid, scope)
 	}
 
 	if strategy, ok := nestedString(obj.Object, "spec", "conversion", "strategy"); ok && strategy != "" && strategy != "None" {

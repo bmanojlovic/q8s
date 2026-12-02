@@ -181,3 +181,102 @@ func TestCustomResourceRBAC(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+// customRBACClusterCRD is a cluster-scoped CRD used to check that only
+// ClusterRoleBindings grant access to its objects.
+func customRBACClusterCRD() map[string]interface{} {
+	crd := customRBACCRD()
+	crd["metadata"] = map[string]interface{}{"name": "gadgets.ha.k6s.io"}
+	spec := crd["spec"].(map[string]interface{})
+	spec["scope"] = "Cluster"
+	names := spec["names"].(map[string]interface{})
+	names["plural"] = "gadgets"
+	names["singular"] = "gadget"
+	names["kind"] = "Gadget"
+	names["listKind"] = "GadgetList"
+	return crd
+}
+
+func customRBACClusterGadget() map[string]interface{} {
+	return map[string]interface{}{
+		"apiVersion": "ha.k6s.io/v1alpha1",
+		"kind":       "Gadget",
+		"metadata":   map[string]interface{}{"name": "demo"},
+		"spec":       map[string]interface{}{"size": float64(1)},
+	}
+}
+
+func TestClusterScopedCustomResourceRBAC(t *testing.T) {
+	ca := newTestCA(t)
+	ts, _, _ := newEnforceTestServer(t, ca)
+	admin := tlsClient(ca.issue(t, "admin", []string{"system:masters"}))
+	alice := tlsClient(ca.issue(t, "alice", nil))
+
+	resp := doAs(t, admin, http.MethodPost, ts.URL+"/apis/apiextensions.k8s.io/v1/customresourcedefinitions", customRBACClusterCRD())
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create cluster CRD: %d %v", resp.StatusCode, statusBody(t, resp))
+	}
+	resp.Body.Close()
+	collectionURL := ts.URL + "/apis/ha.k6s.io/v1alpha1/gadgets"
+	resp = doAs(t, admin, http.MethodPost, collectionURL, customRBACClusterGadget())
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create cluster gadget: %d %v", resp.StatusCode, statusBody(t, resp))
+	}
+	resp.Body.Close()
+	gadgetURL := collectionURL + "/demo"
+
+	// No binding: denied.
+	requireStatus(t, doAs(t, alice, http.MethodGet, gadgetURL, nil), http.StatusForbidden)
+
+	// A ClusterRole with the right rules, bound with a RoleBinding, does not
+	// grant a cluster-scoped request.
+	resp = doAs(t, admin, http.MethodPost, ts.URL+"/apis/rbac.authorization.k8s.io/v1/clusterroles", map[string]interface{}{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "ClusterRole",
+		"metadata":   map[string]interface{}{"name": "gadget-reader"},
+		"rules": []interface{}{map[string]interface{}{
+			"apiGroups": []interface{}{"ha.k6s.io"},
+			"resources": []interface{}{"gadgets"},
+			"verbs":     []interface{}{"get", "list"},
+		}},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create gadget clusterrole: %d %v", resp.StatusCode, statusBody(t, resp))
+	}
+	resp.Body.Close()
+	resp = doAs(t, admin, http.MethodPost, ts.URL+"/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings", map[string]interface{}{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "RoleBinding",
+		"metadata":   map[string]interface{}{"name": "alice-gadget-reader", "namespace": "default"},
+		"roleRef":    map[string]interface{}{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "gadget-reader"},
+		"subjects":   []interface{}{map[string]interface{}{"kind": "User", "name": "alice"}},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create gadget rolebinding: %d %v", resp.StatusCode, statusBody(t, resp))
+	}
+	resp.Body.Close()
+	requireStatus(t, doAs(t, alice, http.MethodGet, gadgetURL, nil), http.StatusForbidden)
+
+	// A ClusterRoleBinding grants it.
+	resp = doAs(t, admin, http.MethodPost, ts.URL+"/apis/rbac.authorization.k8s.io/v1/clusterrolebindings", map[string]interface{}{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "ClusterRoleBinding",
+		"metadata":   map[string]interface{}{"name": "alice-gadget-reader"},
+		"roleRef":    map[string]interface{}{"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "gadget-reader"},
+		"subjects":   []interface{}{map[string]interface{}{"kind": "User", "name": "alice"}},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create gadget clusterrolebinding: %d %v", resp.StatusCode, statusBody(t, resp))
+	}
+	resp.Body.Close()
+	resp = doAs(t, alice, http.MethodGet, gadgetURL, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("alice get after clusterrolebinding: %d %v", resp.StatusCode, statusBody(t, resp))
+	}
+	resp.Body.Close()
+	resp = doAs(t, alice, http.MethodGet, collectionURL, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("alice list after clusterrolebinding: %d %v", resp.StatusCode, statusBody(t, resp))
+	}
+	resp.Body.Close()
+}

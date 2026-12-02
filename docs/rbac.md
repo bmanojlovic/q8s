@@ -59,8 +59,10 @@ The built-in roles aggregate as in Kubernetes: `view` is part of `edit` and
 The built-in roles do not include user custom resources. As in Kubernetes, a
 Role or ClusterRole must name the custom group and resource, and the CRD
 author can opt a kind into `admin`, `edit` or `view` by labelling a
-ClusterRole with the matching aggregation label. `cluster-admin` and
-`system:masters` keep full access. `nonResourceURLs` rules are honored only
+ClusterRole with the matching aggregation label. A cluster-scoped custom
+resource is authorized only through ClusterRoleBindings: a RoleBinding in a
+namespace never grants access to it. `cluster-admin` and `system:masters` keep
+full access. `nonResourceURLs` rules are honored only
 through ClusterRoleBindings.
 
 The following requests are open to every authenticated user:

@@ -108,6 +108,14 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request, next http.H
 		return
 	}
 	namespace, _ := metadata["namespace"].(string)
+	if attrs.IsResourceRequest && s.config.CRStore != nil {
+		if def, _, ok := s.config.CRStore.DefinitionFor(attrs.APIGroup, attrs.APIVersion, attrs.Resource); ok && def.Scope == "Cluster" {
+			// A cluster-scoped object carries no namespace; clear one the
+			// applier sent, as the custom resource handlers do.
+			delete(metadata, "namespace")
+			namespace = ""
+		}
+	}
 	meta := metav1.ObjectMeta{Name: name, Namespace: namespace}
 	if !s.objectIdentityMatchesURL(w, &meta, namespaceFromURLPath(urlPath), urlName) {
 		return

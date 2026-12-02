@@ -141,3 +141,101 @@ func TestExistsAfterCRDDelete(t *testing.T) {
 		t.Fatal("never registered kind reported as known")
 	}
 }
+
+func clusterTestCRD(t *testing.T) *unstructured.Unstructured {
+	t.Helper()
+	obj := testCRD(t)
+	obj.SetName("gadgets.example.com")
+	obj.Object["spec"].(map[string]interface{})["scope"] = "Cluster"
+	names := obj.Object["spec"].(map[string]interface{})["names"].(map[string]interface{})
+	names["plural"] = "gadgets"
+	names["singular"] = "gadget"
+	names["kind"] = "Gadget"
+	names["listKind"] = "GadgetList"
+	return obj
+}
+
+func clusterTestGadget(t *testing.T, name, namespace string) *unstructured.Unstructured {
+	t.Helper()
+	obj := testWidget(t, name)
+	obj.SetName(name)
+	obj.SetKind("Gadget")
+	obj.SetNamespace(namespace)
+	return obj
+}
+
+func TestClusterScopedObjectsAndExists(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "crs")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateCRD(clusterTestCRD(t)); err != nil {
+		t.Fatal(err)
+	}
+	// A caller that still sets a namespace gets a canonical cluster object:
+	// stored under _cluster and carrying no metadata.namespace.
+	created, err := s.CreateObject("example.com", "gadgets", clusterTestGadget(t, "demo", "default"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.GetNamespace() != "" {
+		t.Fatalf("created cluster object namespace = %q", created.GetNamespace())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "objects", "example.com", "gadgets", "_cluster", "demo.json")); err != nil {
+		t.Fatalf("cluster object file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "objects", "example.com", "gadgets", "default")); !os.IsNotExist(err) {
+		t.Fatalf("cluster object stored under a namespace: %v", err)
+	}
+	if _, err := s.GetObject("example.com", "gadgets", "", "demo"); err != nil {
+		t.Fatalf("get cluster object: %v", err)
+	}
+
+	// Exists resolves a cluster-scoped owner by name and UID, ignoring the
+	// namespace of the dependent.
+	for _, namespace := range []string{"", "default", "other"} {
+		known, exists := s.Exists("example.com/v1", "Gadget", namespace, "demo", created.GetUID())
+		if !known || !exists {
+			t.Fatalf("Exists(%q) = %v,%v, want true,true", namespace, known, exists)
+		}
+		known, exists = s.Exists("example.com/v1", "Gadget", namespace, "demo", "other-uid")
+		if !known || exists {
+			t.Fatalf("Exists(%q) with wrong uid = %v,%v, want true,false", namespace, known, exists)
+		}
+	}
+
+	// Namespace deletion does not touch cluster-scoped objects.
+	if err := s.DeleteNamespace("default"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetObject("example.com", "gadgets", "", "demo"); err != nil {
+		t.Fatalf("cluster object removed by namespace delete: %v", err)
+	}
+
+	// Restart reloads the object without a namespace.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := s2.GetObject("example.com", "gadgets", "", "demo")
+	if err != nil {
+		t.Fatalf("get after restart: %v", err)
+	}
+	if loaded.GetNamespace() != "" {
+		t.Fatalf("restart added namespace %q", loaded.GetNamespace())
+	}
+	if known, exists := s2.Exists("example.com/v1", "Gadget", "default", "demo", created.GetUID()); !known || !exists {
+		t.Fatalf("Exists after restart = %v,%v", known, exists)
+	}
+}
+
+func TestValidateCRDRejectsPluralNamespaces(t *testing.T) {
+	obj := testCRD(t)
+	names := obj.Object["spec"].(map[string]interface{})["names"].(map[string]interface{})
+	names["plural"] = "namespaces"
+	obj.SetName("namespaces.example.com")
+	if _, err := ValidateCRD(obj); err == nil {
+		t.Fatal("CRD with plural namespaces was accepted")
+	}
+}
