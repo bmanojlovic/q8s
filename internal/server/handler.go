@@ -7265,9 +7265,58 @@ func (s *Server) recreateDeploymentReplica(pod *corev1.Pod) {
 	// replica is recreated. Starting an already active oneshot unit is a
 	// no-op, so the recreated pod would keep the previous pod's init run (and
 	// skip the init work) until the next full restart. A recreated pod reruns
-	// its init containers, as in Kubernetes.
+	// its init containers, as in Kubernetes. The deleted pod's units are
+	// still stopping when the DELETE returns from podman pod rm; restarting
+	// a member while the .pod service tears the infra container down fails
+	// with "pod has no infra container" and loops, so wait for them first.
+	if quadlet.IsPodShape(&pod.Spec) {
+		units := []string{names.Host(names.KindPodUnit, pod.Namespace, pod.Name)}
+		for _, c := range quadlet.AllContainers(&pod.Spec) {
+			units = append(units, names.Host(names.KindPodContainerService, pod.Namespace, pod.Name, c.Name))
+		}
+		s.waitUnitsStopped(units, recreateStopWait)
+	}
 	s.redeployDeploymentInstanceQuadlet(dep, index)
 	s.regenerateIngressConfigs(dep.Namespace)
+}
+
+// recreateStopWait bounds how long a recreated replica waits for the deleted
+// pod's units to stop.
+var recreateStopWait = 30 * time.Second
+
+// waitUnitsStopped polls until none of units is active, activating,
+// deactivating or reloading, or until timeout. Without a systemd manager it
+// returns at once.
+func (s *Server) waitUnitsStopped(units []string, timeout time.Duration) {
+	mgr := s.config.Manager
+	if mgr == nil {
+		return
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		busy := ""
+		for _, u := range units {
+			st, err := mgr.UnitState(u)
+			if err != nil || st == nil {
+				continue
+			}
+			switch st.Active {
+			case "active", "activating", "deactivating", "reloading":
+				busy = u
+			}
+			if busy != "" {
+				break
+			}
+		}
+		if busy == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			fmt.Printf("recreate: %s still %s after %s, restarting anyway\n", busy, "busy", timeout)
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func (s *Server) deleteServiceByName(ns, name string) error {
