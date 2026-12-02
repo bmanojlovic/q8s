@@ -110,13 +110,16 @@ WantedBy=default.target
 }
 
 // TestUnsupportedStoredVolumeRendersNamespacedEmptyDirName: an object already
-// in a store with a hostPath volume must still not fall back to a bare named
-// volume. The API rejects new objects of this shape with 422.
+// in a store with an unsupported volume source must still not fall back to a
+// bare named volume. The API rejects new objects of this shape with 422.
 func TestUnsupportedStoredVolumeRendersNamespacedEmptyDirName(t *testing.T) {
 	pod := simplePod("default", "app", "img")
 	pod.Spec.Volumes = []corev1.Volume{{
-		Name:         "host",
-		VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/srv/data"}},
+		Name: "host",
+		VolumeSource: corev1.VolumeSource{NFS: &corev1.NFSVolumeSource{
+			Server: "192.0.2.10",
+			Path:   "/srv/data",
+		}},
 	}}
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "host", MountPath: "/host"}}
 
@@ -141,6 +144,21 @@ func TestStoredLabelValueCannotInjectLabelItems(t *testing.T) {
 			t.Errorf("label value %q was rendered without an error", value)
 		}
 	}
+}
+
+// TestPodManagedByLabelStaysOffTheContainer: kubectl debug node labels its
+// pod app.kubernetes.io/managed-by=kubectl-debug. The pod is accepted, and the
+// container carries only q8s's own managed-by value.
+func TestPodManagedByLabelStaysOffTheContainer(t *testing.T) {
+	pod := simplePod("default", "app", "img")
+	pod.Labels = map[string]string{"app.kubernetes.io/managed-by": "kubectl-debug", "app": "demo"}
+	out, err := quadlet.Container(pod.Name, pod, "", nil, nil, "", nil)
+	if err != nil {
+		t.Fatalf("Container: %v", err)
+	}
+	assertNotContains(t, string(out), "managed-by=kubectl-debug")
+	assertContains(t, string(out), "Label=app=demo")
+	assertContains(t, string(out), "Label=app.kubernetes.io/managed-by=q8s")
 }
 
 // TestEmptyDirVolumeNameSetsMatchTheStoredVolumes pins that delete and doctor

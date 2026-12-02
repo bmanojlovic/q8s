@@ -811,6 +811,12 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 					return err
 				}
 				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, userNS)
+			case vol.HostPath != nil:
+				line, err := hostPathVolumeDirective(vol, vm.MountPath, readOnly)
+				if err != nil {
+					return err
+				}
+				b.WriteString(line)
 			default:
 				if err := validateRefName("volume.name", vol.Name); err != nil {
 					return err
@@ -890,6 +896,13 @@ func writePodLabels(b *strings.Builder, pod *corev1.Pod, containerName string, i
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
+		// app.kubernetes.io/managed-by is an ordinary pod label in
+		// Kubernetes (kubectl debug node sets it to kubectl-debug), but on
+		// the container q8s's own value marks the containers it owns. The
+		// pod keeps the label; only the container copy is left out.
+		if k == managedByLabelKey {
+			continue
+		}
 		if err := validateLabelPair(k, pod.Labels[k]); err != nil {
 			return err
 		}

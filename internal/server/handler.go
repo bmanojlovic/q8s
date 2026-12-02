@@ -1311,6 +1311,31 @@ func podmanContainerExists(ctx context.Context, name string) bool {
 	return exec.CommandContext(ctx, "podman", "container", "exists", name).Run() == nil
 }
 
+// ephemeralContainerLogSource reports whether the pod's status has an entry
+// for the named ephemeral container, and when that container started. The
+// start time floors the journal selection so a debug container of an earlier
+// pod with the same name is not shown.
+func ephemeralContainerLogSource(pod *corev1.Pod, name string) (time.Time, bool, bool) {
+	for _, cs := range pod.Status.EphemeralContainerStatuses {
+		if cs.Name != name {
+			continue
+		}
+		var startedAt time.Time
+		running := false
+		if cs.State.Running != nil {
+			startedAt = cs.State.Running.StartedAt.Time
+			running = true
+		} else if cs.State.Terminated != nil {
+			startedAt = cs.State.Terminated.StartedAt.Time
+		}
+		if startedAt.IsZero() {
+			startedAt = pod.CreationTimestamp.Time
+		}
+		return startedAt, running, true
+	}
+	return time.Time{}, false, false
+}
+
 func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name string) {
 	q := r.URL.Query()
 	pod, err := s.config.Store.GetPod(ns, name)
@@ -1338,16 +1363,39 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", verr.Error())
 		return
 	}
-	containerName := s.podContainerName(ns, name, q.Get("container"))
+	requested := q.Get("container")
+	containerName := s.podContainerName(ns, name, requested)
+	isEphemeral := requested != "" && ephemeralContainerExists(pod, requested)
+	ephemeralStart, ephemeralRunning, ephemeralInStatus := time.Time{}, false, false
+	if isEphemeral {
+		ephemeralStart, ephemeralRunning, ephemeralInStatus = ephemeralContainerLogSource(pod, requested)
+	}
+
+	// A removed debug container keeps its logs in the journal, like every
+	// other container. The Podman container is gone but its journal entries
+	// carry CONTAINER_NAME, so serve those for the pod's lifetime. Follow on
+	// a terminated debug container returns what exists and ends.
+	journalEphemeral := func() {
+		notBefore := time.Time{}
+		if !ephemeralStart.IsZero() {
+			notBefore = ephemeralStart.Add(-2 * time.Second)
+		}
+		s.handleJournalContainerLogs(w, r, containerName, notBefore,
+			q.Get("follow") == "true" && ephemeralRunning)
+	}
+	if isEphemeral && ephemeralInStatus && s.config.CronRuns != nil &&
+		!podmanContainerExists(r.Context(), containerName) {
+		journalEphemeral()
+		return
+	}
 
 	// q8s runs containers with --rm, so a finished pod's container is gone
 	// while Kubernetes keeps serving its logs. The journald log driver tags
 	// every line with CONTAINER_NAME, so read those lines instead. A Pending
 	// pod has not run anything yet and keeps the podman error.
 	if pod != nil && s.config.CronRuns != nil && pod.Status.Phase != corev1.PodPending &&
-		!ephemeralContainerExists(pod, q.Get("container")) &&
-		!podmanContainerExists(r.Context(), containerName) {
-		unit, container := podLogUnit(pod, q.Get("container"))
+		!isEphemeral && !podmanContainerExists(r.Context(), containerName) {
+		unit, container := podLogUnit(pod, requested)
 		if unit != "" {
 			s.handleJournalPodLogs(w, r, pod, unit, container,
 				pod.CreationTimestamp.Time.Truncate(time.Second))
@@ -1372,9 +1420,18 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 
 	if !follow {
 		out, err := exec.CommandContext(r.Context(), "podman", args...).CombinedOutput()
-		if err != nil && len(out) == 0 {
-			s.respondStatus(w, http.StatusInternalServerError, "InternalError", "podman logs: %v", err)
-			return
+		if err != nil {
+			// The container can disappear between the existence check and
+			// the logs call. A debug container with a recorded status still
+			// has its journal entries.
+			if isEphemeral && ephemeralInStatus && s.config.CronRuns != nil {
+				journalEphemeral()
+				return
+			}
+			if len(out) == 0 {
+				s.respondStatus(w, http.StatusInternalServerError, "InternalError", "podman logs: %v", err)
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Write(out)
@@ -1386,6 +1443,10 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 	cmd.Stdout = pw
 	cmd.Stderr = pw
 	if err := cmd.Start(); err != nil {
+		if isEphemeral && ephemeralInStatus && s.config.CronRuns != nil {
+			journalEphemeral()
+			return
+		}
 		s.respondStatus(w, http.StatusInternalServerError, "InternalError", "podman logs: %v", err)
 		return
 	}

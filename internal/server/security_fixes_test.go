@@ -90,22 +90,22 @@ spec:
 	resp.Body.Close()
 }
 
-// TestUnsupportedVolumeTypeRejected: only PVC, ConfigMap, Secret and
-// emptyDir volumes have a safe rendering.
+// TestUnsupportedVolumeTypeRejected: only PVC, ConfigMap, Secret, emptyDir
+// and hostPath volumes have a safe rendering.
 func TestUnsupportedVolumeTypeRejected(t *testing.T) {
 	ts, _ := newTestServer(t)
 	body := podBody("default", "hostvol", "busybox")
 	body["spec"].(map[string]interface{})["volumes"] = []interface{}{
 		map[string]interface{}{
-			"name":     "host",
-			"hostPath": map[string]interface{}{"path": "/srv/data"},
+			"name": "nfs",
+			"nfs":  map[string]interface{}{"server": "192.0.2.10", "path": "/srv/data"},
 		},
 	}
 	resp := post(t, ts.URL+"/api/v1/namespaces/default/pods", body)
 	assertStatus(t, resp, http.StatusUnprocessableEntity)
 	msg := responseMessage(t, resp)
-	if !strings.Contains(msg, "spec.volumes[0]: Unsupported value: hostPath") ||
-		!strings.Contains(msg, "persistentVolumeClaim, configMap, secret and emptyDir") {
+	if !strings.Contains(msg, "spec.volumes[0]: Unsupported value: nfs") ||
+		!strings.Contains(msg, "persistentVolumeClaim, configMap, secret, emptyDir and hostPath (administrators only)") {
 		t.Fatalf("message = %q", msg)
 	}
 }

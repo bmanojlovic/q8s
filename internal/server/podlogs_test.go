@@ -13,6 +13,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"q8s/internal/store"
 )
 
@@ -227,5 +228,113 @@ func TestPodLogsPendingPodKeepsPodmanError(t *testing.T) {
 	}
 	if calls := fake.callCount(); calls != 0 {
 		t.Fatalf("pending pod read the journal %d times", calls)
+	}
+}
+
+// A debug container is removed after it exits, but its logs stay in the
+// journal. The fallback selects CONTAINER_NAME and floors the journal at the
+// container's start, so an earlier debug container with the same name is not
+// shown.
+func TestPodLogsRemovedEphemeralContainerReadsJournal(t *testing.T) {
+	fake := newFakeJournal()
+	const containerName = "default_web__debug_debugger"
+	fake.logs[containerName] = []byte(`{"MESSAGE":"debugger output"}`)
+	ts, st := newCronRunServer(t, fake)
+	installFakePodman(t, false, "", "", 0)
+
+	started := time.Unix(1700000100, 0).UTC()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "web",
+			Namespace:         "default",
+			CreationTimestamp: metav1.NewTime(started.Add(-time.Hour)),
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "web", Image: "nginx"}},
+			EphemeralContainers: []corev1.EphemeralContainer{{
+				EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+					Name: "debugger", Image: "busybox:1.36",
+				},
+				TargetContainerName: "web",
+			}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			EphemeralContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "debugger",
+				Image: "busybox:1.36",
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode:   0,
+					StartedAt:  metav1.NewTime(started),
+					FinishedAt: metav1.NewTime(started.Add(time.Minute)),
+				}},
+			}},
+		},
+	}
+	if _, err := st.CreatePod(pod); err != nil {
+		t.Fatal(err)
+	}
+
+	url := ts.URL + "/api/v1/namespaces/default/pods/web/log?container=debugger&follow=true&tailLines=5"
+	if got, want := readLogs(t, url), "debugger output\n"; got != want {
+		t.Fatalf("logs = %q, want %q", got, want)
+	}
+	args := lastJournalArgs(fake)
+	if !containsArg(args, "CONTAINER_NAME="+containerName) {
+		t.Fatalf("journal args selected wrong container: %v", args)
+	}
+	if containsArg(args, "-u") {
+		t.Fatalf("ephemeral logs must not select a systemd unit: %v", args)
+	}
+	if !containsArg(args, "--user") {
+		t.Fatalf("rootless journal args must use --user: %v", args)
+	}
+	floor := started.Add(-2 * time.Second)
+	if !containsArgPair(args, "--since", "@"+strconv.FormatInt(floor.Unix(), 10)) {
+		t.Fatalf("journal args did not start at the debug container start minus 2s: %v", args)
+	}
+	if containsArg(args, "-f") {
+		t.Fatalf("follow on a terminated debug container must end: %v", args)
+	}
+	if !containsArgPair(args, "-n", "5") {
+		t.Fatalf("journal args did not honour tailLines: %v", args)
+	}
+
+	// An ephemeral container name the pod does not know is still a 400.
+	resp := get(t, ts.URL+"/api/v1/namespaces/default/pods/web/log?container=ghost")
+	if resp.StatusCode != http.StatusBadRequest {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("unknown container status = %d: %s", resp.StatusCode, body)
+	}
+	resp.Body.Close()
+}
+
+// While the Podman debug container still exists, logs keep coming from
+// podman, not the journal.
+func TestPodLogsExistingEphemeralContainerUsesPodman(t *testing.T) {
+	fake := newFakeJournal()
+	ts, st := newCronRunServer(t, fake)
+	installFakePodman(t, true, "podman debug output\n", "", 0)
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "live", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app", Image: "busybox"}},
+			EphemeralContainers: []corev1.EphemeralContainer{{
+				EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+					Name: "debugger", Image: "busybox:1.36",
+				},
+			}},
+		},
+	}
+	if _, err := st.CreatePod(pod); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := readLogs(t, ts.URL+"/api/v1/namespaces/default/pods/live/log?container=debugger"), "podman debug output\n"; got != want {
+		t.Fatalf("logs = %q, want %q", got, want)
+	}
+	if calls := fake.callCount(); calls != 0 {
+		t.Fatalf("existing debug container read the journal %d times", calls)
 	}
 }

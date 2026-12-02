@@ -2160,3 +2160,139 @@ func TestContainerTemplateHash(t *testing.T) {
 		t.Fatalf("changed input kept the same hash %q", hash)
 	}
 }
+
+// TestContainerHostPath: a hostPath volume is a plain host bind mount and
+// never gets an SELinux relabel option.
+func TestContainerHostPath(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+		want     string
+	}{
+		{"read-write", false, "Volume=/:/host\n"},
+		{"read-only", true, "Volume=/:/host:ro\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := simplePod("default", "debug", "busybox:1.36")
+			pod.Spec.Volumes = []corev1.Volume{{
+				Name:         "host-root",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}},
+			}}
+			pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{
+				Name:      "host-root",
+				MountPath: "/host",
+				ReadOnly:  tc.readOnly,
+			}}
+			out := mustContainer(t, pod, "")
+			assertContains(t, out, tc.want)
+			assertNotContains(t, out, "Volume=/:/host:z")
+			assertNotContains(t, out, "Volume=/:/host:Z")
+			assertNotContains(t, out, "Volume=/:/host:ro,z")
+			assertNotContains(t, out, "Volume=/:/host:ro,Z")
+			assertNotContains(t, out, ".volume")
+		})
+	}
+}
+
+// TestPodUnitsHostPathInitAndNativeSidecar: the app container, the init
+// container and the native sidecar all render their own Volume= line.
+func TestPodUnitsHostPathInitAndNativeSidecar(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "debug", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			HostPID: true,
+			Volumes: []corev1.Volume{{
+				Name:         "host-root",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}},
+			}},
+			InitContainers: []corev1.Container{
+				{Name: "init", Image: "busybox:1.36", VolumeMounts: []corev1.VolumeMount{{Name: "host-root", MountPath: "/host"}}},
+				{Name: "sidecar", Image: "busybox:1.36", RestartPolicy: &always, VolumeMounts: []corev1.VolumeMount{{Name: "host-root", MountPath: "/host"}}},
+			},
+			Containers: []corev1.Container{
+				{Name: "debug", Image: "busybox:1.36", VolumeMounts: []corev1.VolumeMount{{Name: "host-root", MountPath: "/host"}}},
+			},
+		},
+	}
+	files, err := quadlet.PodUnits("debug", pod, "", nil, nil, "", nil)
+	if err != nil {
+		t.Fatalf("PodUnits: %v", err)
+	}
+	found := 0
+	for name, content := range files {
+		out := string(content)
+		if strings.Contains(out, "Volume=/:/host\n") {
+			found++
+		}
+		if strings.Contains(out, "Volume=/:/host:") {
+			t.Errorf("%s rendered an option on the hostPath mount:\n%s", name, out)
+		}
+	}
+	if found != 3 {
+		t.Fatalf("found %d hostPath Volume= lines, want 3 (init, sidecar, app)", found)
+	}
+}
+
+// TestJobAndCronContainerHostPath covers the separate Job and CronJob
+// renderers, which do not go through writeContainerVolumes.
+func TestJobAndCronContainerHostPath(t *testing.T) {
+	mount := corev1.VolumeMount{Name: "host-root", MountPath: "/host", ReadOnly: true}
+	volume := corev1.Volume{
+		Name:         "host-root",
+		VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}},
+	}
+	container := corev1.Container{Name: "debug", Image: "busybox:1.36", VolumeMounts: []corev1.VolumeMount{mount}}
+
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "debug", Namespace: "default"},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers:    []corev1.Container{container},
+			Volumes:       []corev1.Volume{volume},
+		}}},
+	}
+	out, err := quadlet.JobContainer("debug", job, "", nil, "")
+	if err != nil {
+		t.Fatalf("JobContainer: %v", err)
+	}
+	assertContains(t, string(out), "Volume=/:/host:ro\n")
+	assertNotContains(t, string(out), "Volume=/:/host:ro,z")
+
+	cj := &batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "debug", Namespace: "default"},
+		Spec: batchv1.CronJobSpec{
+			Schedule: "* * * * *",
+			JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers:    []corev1.Container{container},
+				Volumes:       []corev1.Volume{volume},
+			}}}},
+		},
+	}
+	out, err = quadlet.CronContainer("debug", cj, "", nil, "")
+	if err != nil {
+		t.Fatalf("CronContainer: %v", err)
+	}
+	assertContains(t, string(out), "Volume=/:/host:ro\n")
+	assertNotContains(t, string(out), "Volume=/:/host:ro,z")
+}
+
+// TestContainerHostPathRejectsUnsafePath: objects restored from disk or
+// imported from Podman labels bypass the API validation, so the renderer
+// refuses a path that would break out of the Volume= line.
+func TestContainerHostPathRejectsUnsafePath(t *testing.T) {
+	for _, path := range []string{"srv/data", "/srv/../data", "/srv/data/", "/srv:a", "/srv,a", "/srv\ndata"} {
+		t.Run(path, func(t *testing.T) {
+			pod := simplePod("default", "debug", "busybox:1.36")
+			pod.Spec.Volumes = []corev1.Volume{{
+				Name:         "host-root",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: path}},
+			}}
+			pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "host-root", MountPath: "/host"}}
+			if _, err := quadlet.Container(pod.Name, pod, "", nil, nil, "", nil); err == nil {
+				t.Fatalf("hostPath path %q was accepted", path)
+			}
+		})
+	}
+}

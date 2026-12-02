@@ -23,7 +23,10 @@ const (
 	// ManagedByLabel is the exact line q8s writes into the main section of
 	// every unit it generates. The server uses it to recognise its own files
 	// (and only those) when cleaning up stale units after a redeploy.
-	ManagedByLabel = "Label=app.kubernetes.io/managed-by=q8s"
+	ManagedByLabel = "Label=" + managedByLabelKey + "=q8s"
+
+	// managedByLabelKey is the key of ManagedByLabel.
+	managedByLabelKey = "app.kubernetes.io/managed-by"
 
 	// TemplateHashLabel is the key of the label carrying a hash of the
 	// rendered unit content. A repeated deploy of an unchanged spec can then
@@ -508,6 +511,12 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 						return nil, err
 					}
 					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, userNS)
+				case vol.HostPath != nil:
+					line, err := hostPathVolumeDirective(vol, vm.MountPath, readOnly)
+					if err != nil {
+						return nil, err
+					}
+					b.WriteString(line)
 				default:
 					if err := validateRefName("volume.name", vol.Name); err != nil {
 						return nil, err
@@ -853,6 +862,12 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 						return nil, err
 					}
 					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, userNS)
+				case vol.HostPath != nil:
+					line, err := hostPathVolumeDirective(vol, vm.MountPath, readOnly)
+					if err != nil {
+						return nil, err
+					}
+					b.WriteString(line)
 				default:
 					if err := validateRefName("volume.name", vol.Name); err != nil {
 						return nil, err
@@ -1216,14 +1231,15 @@ func EmptyDirVolumeNamesForDeploymentReplica(ns, deployment string, index int32,
 }
 
 // EmptyDirVolumeBases returns the plain volume names (metadata.name, not the
-// Podman volume name) of the pod spec's emptyDir-backed sources. It is the
-// set q8s used as Podman volume names before v0.11.1, so `q8s doctor` can
-// recognise those legacy volumes. The names are sorted and unique.
+// Podman volume name) of the pod spec's emptyDir-backed sources. A hostPath
+// volume is a host bind mount, not a Podman volume, so it is not included. It
+// is the set q8s used as Podman volume names before v0.11.1, so `q8s doctor`
+// can recognise those legacy volumes. The names are sorted and unique.
 func EmptyDirVolumeBases(spec *corev1.PodSpec) []string {
 	seen := make(map[string]bool)
 	names := make([]string, 0, len(spec.Volumes))
 	for _, vol := range spec.Volumes {
-		if vol.PersistentVolumeClaim != nil || vol.ConfigMap != nil || vol.Secret != nil {
+		if vol.PersistentVolumeClaim != nil || vol.ConfigMap != nil || vol.Secret != nil || vol.HostPath != nil {
 			continue
 		}
 		if seen[vol.Name] {
@@ -1341,6 +1357,22 @@ func volumeOptions(readOnly bool, relabel string, userNS bool) string {
 		return ":idmap"
 	}
 	return opts + ",idmap"
+}
+
+// hostPathVolumeDirective returns the Volume= value for a hostPath volume
+// mount. It is a plain host bind mount and never carries an SELinux relabel
+// option: relabelling / or a system directory would break host services. A
+// hostPath volume is host access, so the pod keeps the host user namespace and
+// the mount never needs idmap either. The hostPath type is intent only and is
+// not part of the line.
+func hostPathVolumeDirective(vol corev1.Volume, mountPath string, readOnly bool) (string, error) {
+	if vol.HostPath == nil {
+		return "", fmt.Errorf("volume %q has no hostPath source", vol.Name)
+	}
+	if err := ValidateHostPath(vol.HostPath.Path); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Volume=%s:%s%s\n", vol.HostPath.Path, mountPath, mountOptions(readOnly, "")), nil
 }
 
 // pvcVolumeDirective returns the Volume= value for a PVC-backed volume mount.

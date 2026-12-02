@@ -101,6 +101,9 @@ type Store struct {
 	// container state has already moved from running to waiting, so this is
 	// where lastState.terminated.startedAt comes from.
 	runStarts map[string]runStart
+	// restartSeen is the in-memory restart bookkeeping per pod UID, see
+	// observeRestarts. Only touched under s.mu.
+	restartSeen map[types.UID]restartSeen
 
 	notifyMu sync.Mutex
 	notifyCh chan struct{}
@@ -1502,6 +1505,7 @@ func (s *Store) DeletePod(ns, name string) error {
 		}
 		uid = pod.UID
 		delete(s.pods, key)
+		delete(s.restartSeen, uid)
 		// A delete is a write: it gets its own resourceVersion, as in Kubernetes.
 		s.incRV()
 		s.forgetRunStarts(key)
@@ -2110,6 +2114,11 @@ func syncInitContainerStatuses(s *Store, pod *corev1.Pod, states map[string]Cont
 				changed = true
 			}
 		}
+		// NRestarts can go backwards after a manual restart, but a stored
+		// restart count never decreases while the pod exists.
+		if obs.RestartCount < int(cs.RestartCount) {
+			obs.RestartCount = int(cs.RestartCount)
+		}
 		if cs.RestartCount != int32(obs.RestartCount) {
 			cs.RestartCount = int32(obs.RestartCount)
 			changed = true
@@ -2153,7 +2162,13 @@ func initContainerReady(c corev1.Container, cs *corev1.ContainerStatus, obs Cont
 // for pods backed by a systemd unit with Restart=on-failure — the sync
 // loop's Podman-fallback path (no matching unit) has no equivalent signal
 // and doesn't call this.
-func (s *Store) UpdatePodRestartInfo(ns, name string, restartCount int32, exitCode int32, hasExited bool) {
+//
+// containerID is the Podman ID of the running app container, empty when
+// none is listed. A new container ID is a new container instance, as in
+// Kubernetes, so a manual systemctl restart (which resets NRestarts) counts
+// too. See observeRestarts.
+func (s *Store) UpdatePodRestartInfo(ns, name string, restartCount int32, containerID string, exitCode int32, hasExited bool) {
+	obs := restartInfoObservation{restartCount: restartCount, containerID: containerID, exitCode: exitCode, hasExited: hasExited}
 	_ = s.mutate(func() (bool, error) {
 		key := types.NamespacedName{Namespace: ns, Name: name}
 		pod, ok := s.pods[key]
@@ -2167,12 +2182,17 @@ func (s *Store) UpdatePodRestartInfo(ns, name string, restartCount int32, exitCo
 			}
 		}
 		reason := "Completed"
-		if exitCode != 0 {
+		if obs.exitCode != 0 {
 			reason = "Error"
 		}
 		changed := false
 		for i := range pod.Status.ContainerStatuses {
 			cs := &pod.Status.ContainerStatuses[i]
+			restartCount := s.observeRestarts(pod, cs, obs)
+			if obs.containerID != "" && cs.ContainerID != podmanContainerIDPrefix+obs.containerID {
+				cs.ContainerID = podmanContainerIDPrefix + obs.containerID
+				changed = true
+			}
 			if cs.RestartCount != restartCount {
 				cs.RestartCount = restartCount
 				changed = true
@@ -2183,20 +2203,20 @@ func (s *Store) UpdatePodRestartInfo(ns, name string, restartCount int32, exitCo
 			// restart counter goes up only when the next run starts, and by
 			// then the status reads 0), so the last state is recorded here,
 			// once per ended run.
-			if hasExited {
+			if obs.hasExited {
 				startedAt := s.endedRunStart(pod, cs)
 				if cs.State.Terminated != nil && !cs.State.Terminated.StartedAt.IsZero() {
 					startedAt = cs.State.Terminated.StartedAt
 				}
 				existing := cs.LastTerminationState.Terminated
-				if existing == nil || !existing.StartedAt.Equal(&startedAt) || existing.ExitCode != exitCode {
+				if existing == nil || !existing.StartedAt.Equal(&startedAt) || existing.ExitCode != obs.exitCode {
 					finishedAt := metav1.Now()
 					if cs.State.Terminated != nil && !cs.State.Terminated.FinishedAt.IsZero() {
 						finishedAt = cs.State.Terminated.FinishedAt
 					}
 					cs.LastTerminationState = corev1.ContainerState{
 						Terminated: &corev1.ContainerStateTerminated{
-							ExitCode:   exitCode,
+							ExitCode:   obs.exitCode,
 							Reason:     reason,
 							StartedAt:  startedAt,
 							FinishedAt: finishedAt,
@@ -2207,7 +2227,7 @@ func (s *Store) UpdatePodRestartInfo(ns, name string, restartCount int32, exitCo
 			}
 
 			// Mark not ready when crash-looping
-			if restartCount > 0 && exitCode != 0 && cs.Ready {
+			if restartCount > 0 && obs.exitCode != 0 && cs.Ready {
 				cs.Ready = false
 				changed = true
 			}
@@ -2235,6 +2255,76 @@ func (s *Store) UpdatePodRestartInfo(ns, name string, restartCount int32, exitCo
 		}
 		return changed, nil
 	})
+}
+
+// podmanContainerIDPrefix is the runtime prefix of status containerID, like
+// containerd:// in Kubernetes.
+const podmanContainerIDPrefix = "podman://"
+
+// restartInfoObservation carries UpdatePodRestartInfo's arguments.
+type restartInfoObservation struct {
+	restartCount int32
+	containerID  string
+	exitCode     int32
+	hasExited    bool
+}
+
+// restartSeen is the in-memory part of restart counting for one pod: the
+// NRestarts value of the previous observation and how many automatic restarts
+// were counted from NRestarts while no new container was listed yet.
+type restartSeen struct {
+	nRestarts int32
+	credit    int32
+}
+
+// observeRestarts returns the container's new restart count. It never
+// decreases while the pod exists. Two signals feed it:
+//
+//   - NRestarts growth counts systemd's automatic restarts, also those whose
+//     container lived too short to be listed. systemd resets NRestarts on a
+//     manual restart, so a lower value counts from zero again.
+//   - A new container ID (the status already had another one) is a new
+//     container instance. If NRestarts growth was already counted for it,
+//     in this pass or an earlier one while no container was listed, it is
+//     the same restart and is not counted again. Otherwise it was a manual
+//     restart.
+//
+// The previous NRestarts lives in memory only. After a q8s restart the first
+// observation just records it, so a q8s restart never adds restarts; the
+// container ID is in the stored status and still compares.
+func (s *Store) observeRestarts(pod *corev1.Pod, cs *corev1.ContainerStatus, obs restartInfoObservation) int32 {
+	if s.restartSeen == nil {
+		s.restartSeen = make(map[types.UID]restartSeen)
+	}
+	seen, known := s.restartSeen[pod.UID]
+	var auto int32
+	switch {
+	case !known:
+	case obs.restartCount >= seen.nRestarts:
+		auto = obs.restartCount - seen.nRestarts
+	default:
+		auto = obs.restartCount
+	}
+	count := cs.RestartCount + auto
+	newID := obs.containerID != "" && cs.ContainerID != "" && cs.ContainerID != podmanContainerIDPrefix+obs.containerID
+	switch {
+	case newID && auto > 0:
+		seen.credit = 0
+	case newID && seen.credit > 0:
+		seen.credit = 0
+	case newID:
+		count++
+	case auto > 0:
+		seen.credit += auto
+	}
+	if !known && obs.restartCount > count {
+		// Upgrade from a q8s that stored only NRestarts, or a status that
+		// lags the unit: NRestarts is a lower bound.
+		count = obs.restartCount
+	}
+	seen.nRestarts = obs.restartCount
+	s.restartSeen[pod.UID] = seen
+	return count
 }
 
 // isPVCWaitCondition reports whether c is the server-owned marker written

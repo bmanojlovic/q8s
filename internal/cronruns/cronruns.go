@@ -166,17 +166,34 @@ func (s *Source) LogArgs(namespace, cronJob, invocationID string, opt LogOptions
 // _SYSTEMD_INVOCATION_ID, so that is the field to match here. An empty
 // invocationID selects every run of the unit.
 func (s *Source) LogArgsForUnit(unit, container, invocationID string, opt LogOptions) []string {
+	selectors := make([]string, 0, 5)
+	selectors = append(selectors, "-u", unit)
+	if container != "" {
+		selectors = append(selectors, "CONTAINER_NAME="+container)
+	}
+	if invocationID != "" {
+		selectors = append(selectors, "_SYSTEMD_INVOCATION_ID="+invocationID)
+	}
+	return s.logArgs(opt, selectors...)
+}
+
+// ContainerLogArgs returns the journalctl arguments that select one Podman
+// container's output without naming a systemd unit. Podman's journald driver
+// tags every entry with CONTAINER_NAME, so the output of a container whose
+// Podman container is already gone is still readable.
+func (s *Source) ContainerLogArgs(container string, opt LogOptions) []string {
+	return s.logArgs(opt, "CONTAINER_NAME="+container)
+}
+
+// logArgs adds the selection independent options shared by unit and container
+// log queries. Rootless journals need --user; selectors are the journal field
+// matches.
+func (s *Source) logArgs(opt LogOptions, selectors ...string) []string {
 	args := make([]string, 0, 16)
 	if !s.Rootful {
 		args = append(args, "--user")
 	}
-	args = append(args, "-u", unit)
-	if container != "" {
-		args = append(args, "CONTAINER_NAME="+container)
-	}
-	if invocationID != "" {
-		args = append(args, "_SYSTEMD_INVOCATION_ID="+invocationID)
-	}
+	args = append(args, selectors...)
 	args = append(args, "-o", "json")
 	if opt.TailLines != nil {
 		args = append(args, "-n", strconv.FormatInt(*opt.TailLines, 10))

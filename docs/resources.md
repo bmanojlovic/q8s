@@ -222,10 +222,39 @@ spec:
 ### Pod volumes
 
 A Pod or pod template accepts these volume sources: `persistentVolumeClaim`,
-`configMap`, `secret` and `emptyDir`. Any other source such as `hostPath`,
-`nfs`, `projected`, `downwardAPI` or `csi` is rejected with 422. Use a
-`hostpath` PersistentVolumeClaim for a host directory; a pod never mounts one
-directly.
+`configMap`, `secret`, `emptyDir` and `hostPath`. Any other source such as
+`nfs`, `projected`, `downwardAPI` or `csi` is rejected with 422.
+
+A `hostPath` volume is administrator-only host access, like a privileged
+container or `hostNetwork`: a non-administrator who creates, updates or
+patches a Pod, Deployment, Job or CronJob with one gets 403 Forbidden. It is
+rendered as a plain host bind mount, `Volume=<path>:<mountPath>`, plus `:ro`
+when the volume mount is read-only. q8s never adds an SELinux relabel option
+(`z` or `Z`) to a `hostPath` volume, because relabelling `/` or a system
+directory would break the host. Under SELinux a non-privileged container sees
+the host labels as they are; the node debugger works because it is
+privileged, which disables SELinux labelling.
+
+`hostPath.path` must be absolute and clean (no `..`, and no trailing slash
+except for `/` itself), must pass the same unit-file field validation as every
+other generated path, and must not contain `:` or `,` because those separate
+the source, destination and options of the `Volume=` line. `subPath` and
+`subPathExpr` are rejected with 422 on a `hostPath` mount: q8s has no subPath
+rendering for any volume, so accepting one would silently mount the whole host
+directory. `hostPath.type` accepts an unset or empty value, `Directory`,
+`DirectoryOrCreate`, `File`, `FileOrCreate`, `Socket`, `CharDevice` and
+`BlockDevice`; any other value is rejected with 422. The type is intent only:
+q8s does not check it against the host. `DirectoryOrCreate` renders nothing
+special, so podman fails to start the container when the source is missing,
+and that is the visible error.
+
+`kubectl debug node/<node> --image=busybox -it` creates this shape for an
+administrator, with `/` mounted at `/host` and `hostPID`, `hostNetwork`,
+`hostIPC` and a privileged container:
+
+```bash
+kubectl debug node/<node> --image=busybox -it
+```
 
 An `emptyDir` is a Podman named volume. A bare Pod uses
 `q8s_{namespace}_{pod}_{volume}`. Each replica of a Deployment uses its own
@@ -283,7 +312,9 @@ then removes it. When the target's main process ends, everything in its PID
 namespace is killed, so the debug container exits too and is removed before
 the target's unit restarts (RestartSec is 5 s). Deleting the pod, a
 Deployment replica or a namespace, and uninstalling, remove the debug
-containers first. Logs of a debug container are available until it is removed.
+containers first. A debug container runs with the journald log driver, so its
+logs stay readable with `kubectl logs <pod> -c <debugger>` after it is removed,
+for the pod's lifetime (journald retention permitting).
 
 Commands, args, environment and the working directory are passed as a plain
 podman argv. The following fields are rejected with 422:
@@ -300,6 +331,15 @@ A missing or stopped target answers 422 and stores nothing.
 that updates the other containers. Ephemeral containers never count as app
 containers, so they do not affect the pod phase, the READY column or
 `containerStatuses`.
+
+## Pod status
+
+`status.containerStatuses[].restartCount` counts both automatic systemd
+restarts (`Restart=`) and manual unit restarts (`systemctl restart` or
+`systemctl start`). systemd resets `NRestarts` on a manual restart, so q8s
+also counts a new container instance: `status.containerStatuses[].containerID`
+is `podman://<id>`, and a new ID that no automatic restart explains is one
+restart. The reported count never decreases while the pod exists.
 
 ## apiextensions.k8s.io/v1
 

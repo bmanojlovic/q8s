@@ -67,6 +67,17 @@ func TestHostAccessReasons(t *testing.T) {
 			want: "spec.hostNetwork",
 		},
 		{
+			name: "hostPath volume",
+			spec: func(spec corev1.PodSpec) corev1.PodSpec {
+				spec.Volumes = []corev1.Volume{{
+					Name:         "host-root",
+					VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}},
+				}}
+				return spec
+			},
+			want: "spec.volumes[0].hostPath",
+		},
+		{
 			name: "hostUsers true",
 			spec: func(spec corev1.PodSpec) corev1.PodSpec {
 				spec.HostUsers = hostAccessBoolPtr(true)
@@ -103,5 +114,26 @@ func TestHostAccessReasons(t *testing.T) {
 	}
 	if got := HostAccessReasons(base, map[string]string{AnnotationAttachAllNetworks: "sometimes"}); len(got) != 0 {
 		t.Fatalf("invalid attach-all-networks produced reasons %v", got)
+	}
+}
+
+func TestHostAccessReasonsListsEveryHostPathVolume(t *testing.T) {
+	spec := corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "main", Image: "busybox:1.36"}},
+		Volumes: []corev1.Volume{
+			{Name: "config", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			{Name: "host-root", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}}},
+			{Name: "host-srv", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/srv"}}},
+		},
+	}
+	got := HostAccessReasons(spec, nil)
+	want := []string{"spec.volumes[1].hostPath", "spec.volumes[2].hostPath"}
+	if len(got) != len(want) {
+		t.Fatalf("reasons = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("reasons = %v, want %v", got, want)
+		}
 	}
 }

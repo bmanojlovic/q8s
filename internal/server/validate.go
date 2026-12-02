@@ -150,13 +150,14 @@ func volumeSourceType(vol corev1.Volume) string {
 }
 
 // validateVolumes rejects volume sources q8s cannot render safely. Only
-// persistentVolumeClaim, configMap, secret and emptyDir have a rendering;
-// every other source used to fall through to a host-global named volume named
-// after the pod's volume, sharing storage across namespaces.
+// persistentVolumeClaim, configMap, secret, emptyDir and hostPath have a
+// rendering; every other source used to fall through to a host-global named
+// volume named after the pod's volume, sharing storage across namespaces.
 func validateVolumes(spec *corev1.PodSpec) error {
 	if spec == nil {
 		return nil
 	}
+	hostPathVolumes := make(map[string]bool)
 	for i, vol := range spec.Volumes {
 		// The volume name becomes a host path element (emptyDir volumes and
 		// projected Secret/ConfigMap directories), so it must be a safe label
@@ -167,9 +168,9 @@ func validateVolumes(spec *corev1.PodSpec) error {
 		}
 		typ := volumeSourceType(vol)
 		switch typ {
-		case "persistentVolumeClaim", "configMap", "secret", "emptyDir":
+		case "persistentVolumeClaim", "configMap", "secret", "emptyDir", "hostPath":
 		default:
-			return fmt.Errorf("spec.volumes[%d]: Unsupported value: %s: q8s supports persistentVolumeClaim, configMap, secret and emptyDir volumes", i, typ)
+			return fmt.Errorf("spec.volumes[%d]: Unsupported value: %s: q8s supports persistentVolumeClaim, configMap, secret, emptyDir and hostPath (administrators only) volumes", i, typ)
 		}
 		switch {
 		case vol.Secret != nil:
@@ -179,6 +180,66 @@ func validateVolumes(spec *corev1.PodSpec) error {
 		case vol.ConfigMap != nil:
 			if err := validateVolumeProjection(fmt.Sprintf("spec.volumes[%d].configMap", i), vol.ConfigMap.DefaultMode, vol.ConfigMap.Items); err != nil {
 				return err
+			}
+		case vol.HostPath != nil:
+			if err := validateHostPathVolume(fmt.Sprintf("spec.volumes[%d].hostPath", i), vol.HostPath); err != nil {
+				return err
+			}
+			hostPathVolumes[vol.Name] = true
+		}
+	}
+	return validateHostPathSubPaths(spec, hostPathVolumes)
+}
+
+// validateHostPathVolume checks one spec.volumes[i].hostPath. The path must
+// be absolute and clean and survive the renderer's quadlet field validation,
+// because it becomes the source of a Volume=<src>:<dst> line. The type is
+// accepted as intent only: q8s does not stat the host, and an unsupported
+// value is rejected instead of being passed to podman.
+func validateHostPathVolume(field string, hp *corev1.HostPathVolumeSource) error {
+	if err := quadlet.ValidateHostPath(hp.Path); err != nil {
+		return fmt.Errorf("%s.path: Invalid value: %q: %v", field, hp.Path, err)
+	}
+	if hp.Type == nil {
+		return nil
+	}
+	switch *hp.Type {
+	case "", corev1.HostPathDirectory, corev1.HostPathDirectoryOrCreate,
+		corev1.HostPathFile, corev1.HostPathFileOrCreate,
+		corev1.HostPathSocket, corev1.HostPathCharDev, corev1.HostPathBlockDev:
+		return nil
+	default:
+		return fmt.Errorf("%s.type: Unsupported value: %q: q8s supports Directory, DirectoryOrCreate, File, FileOrCreate, Socket, CharDevice and BlockDevice", field, *hp.Type)
+	}
+}
+
+// validateHostPathSubPaths rejects subPath and subPathExpr on a mount of a
+// hostPath volume. The renderer has no subPath support for any volume type,
+// so accepting one here would silently mount the whole host directory
+// instead of the requested entry.
+func validateHostPathSubPaths(spec *corev1.PodSpec, hostPathVolumes map[string]bool) error {
+	if len(hostPathVolumes) == 0 {
+		return nil
+	}
+	targets := []struct {
+		field string
+		list  []corev1.Container
+	}{
+		{"spec.containers", spec.Containers},
+		{"spec.initContainers", spec.InitContainers},
+	}
+	for _, target := range targets {
+		for i, c := range target.list {
+			for j, vm := range c.VolumeMounts {
+				if !hostPathVolumes[vm.Name] {
+					continue
+				}
+				if vm.SubPath != "" {
+					return fmt.Errorf("%s[%d].volumeMounts[%d].subPath: Unsupported value: %q: subPath is not supported on hostPath volumes", target.field, i, j, vm.SubPath)
+				}
+				if vm.SubPathExpr != "" {
+					return fmt.Errorf("%s[%d].volumeMounts[%d].subPathExpr: Unsupported value: %q: subPathExpr is not supported on hostPath volumes", target.field, i, j, vm.SubPathExpr)
+				}
 			}
 		}
 	}

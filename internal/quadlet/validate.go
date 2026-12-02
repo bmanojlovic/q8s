@@ -2,6 +2,7 @@ package quadlet
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -121,6 +122,26 @@ var pathRE = regexp.MustCompile(`^/[^\x00-\x1f"]*$`)
 func validatePath(kind, value string) error {
 	if !pathRE.MatchString(value) {
 		return fmt.Errorf("%s %q must be an absolute path with no control characters", kind, value)
+	}
+	return nil
+}
+
+// ValidateHostPath checks the path of a Kubernetes hostPath volume before it
+// becomes the source of a Volume=<src>:<dst> quadlet line. The path must be
+// absolute and clean, so ".." and a trailing slash cannot name one host
+// directory while displaying another. It must pass the same field validation
+// as every other path q8s writes into a unit file, and it must not contain
+// ':' or ',' because those separate the source, destination and options of
+// the Volume= line.
+func ValidateHostPath(value string) error {
+	if value == "" || !filepath.IsAbs(value) || filepath.Clean(value) != value {
+		return fmt.Errorf("host path %q must be an absolute, clean path", value)
+	}
+	if err := validatePath("host path", value); err != nil {
+		return err
+	}
+	if strings.ContainsAny(value, ":,") {
+		return fmt.Errorf("host path %q must not contain ':' or ','", value)
 	}
 	return nil
 }

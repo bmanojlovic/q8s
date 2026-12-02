@@ -59,6 +59,32 @@ func hostUsersPod(name, namespace string) *corev1.Pod {
 	return pod
 }
 
+func hostPathPod(name, namespace string) *corev1.Pod {
+	pod := hostAccessPod(name, namespace)
+	pod.Spec.Volumes = []corev1.Volume{{
+		Name:         "host-root",
+		VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}},
+	}}
+	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "host-root", MountPath: "/host"}}
+	return pod
+}
+
+func hostPathDeployment(name, namespace string) *appsv1.Deployment {
+	pod := hostPathPod(name, namespace)
+	return &appsv1.Deployment{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: int32Ptr(1),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": name}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": name}},
+				Spec:       pod.Spec,
+			},
+		},
+	}
+}
+
 func privilegedDeployment(name, namespace string) *appsv1.Deployment {
 	return &appsv1.Deployment{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
@@ -203,6 +229,26 @@ func TestNonAdminCannotCreateHostAccessObjects(t *testing.T) {
 				return err == nil
 			},
 			wantReason: "spec.hostUsers",
+		},
+		{
+			name: "hostPath pod",
+			path: "/api/v1/namespaces/team/pods",
+			body: func(name string) interface{} { return hostPathPod(name, "team") },
+			exists: func(st *store.Store, name string) bool {
+				_, err := st.GetPod("team", name)
+				return err == nil
+			},
+			wantReason: "spec.volumes[0].hostPath",
+		},
+		{
+			name: "hostPath deployment",
+			path: "/apis/apps/v1/namespaces/team/deployments",
+			body: func(name string) interface{} { return hostPathDeployment(name, "team") },
+			exists: func(st *store.Store, name string) bool {
+				_, err := st.GetDeployment("team", name)
+				return err == nil
+			},
+			wantReason: "spec.volumes[0].hostPath",
 		},
 		{
 			name: "privileged deployment",
@@ -508,4 +554,82 @@ func doRawAs(t *testing.T, client *http.Client, method, url, contentType, body s
 		t.Fatalf("%s %s: %v", method, url, err)
 	}
 	return resp
+}
+
+// TestNodeDebugPodShape: the whole Pod shape kubectl debug node/<node>
+// creates is accepted for an administrator, and the generated unit mounts the
+// host root without an SELinux relabel.
+func TestNodeDebugPodShape(t *testing.T) {
+	env, ca := newHostAccessTestEnv(t)
+	alice := tlsClient(ca.issue(t, "alice", nil))
+	admin := tlsClient(ca.issue(t, "root", []string{"system:masters"}))
+	createRoleBindingForTest(t, env.srv, "team", "alice-edit", "ClusterRole", "edit",
+		rbacv1.Subject{Kind: "User", Name: "alice"})
+
+	privileged := true
+	pod := &corev1.Pod{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{Name: "node-debug", Namespace: "team"},
+		Spec: corev1.PodSpec{
+			NodeName:        "node",
+			HostPID:         true,
+			HostNetwork:     true,
+			HostIPC:         true,
+			RestartPolicy:   corev1.RestartPolicyNever,
+			SecurityContext: &corev1.PodSecurityContext{},
+			Tolerations:     []corev1.Toleration{{Operator: corev1.TolerationOpExists}},
+			Containers: []corev1.Container{{
+				Name:            "debugger",
+				Image:           "busybox:1.36",
+				Command:         []string{"sh"},
+				Stdin:           true,
+				TTY:             true,
+				SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
+				VolumeMounts:    []corev1.VolumeMount{{Name: "host-root", MountPath: "/host"}},
+			}},
+			Volumes: []corev1.Volume{{
+				Name:         "host-root",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}},
+			}},
+		},
+	}
+
+	resp := doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), pod)
+	requireHostAccessForbidden(t, resp, "node-debug", "spec.volumes[0].hostPath")
+	if _, err := env.st.GetPod("team", "node-debug"); err == nil {
+		t.Fatal("node debug pod was stored after a forbidden create")
+	}
+
+	requireStatus(t, doAs(t, admin, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), pod), http.StatusCreated)
+	stored, err := env.st.GetPod("team", "node-debug")
+	if err != nil {
+		t.Fatalf("admin node debug pod was not stored: %v", err)
+	}
+	if stored.Spec.NodeName != "node" || !stored.Spec.HostPID || !stored.Spec.HostNetwork || !stored.Spec.HostIPC {
+		t.Fatalf("stored node debug pod lost its host fields: %+v", stored.Spec)
+	}
+
+	entries, err := os.ReadDir(env.quadletDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(env.quadletDir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "Volume=/:/host\n") {
+			found = true
+		}
+		if strings.Contains(string(data), "Volume=/:/host:z") || strings.Contains(string(data), "Volume=/:/host:Z") {
+			t.Fatalf("%s relabels the host root:\n%s", entry.Name(), data)
+		}
+	}
+	if !found {
+		t.Fatalf("no generated unit mounts the host root at /host: %v", entries)
+	}
 }

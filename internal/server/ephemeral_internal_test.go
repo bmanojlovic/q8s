@@ -158,6 +158,7 @@ func TestEphemeralPodmanRunArgs(t *testing.T) {
 			},
 			want: []string{
 				"run", "-d", "--replace", "--name", "default_web__debug_debugger",
+				"--log-driver", "journald",
 				"-i", "-t",
 				"--entrypoint", `["sh","-c"]`,
 				"--workdir", "/tmp",
@@ -183,6 +184,7 @@ func TestEphemeralPodmanRunArgs(t *testing.T) {
 			},
 			want: []string{
 				"run", "-d", "--replace", "--name", "default_web__debug_debugger",
+				"--log-driver", "journald",
 				"-i", "-t",
 				"--entrypoint", `["sh","-c"]`,
 				"--workdir", "/tmp",
@@ -209,6 +211,7 @@ func TestEphemeralPodmanRunArgs(t *testing.T) {
 			},
 			want: []string{
 				"run", "-d", "--replace", "--name", "default_web__debug_debugger",
+				"--log-driver", "journald",
 				"-i", "-t",
 				"--entrypoint", `["sh","-c"]`,
 				"--workdir", "/tmp",
@@ -236,6 +239,7 @@ func TestEphemeralPodmanRunArgs(t *testing.T) {
 			},
 			want: []string{
 				"run", "-d", "--replace", "--name", "default_web__debug_debugger",
+				"--log-driver", "journald",
 				"-i", "-t",
 				"--entrypoint", `["sh","-c"]`,
 				"--workdir", "/tmp",
@@ -261,6 +265,7 @@ func TestEphemeralPodmanRunArgs(t *testing.T) {
 			},
 			want: []string{
 				"run", "-d", "--replace", "--name", "default_web__debug_debugger",
+				"--log-driver", "journald",
 				"-i", "-t",
 				"--entrypoint", `["sh","-c"]`,
 				"--workdir", "/tmp",

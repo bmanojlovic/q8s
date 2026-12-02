@@ -17,9 +17,11 @@ const AnnotationAttachAllNetworks = "q8s.io/attach-all-networks"
 // specification. The fields are rendered as podman flags that either disable
 // the rootful user namespace or join a host namespace, so configuring them is
 // equivalent to host root. attach-all-networks joins every namespace network,
-// which crosses the namespace isolation the per-namespace networks provide.
-// The server uses this predicate for every write path and the generator uses
-// it for the decisions that depend on the same fields.
+// which crosses the namespace isolation the per-namespace networks provide. A
+// hostPath volume bind-mounts a host directory that the host's own labels and
+// permissions protect, which is host access too. The server uses this
+// predicate for every write path and the generator uses it for the decisions
+// that depend on the same fields.
 func HostAccessReasons(spec corev1.PodSpec, annotations map[string]string) []string {
 	var reasons []string
 	for i, container := range spec.Containers {
@@ -32,6 +34,11 @@ func HostAccessReasons(spec corev1.PodSpec, annotations map[string]string) []str
 		if containerPrivileged(container) {
 			reasons = append(reasons,
 				fmt.Sprintf("spec.initContainers[%d].securityContext.privileged", i))
+		}
+	}
+	for i, vol := range spec.Volumes {
+		if vol.HostPath != nil {
+			reasons = append(reasons, fmt.Sprintf("spec.volumes[%d].hostPath", i))
 		}
 	}
 	if spec.HostPID {

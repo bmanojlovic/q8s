@@ -597,21 +597,13 @@ func cronRunAnnotations(run cronruns.Run) map[string]string {
 	return annotations
 }
 
-// handleJournalPodLogs serves a synthetic pod's log subresource from one
-// systemd unit. The invocation id annotation selects the newest run; without
-// it every run of the unit is returned. notBefore, when set, floors the
-// journal selection so a recreated pod does not show its predecessor's runs;
-// a later sinceSeconds or sinceTime still wins.
-func (s *Server) handleJournalPodLogs(w http.ResponseWriter, r *http.Request, pod *corev1.Pod, unit, container string, notBefore time.Time) {
-	src := s.config.CronRuns
-	if src == nil {
-		s.respondStatus(w, http.StatusNotFound, "NotFound", "pod %q not found", pod.Name)
-		return
-	}
+// journalLogOptions builds the journal selection common to unit and
+// container log requests. notBefore, when set, floors the selection so a
+// recreated pod or debug container does not show an earlier incarnation; a
+// later sinceSeconds or sinceTime still wins.
+func journalLogOptions(src *cronruns.Source, r *http.Request, follow bool, notBefore time.Time) (cronruns.LogOptions, bool) {
 	q := r.URL.Query()
-	invocationID := pod.Annotations[cronRunInvocationAnnotation]
-
-	opt := cronruns.LogOptions{Follow: q.Get("follow") == "true" && pod.Status.Phase == corev1.PodRunning}
+	opt := cronruns.LogOptions{Follow: follow}
 	if tail := q.Get("tailLines"); tail != "" {
 		if n, err := strconv.ParseInt(tail, 10, 64); err == nil {
 			opt.TailLines = &n
@@ -634,10 +626,14 @@ func (s *Server) handleJournalPodLogs(w http.ResponseWriter, r *http.Request, po
 	if !notBefore.IsZero() && (opt.Since.IsZero() || opt.Since.Before(notBefore)) {
 		opt.Since = notBefore
 	}
-	args := src.LogArgsForUnit(unit, container, invocationID, opt)
-	timestamps := q.Get("timestamps") == "true"
+	return opt, q.Get("timestamps") == "true"
+}
 
-	if opt.Follow && src.Stream != nil {
+// serveJournalLogs writes the journalctl output selected by args. A follow
+// request streams when the Source supports it and otherwise returns what the
+// journal holds and ends.
+func (s *Server) serveJournalLogs(w http.ResponseWriter, r *http.Request, src *cronruns.Source, args []string, follow, timestamps bool) {
+	if follow && src.Stream != nil {
 		rc, wait, err := src.Stream(r.Context(), "journalctl", args...)
 		if err != nil {
 			s.respondStatus(w, http.StatusInternalServerError, "InternalError", "journalctl: %v", err)
@@ -680,6 +676,40 @@ func (s *Server) handleJournalPodLogs(w http.ResponseWriter, r *http.Request, po
 	for _, line := range bytes.Split(out, []byte("\n")) {
 		writeJournalLogLine(w, line, timestamps)
 	}
+}
+
+// handleJournalPodLogs serves a synthetic pod's log subresource from one
+// systemd unit. The invocation id annotation selects the newest run; without
+// it every run of the unit is returned. notBefore, when set, floors the
+// journal selection so a recreated pod does not show its predecessor's runs;
+// a later sinceSeconds or sinceTime still wins.
+func (s *Server) handleJournalPodLogs(w http.ResponseWriter, r *http.Request, pod *corev1.Pod, unit, container string, notBefore time.Time) {
+	src := s.config.CronRuns
+	if src == nil {
+		s.respondStatus(w, http.StatusNotFound, "NotFound", "pod %q not found", pod.Name)
+		return
+	}
+	invocationID := pod.Annotations[cronRunInvocationAnnotation]
+	follow := r.URL.Query().Get("follow") == "true" && pod.Status.Phase == corev1.PodRunning
+	opt, timestamps := journalLogOptions(src, r, follow, notBefore)
+	args := src.LogArgsForUnit(unit, container, invocationID, opt)
+	s.serveJournalLogs(w, r, src, args, opt.Follow, timestamps)
+}
+
+// handleJournalContainerLogs serves the output of one Podman container from
+// the journal by CONTAINER_NAME. It is the fallback for an ephemeral container
+// that has already been removed: Kubernetes keeps a debug container's logs for
+// the pod's lifetime. notBefore floors the selection at the container's start,
+// so a debug container of a previous pod with the same name is not shown.
+func (s *Server) handleJournalContainerLogs(w http.ResponseWriter, r *http.Request, container string, notBefore time.Time, follow bool) {
+	src := s.config.CronRuns
+	if src == nil {
+		s.respondStatus(w, http.StatusNotFound, "NotFound", "pod not found")
+		return
+	}
+	opt, timestamps := journalLogOptions(src, r, follow, notBefore)
+	args := src.ContainerLogArgs(container, opt)
+	s.serveJournalLogs(w, r, src, args, opt.Follow, timestamps)
 }
 
 // writeJournalLogLine prints one journal JSON entry as a log line, optionally

@@ -74,7 +74,7 @@ func ephemeralPodmanRunArgs(o ephemeralRunOptions) []string {
 	// --replace: the entry was just validated as new for this pod, so a
 	// container that already has this name is a leftover (for example of a
 	// deleted pod with the same name) and must not block the start.
-	args := []string{"run", "-d", "--replace", "--name", o.PodmanName}
+	args := []string{"run", "-d", "--replace", "--name", o.PodmanName, "--log-driver", "journald"}
 	if o.Container.Stdin {
 		args = append(args, "-i")
 	}

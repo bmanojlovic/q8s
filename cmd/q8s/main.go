@@ -1025,8 +1025,13 @@ func reconcileOnce(st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc) m
 		}
 		st.UpdatePodPhaseState(pod.Namespace, pod.Name, unitPhase(pod, state, appInfos), obs)
 		// Exited is systemd's auto-restart window, the only time the ended
-		// run's exit status is still readable.
-		st.UpdatePodRestartInfo(pod.Namespace, pod.Name, int32(state.NRestarts), int32(state.ExitCode), state.Sub == "auto-restart")
+		// run's exit status is still readable. The app container's ID tells
+		// a new container instance, so a manual restart counts too.
+		appID := ""
+		if len(appInfos) > 0 {
+			appID = appInfos[0].ID
+		}
+		st.UpdatePodRestartInfo(pod.Namespace, pod.Name, int32(state.NRestarts), appID, int32(state.ExitCode), state.Sub == "auto-restart")
 	}
 	for _, dep := range st.AllDeployments() {
 		n := int32(1)

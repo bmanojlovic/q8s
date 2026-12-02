@@ -236,6 +236,36 @@ func TestLogArgs(t *testing.T) {
 	}
 }
 
+func TestContainerLogArgs(t *testing.T) {
+	src := &Source{Rootful: false}
+	tail := int64(25)
+	since := time.Unix(1700000123, 0)
+	args := src.ContainerLogArgs("default_web__debug_debugger", LogOptions{TailLines: &tail, Since: since, Follow: true})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--user",
+		"CONTAINER_NAME=default_web__debug_debugger",
+		"-o json",
+		"-n 25",
+		"--since @1700000123",
+		"-f",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("ContainerLogArgs %q missing %q", joined, want)
+		}
+	}
+	if strings.Contains(joined, "-u ") {
+		t.Fatalf("ContainerLogArgs must not select a unit: %v", args)
+	}
+
+	rootful := (&Source{Rootful: true}).ContainerLogArgs("default_web__debug_debugger", LogOptions{})
+	for _, a := range rootful {
+		if a == "--user" {
+			t.Fatalf("rootful ContainerLogArgs must not get --user: %v", rootful)
+		}
+	}
+}
+
 func TestNames(t *testing.T) {
 	if got := UnitName("default", "cron"); got != "default_cron__cron.service" {
 		t.Fatalf("UnitName = %q", got)

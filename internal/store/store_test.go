@@ -637,7 +637,7 @@ func TestUpdatePodPhaseStateWaitingWithoutContainer(t *testing.T) {
 
 	// While the unit is active but Podman lists no container yet, a
 	// container that already crash-looped is reported as CrashLoopBackOff.
-	st.UpdatePodRestartInfo("default", "app", 1, 1, true)
+	st.UpdatePodRestartInfo("default", "app", 1, "", 1, true)
 	st.UpdatePodPhaseState("default", "app", corev1.PodRunning, store.ContainerSyncState{Seen: false})
 	pod, _ = st.GetPod("default", "app")
 	cs = pod.Status.ContainerStatuses[0]
@@ -650,7 +650,7 @@ func TestUpdatePodRestartInfo(t *testing.T) {
 	st := newStore(t)
 	st.CreatePod(makePod("default", "app", "img"))
 
-	st.UpdatePodRestartInfo("default", "app", 3, 1, true)
+	st.UpdatePodRestartInfo("default", "app", 3, "", 1, true)
 	pod, err := st.GetPod("default", "app")
 	if err != nil {
 		t.Fatal(err)
@@ -676,7 +676,7 @@ func TestUpdatePodRestartInfo(t *testing.T) {
 func TestUpdatePodRestartInfoCleanExit(t *testing.T) {
 	st := newStore(t)
 	st.CreatePod(makePod("default", "app", "img"))
-	st.UpdatePodRestartInfo("default", "app", 0, 0, true)
+	st.UpdatePodRestartInfo("default", "app", 0, "", 0, true)
 	pod, _ := st.GetPod("default", "app")
 	if pod.Status.ContainerStatuses[0].LastTerminationState.Terminated.Reason != "Completed" {
 		t.Errorf("expected reason Completed for exit code 0, got %q",
@@ -689,7 +689,7 @@ func TestUpdatePodRestartInfoNotExitedYet(t *testing.T) {
 	st.CreatePod(makePod("default", "app", "img"))
 	// hasExited=false (unit still on its first, still-running attempt) — no
 	// termination info should be recorded, only the restart count.
-	st.UpdatePodRestartInfo("default", "app", 0, 0, false)
+	st.UpdatePodRestartInfo("default", "app", 0, "", 0, false)
 	pod, _ := st.GetPod("default", "app")
 	if pod.Status.ContainerStatuses[0].LastTerminationState.Terminated != nil {
 		t.Error("expected no LastTerminationState before the unit has exited once")
@@ -699,7 +699,66 @@ func TestUpdatePodRestartInfoNotExitedYet(t *testing.T) {
 func TestUpdatePodRestartInfoMissing(t *testing.T) {
 	st := newStore(t)
 	// Should not panic on missing pod
-	st.UpdatePodRestartInfo("default", "ghost", 1, 1, true)
+	st.UpdatePodRestartInfo("default", "ghost", 1, "", 1, true)
+}
+
+// systemd resets NRestarts on a manual restart. restartCount counts new
+// container instances, never decreases, and does not count one automatic
+// restart twice when NRestarts and the new container are seen in different
+// passes.
+func TestUpdatePodRestartInfoCountsManualRestart(t *testing.T) {
+	st := newStore(t)
+	if _, err := st.CreatePod(makePod("default", "manual", "img")); err != nil {
+		t.Fatal(err)
+	}
+	count := func() int32 {
+		pod, err := st.GetPod("default", "manual")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pod.Status.ContainerStatuses[0].RestartCount
+	}
+	step := func(what string, nRestarts int32, id string, want int32) {
+		t.Helper()
+		st.UpdatePodRestartInfo("default", "manual", nRestarts, id, 0, false)
+		if got := count(); got != want {
+			t.Fatalf("%s: restartCount = %d, want %d", what, got, want)
+		}
+	}
+	step("first start", 0, "aaa", 0)
+	step("same container again", 0, "aaa", 0)
+	step("manual restart", 0, "bbb", 1)
+	step("replay", 0, "bbb", 1)
+	step("automatic restart in one pass", 1, "ccc", 2)
+	step("automatic restart, no container listed yet", 2, "", 3)
+	step("its container appears", 2, "ddd", 3)
+	step("manual restart resets NRestarts", 0, "eee", 4)
+	step("lower NRestarts, same container", 0, "eee", 4)
+	step("crash loop not listed", 3, "", 7)
+	step("next listed container", 3, "fff", 7)
+
+	pod, _ := st.GetPod("default", "manual")
+	if got := pod.Status.ContainerStatuses[0].ContainerID; got != "podman://fff" {
+		t.Fatalf("containerID = %q", got)
+	}
+}
+
+// TestUpdatePodRestartInfoAfterServerRestart: a new store (q8s restarted)
+// keeps the stored count and does not add restarts on its first pass.
+func TestUpdatePodRestartInfoAfterServerRestart(t *testing.T) {
+	st := newStore(t)
+	if _, err := st.CreatePod(makePod("default", "keep", "img")); err != nil {
+		t.Fatal(err)
+	}
+	st.UpdatePodRestartInfo("default", "keep", 0, "aaa", 0, false)
+	st.UpdatePodRestartInfo("default", "keep", 0, "bbb", 0, false)
+	st.UpdatePodRestartInfo("default", "keep", 2, "ccc", 0, false)
+	st.ForgetRestartSeenForTest()
+	st.UpdatePodRestartInfo("default", "keep", 2, "ccc", 0, false)
+	pod, _ := st.GetPod("default", "keep")
+	if got := pod.Status.ContainerStatuses[0].RestartCount; got != 3 {
+		t.Fatalf("restartCount after server restart = %d, want 3", got)
+	}
 }
 
 // --- Service ---
@@ -1517,7 +1576,7 @@ func TestWaitingReasonFollowsRestartInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.UpdatePodPhaseState("default", "cl", corev1.PodRunning, store.ContainerSyncState{})
-	s.UpdatePodRestartInfo("default", "cl", 1, 3, true)
+	s.UpdatePodRestartInfo("default", "cl", 1, "", 3, true)
 	p, _ := s.GetPod("default", "cl")
 	w := p.Status.ContainerStatuses[0].State.Waiting
 	if w == nil || w.Reason != "CrashLoopBackOff" {
@@ -1566,7 +1625,7 @@ func TestLastStateStartedAtIsTheEndedRun(t *testing.T) {
 	st.UpdatePodPhaseState("default", "r", corev1.PodRunning, store.ContainerSyncState{Phase: corev1.PodRunning, StartedAt: run1, Seen: true})
 	// The container exits and is removed (--rm): podman lists nothing.
 	st.UpdatePodPhaseState("default", "r", corev1.PodRunning, store.ContainerSyncState{})
-	st.UpdatePodRestartInfo("default", "r", 1, 3, true)
+	st.UpdatePodRestartInfo("default", "r", 1, "", 3, true)
 	p, _ := st.GetPod("default", "r")
 	if got := p.Status.ContainerStatuses[0].LastTerminationState.Terminated.StartedAt.Time; !got.Equal(run1) {
 		t.Fatalf("restart 1 startedAt = %v, want %v", got, run1)
@@ -1575,7 +1634,7 @@ func TestLastStateStartedAtIsTheEndedRun(t *testing.T) {
 	run2 := run1.Add(10 * time.Second)
 	st.UpdatePodPhaseState("default", "r", corev1.PodRunning, store.ContainerSyncState{Phase: corev1.PodRunning, StartedAt: run2, Seen: true})
 	st.UpdatePodPhaseState("default", "r", corev1.PodRunning, store.ContainerSyncState{})
-	st.UpdatePodRestartInfo("default", "r", 2, 3, true)
+	st.UpdatePodRestartInfo("default", "r", 2, "", 3, true)
 	p, _ = st.GetPod("default", "r")
 	if got := p.Status.ContainerStatuses[0].LastTerminationState.Terminated.StartedAt.Time; !got.Equal(run2) {
 		t.Fatalf("restart 2 startedAt = %v, want %v (not the older run)", got, run2)
@@ -1595,11 +1654,11 @@ func TestLastStateSurvivesTheNextRun(t *testing.T) {
 	st.UpdatePodPhaseState("default", "n", corev1.PodRunning, store.ContainerSyncState{Phase: corev1.PodRunning, StartedAt: run1, Seen: true})
 	// Auto-restart window: container gone, systemd reports exit 3.
 	st.UpdatePodPhaseState("default", "n", corev1.PodRunning, store.ContainerSyncState{})
-	st.UpdatePodRestartInfo("default", "n", 0, 3, true)
-	st.UpdatePodRestartInfo("default", "n", 0, 3, true) // same window again: no change
+	st.UpdatePodRestartInfo("default", "n", 0, "", 3, true)
+	st.UpdatePodRestartInfo("default", "n", 0, "", 3, true) // same window again: no change
 	// Next run: counter up, status 0, not exited.
 	st.UpdatePodPhaseState("default", "n", corev1.PodRunning, store.ContainerSyncState{Phase: corev1.PodRunning, StartedAt: run2, Seen: true})
-	st.UpdatePodRestartInfo("default", "n", 1, 0, false)
+	st.UpdatePodRestartInfo("default", "n", 1, "", 0, false)
 	p, _ := st.GetPod("default", "n")
 	cs := p.Status.ContainerStatuses[0]
 	last := cs.LastTerminationState.Terminated

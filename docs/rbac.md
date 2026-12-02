@@ -89,6 +89,7 @@ remain governed by RBAC.
 - `spec.hostIPC: true`
 - `spec.hostNetwork: true`
 - `spec.hostUsers: true`
+- any `spec.volumes[i].hostPath` volume
 - a PersistentVolumeClaim whose resolved storage class is `hostpath` (an
   empty `storageClassName` resolves to `standard`, so it is not host access)
   or, on such a claim, the `q8s.io/host-path` annotation
@@ -97,11 +98,13 @@ remain governed by RBAC.
 - a Service with `spec.type: ExternalName`
 
 Most of these fields either disable the rootful user namespace, join a host
-namespace or join every namespace network. An ExternalName Service is host
-access because Traefik is attached to every namespace network: a name outside
-the pod network can resolve to another namespace's internal address. All of
-them are equivalent to root on the host, so a q8s administrator is trusted
-like root on the machine (or the owner of the account, rootless).
+namespace or join every namespace network. A hostPath volume also bind-mounts
+part of the host filesystem into the container with the host's own owners and
+labels. An ExternalName Service is host access because Traefik is attached to
+every namespace network: a name outside the pod network can resolve to
+another namespace's internal address. All of them are equivalent to root on
+the host, so a q8s administrator is trusted like root on the machine (or the
+owner of the account, rootless).
 Creating an ExternalName Service, or changing a Service so it stays or
 becomes ExternalName, requires an administrator. Changing an ExternalName
 Service to another type is allowed for an ordinary user, and reading, listing

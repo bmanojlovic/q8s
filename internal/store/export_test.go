@@ -25,3 +25,11 @@ func SetSnapshotIntervalForTest(d time.Duration) func() {
 		snapshotInterval = old
 	}
 }
+
+// ForgetRestartSeenForTest drops the in-memory restart bookkeeping, as a q8s
+// restart does.
+func (s *Store) ForgetRestartSeenForTest() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.restartSeen = nil
+}

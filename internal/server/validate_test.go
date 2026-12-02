@@ -187,3 +187,104 @@ func TestValidateEphemeralContainersRejectedInPodTemplates(t *testing.T) {
 		t.Fatalf("a Pod with stored ephemeral containers was rejected: %v", err)
 	}
 }
+
+// TestValidateVolumesHostPath covers the path and type rules of a hostPath
+// volume. The type is intent only, but an unknown value is rejected instead
+// of being passed to podman.
+func TestValidateVolumesHostPath(t *testing.T) {
+	hostPathType := func(value corev1.HostPathType) *corev1.HostPathType {
+		return &value
+	}
+	tests := []struct {
+		name    string
+		path    string
+		typ     *corev1.HostPathType
+		wantErr string
+	}{
+		{"root", "/", hostPathType(corev1.HostPathDirectory), ""},
+		{"unset type", "/srv/data", nil, ""},
+		{"empty type", "/srv/data", hostPathType(""), ""},
+		{"DirectoryOrCreate", "/srv/data", hostPathType(corev1.HostPathDirectoryOrCreate), ""},
+		{"File", "/srv/data/file", hostPathType(corev1.HostPathFile), ""},
+		{"FileOrCreate", "/srv/data/file", hostPathType(corev1.HostPathFileOrCreate), ""},
+		{"Socket", "/run/demo.sock", hostPathType(corev1.HostPathSocket), ""},
+		{"CharDevice", "/dev/null", hostPathType(corev1.HostPathCharDev), ""},
+		{"BlockDevice", "/dev/sda", hostPathType(corev1.HostPathBlockDev), ""},
+		{"relative path", "srv/data", nil, "must be an absolute, clean path"},
+		{"dot dot", "/srv/../data", nil, "must be an absolute, clean path"},
+		{"trailing slash", "/srv/data/", nil, "must be an absolute, clean path"},
+		{"colon", "/srv/da:ta", nil, "must not contain ':' or ','"},
+		{"comma", "/srv/da,ta", nil, "must not contain ':' or ','"},
+		{"newline", "/srv/da\nta", nil, "must be an absolute path with no control characters"},
+		{"unknown type", "/srv/data", hostPathType("Bogus"), `Unsupported value: "Bogus"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "demo-app", Image: "busybox:1.36"}},
+				Volumes: []corev1.Volume{{
+					Name: "host-root",
+					VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+						Path: tc.path,
+						Type: tc.typ,
+					}},
+				}},
+			}
+			err := validateVolumes(spec)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want an error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestValidateVolumesHostPathSubPath: the renderer has no subPath support for
+// any volume, so a hostPath mount must reject it instead of silently mounting
+// the whole host directory.
+func TestValidateVolumesHostPathSubPath(t *testing.T) {
+	tests := []struct {
+		name    string
+		init    bool
+		mount   corev1.VolumeMount
+		wantErr string
+	}{
+		{
+			name:    "subPath on a container",
+			mount:   corev1.VolumeMount{Name: "host-root", MountPath: "/host", SubPath: "etc"},
+			wantErr: "spec.containers[0].volumeMounts[0].subPath",
+		},
+		{
+			name:    "subPathExpr on an init container",
+			init:    true,
+			mount:   corev1.VolumeMount{Name: "host-root", MountPath: "/host", SubPathExpr: "$(POD_NAME)"},
+			wantErr: "spec.initContainers[0].volumeMounts[0].subPathExpr",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			container := corev1.Container{Name: "demo-app", Image: "busybox:1.36", VolumeMounts: []corev1.VolumeMount{tc.mount}}
+			spec := &corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "demo-app", Image: "busybox:1.36"}},
+				Volumes: []corev1.Volume{{
+					Name:         "host-root",
+					VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}},
+				}},
+			}
+			if tc.init {
+				spec.InitContainers = []corev1.Container{container}
+			} else {
+				spec.Containers = []corev1.Container{container}
+			}
+			err := validateVolumes(spec)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want an error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}

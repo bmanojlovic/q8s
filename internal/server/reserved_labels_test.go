@@ -8,7 +8,7 @@ import "testing"
 // credential) through io.kubernetes.pod.name.
 func TestPodRejectsReservedContainerLabels(t *testing.T) {
 	ts, _ := newTestServer(t)
-	for _, key := range []string{"io.kubernetes.pod.name", "io.kubernetes.pod.namespace", "PODMAN_SYSTEMD_UNIT", "app.kubernetes.io/managed-by", "q8s.io/template-hash"} {
+	for _, key := range []string{"io.kubernetes.pod.name", "io.kubernetes.pod.namespace", "PODMAN_SYSTEMD_UNIT", "q8s.io/template-hash"} {
 		body := map[string]interface{}{
 			"apiVersion": "v1",
 			"kind":       "Pod",
@@ -26,4 +26,27 @@ func TestPodRejectsReservedContainerLabels(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
+}
+
+// TestPodAcceptsManagedByLabel: app.kubernetes.io/managed-by is an ordinary
+// pod label (kubectl debug node sets it); it is kept on the pod and not
+// copied onto the container, where q8s's own value stays.
+func TestPodAcceptsManagedByLabel(t *testing.T) {
+	ts, _ := newTestServer(t)
+	body := map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]interface{}{
+			"name": "debugger", "namespace": "default",
+			"labels": map[string]interface{}{"app.kubernetes.io/managed-by": "kubectl-debug"},
+		},
+		"spec": map[string]interface{}{
+			"containers": []interface{}{map[string]interface{}{"name": "app", "image": "busybox"}},
+		},
+	}
+	resp := post(t, ts.URL+"/api/v1/namespaces/default/pods", body)
+	if resp.StatusCode != 201 {
+		t.Errorf("status %d, want 201", resp.StatusCode)
+	}
+	resp.Body.Close()
 }
