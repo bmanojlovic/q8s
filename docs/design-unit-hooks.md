@@ -79,8 +79,9 @@ The helper waits at most 30 s for the answer.
   element above it.
 - Units get one `ExecStartPre`/`ExecStartPost` pair; the hook socket is its
   own socket unit, `q8s-hook.socket` (`FileDescriptorName=hook`,
-  `SocketMode=0600`), pulled in by `q8s.socket` (`Wants=`) and stopped with
-  it (`PartOf=`), because systemd gives one name and one mode to all streams
+  `SocketMode=0600`), pulled in by `q8s.socket` (`Wants=`) and bound to it
+  (`BindsTo=`, `After=`): it is never up without `q8s.socket`, so it never
+  takes the hook path from a `q8s serve` running outside systemd, because systemd gives one name and one mode to all streams
   of a socket unit.
 - A unit with nothing to do gets `OK` immediately; the cost is one exec of
   the q8s binary and one round trip (tens of milliseconds).

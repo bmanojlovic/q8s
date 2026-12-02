@@ -437,7 +437,7 @@ func TestSocketUnitHasHookStreamAndRewritesOnUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"ListenStream=%t/q8s/hook.sock\n", "FileDescriptorName=hook\n", "SocketMode=0600\n", "Service=q8s-api.service\n", "PartOf=q8s.socket\n"} {
+	for _, want := range []string{"ListenStream=%t/q8s/hook.sock\n", "FileDescriptorName=hook\n", "SocketMode=0600\n", "Service=q8s-api.service\n", "BindsTo=q8s.socket\n", "After=q8s.socket\n"} {
 		if !strings.Contains(string(hook), want) {
 			t.Errorf("q8s-hook.socket is missing %q:\n%s", want, hook)
 		}

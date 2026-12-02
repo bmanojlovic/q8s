@@ -633,7 +633,9 @@ func installSystemdUnits(cfg InstallConfig) error {
 	// q8s.socket pulls in q8s-hook.socket, the unit hook socket
 	// (docs/design-unit-hooks.md). It is its own unit because systemd gives
 	// one FileDescriptorName= and one SocketMode= to all streams of a socket
-	// unit, and the hook socket needs its own name and 0600.
+	// unit, and the hook socket needs its own name and 0600. BindsTo= keeps
+	// it down whenever q8s.socket is not up, so it never takes the hook path
+	// from a q8s serve that runs outside systemd.
 	socketUnit := fmt.Sprintf(`[Unit]
 Description=q8s API Server Socket
 Wants=q8s-hook.socket
@@ -649,7 +651,8 @@ WantedBy=sockets.target
 `, port)
 	hookSocketUnit := `[Unit]
 Description=q8s unit hook socket
-PartOf=q8s.socket
+BindsTo=q8s.socket
+After=q8s.socket
 
 [Socket]
 ListenStream=%t/q8s/hook.sock
