@@ -59,6 +59,14 @@ func hostUsersPod(name, namespace string) *corev1.Pod {
 	return pod
 }
 
+func sysctlPod(name, namespace string) *corev1.Pod {
+	pod := hostAccessPod(name, namespace)
+	pod.Spec.SecurityContext = &corev1.PodSecurityContext{
+		Sysctls: []corev1.Sysctl{{Name: "net.ipv4.tcp_rmem", Value: "4096 87380 6291456"}},
+	}
+	return pod
+}
+
 func hostPathPod(name, namespace string) *corev1.Pod {
 	pod := hostAccessPod(name, namespace)
 	pod.Spec.Volumes = []corev1.Volume{{
@@ -239,6 +247,16 @@ func TestNonAdminCannotCreateHostAccessObjects(t *testing.T) {
 				return err == nil
 			},
 			wantReason: "spec.volumes[0].hostPath",
+		},
+		{
+			name: "unsafe sysctl pod",
+			path: "/api/v1/namespaces/team/pods",
+			body: func(name string) interface{} { return sysctlPod(name, "team") },
+			exists: func(st *store.Store, name string) bool {
+				_, err := st.GetPod("team", name)
+				return err == nil
+			},
+			wantReason: "spec.securityContext.sysctls[0]",
 		},
 		{
 			name: "hostPath deployment",

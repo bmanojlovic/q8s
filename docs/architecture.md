@@ -226,6 +226,11 @@ without stopping its replica pods. `Foreground` is accepted and treated as
 - Machine ID: `/etc/machine-id`
 - Boot ID: `/proc/sys/kernel/random/boot_id`
 - Boot time (age): `unix.Sysinfo().Uptime`
+- Pod network: `spec.podCIDR` and `spec.podCIDRs`, derived from the
+  `q8s-{ns}` namespace network subnets (a covering `default_subnet_pools`
+  base from `containers.conf`, else the smallest covering IPv4 CIDR), cached
+  for at most 60 seconds and invalidated when a namespace network is created
+  or deleted. See [Nodes](resources.md#nodes).
 
 ## Version endpoint
 
@@ -238,6 +243,9 @@ without stopping its replica pods. `Foreground` is accepted and treated as
 - Memory: `MemTotal - MemAvailable` from `/proc/meminfo`
 
 `/apis/metrics.k8s.io/v1beta1/pods` runs `podman stats --no-stream` per container.
+The list forms return `NodeMetricsList`/`PodMetricsList`; a GET of one node or
+pod returns the corresponding `NodeMetrics`/`PodMetrics` object, and an
+unknown name is a Kubernetes Status 404, matching metrics-server.
 
 ## Security
 

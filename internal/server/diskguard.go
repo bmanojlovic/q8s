@@ -194,12 +194,17 @@ func (s *Server) diskPressureCondition(now, bootTime time.Time) map[string]inter
 // changes, as the kubelet does, so tools that read taints see the same state
 // as the DiskPressure condition.
 func (s *Server) nodeSpec() map[string]interface{} {
+	spec := map[string]interface{}{}
+	if cidr := s.nodePodCIDR(); cidr != "" {
+		// Kubernetes allows at most one pod CIDR per IP family; q8s has one
+		// IPv4 pod network assembled from its namespace networks.
+		spec["podCIDR"] = cidr
+		spec["podCIDRs"] = []string{cidr}
+	}
 	if low, _ := s.diskPressureLow(); low {
-		return map[string]interface{}{
-			"taints": []map[string]interface{}{
-				{"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"},
-			},
+		spec["taints"] = []map[string]interface{}{
+			{"key": "node.kubernetes.io/disk-pressure", "effect": "NoSchedule"},
 		}
 	}
-	return map[string]interface{}{}
+	return spec
 }

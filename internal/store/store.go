@@ -1626,6 +1626,16 @@ func (s *Store) UpdatePodPhaseState(ns, name string, phase corev1.PodPhase, obs 
 		if !ok {
 			return false, nil
 		}
+		if configWaitPod(pod) {
+			// No unit exists while the configuration reference is missing.
+			// Keep the waiting marker and its container statuses; only the
+			// standard conditions are refreshed around the marker.
+			if syncPodConditions(pod) {
+				pod.ResourceVersion = s.incRV()
+				return true, nil
+			}
+			return false, nil
+		}
 		if previousContainer(pod, obs) {
 			phase = corev1.PodPending
 			obs = ContainerSyncState{}
@@ -1871,6 +1881,15 @@ func (s *Store) UpdatePodContainerPhases(ns, name string, phase corev1.PodPhase,
 		key := types.NamespacedName{Namespace: ns, Name: name}
 		pod, ok := s.pods[key]
 		if !ok {
+			return false, nil
+		}
+		if configWaitPod(pod) {
+			// See UpdatePodPhaseState: the marked pod has no unit yet, so a
+			// status sync must not replace its waiting container states.
+			if syncPodConditions(pod) {
+				pod.ResourceVersion = s.incRV()
+				return true, nil
+			}
 			return false, nil
 		}
 		phaseChanged = pod.Status.Phase != phase
@@ -2175,6 +2194,10 @@ func (s *Store) UpdatePodRestartInfo(ns, name string, restartCount int32, contai
 		if !ok {
 			return false, nil
 		}
+		if configWaitPod(pod) {
+			// A marked pod has no unit; keep its waiting status untouched.
+			return false, nil
+		}
 		if len(pod.Status.ContainerStatuses) == 0 && len(pod.Spec.Containers) > 0 {
 			pod.Status.ContainerStatuses = make([]corev1.ContainerStatus, len(pod.Spec.Containers))
 			for i, c := range pod.Spec.Containers {
@@ -2342,6 +2365,37 @@ func isPVCWaitCondition(c corev1.PodCondition) bool {
 		strings.HasSuffix(c.Message, `" is being deleted`)
 }
 
+// isConfigWaitCondition reports whether c is the server-owned marker written
+// while a pod waits for a missing Secret or ConfigMap. Like the PVC marker it
+// is not derived from container state, so status sync must preserve it (and
+// the waiting container statuses) instead of replacing it with the ordinary
+// Pending/ContainerCreating shape.
+func isConfigWaitCondition(c corev1.PodCondition) bool {
+	if c.Type != corev1.PodConditionType("PodReadyToStartContainers") || c.Status != corev1.ConditionFalse {
+		return false
+	}
+	if c.Reason != "CreateContainerConfigError" && c.Reason != "ContainerCreating" {
+		return false
+	}
+	for _, prefix := range []string{`secret "`, `configmap "`} {
+		if strings.HasPrefix(c.Message, prefix) && strings.HasSuffix(c.Message, `" not found`) {
+			return true
+		}
+	}
+	return strings.HasPrefix(c.Message, "couldn't find key ") &&
+		(strings.Contains(c.Message, " in Secret ") || strings.Contains(c.Message, " in ConfigMap "))
+}
+
+// configWaitPod reports whether pod carries the Secret/ConfigMap wait marker.
+func configWaitPod(pod *corev1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if isConfigWaitCondition(c) {
+			return true
+		}
+	}
+	return false
+}
+
 // syncPodConditions derives the pod conditions from the container statuses:
 // PodScheduled is always true on the single node, Initialized follows the init
 // containers, and Ready and ContainersReady follow the app containers' ready
@@ -2373,9 +2427,22 @@ func syncPodConditions(pod *corev1.Pod) bool {
 	if hasWaitCond && isPVCWaitCondition(waitCond) {
 		waitingClaim = true
 	}
-	changed := len(pod.Status.Conditions) != len(order)
+	var configWaitCond corev1.PodCondition
+	hasConfigWait := false
+	for _, c := range pod.Status.Conditions {
+		if isConfigWaitCondition(c) {
+			configWaitCond = c
+			hasConfigWait = true
+			break
+		}
+	}
+	wantLen := len(order)
+	if hasConfigWait {
+		wantLen++
+	}
+	changed := len(pod.Status.Conditions) != wantLen
 	now := metav1.Now()
-	conds := make([]corev1.PodCondition, 0, len(order))
+	conds := make([]corev1.PodCondition, 0, wantLen)
 	for _, t := range order {
 		if t == corev1.PodScheduled && waitingClaim {
 			// Keep the marker, including its message and transition time,
@@ -2393,6 +2460,9 @@ func syncPodConditions(pod *corev1.Pod) bool {
 			changed = true
 		}
 		conds = append(conds, c)
+	}
+	if hasConfigWait {
+		conds = append(conds, configWaitCond)
 	}
 	if changed {
 		pod.Status.Conditions = conds

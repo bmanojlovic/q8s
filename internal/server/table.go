@@ -138,6 +138,12 @@ func podStatus(p *corev1.Pod) string {
 	if p.DeletionTimestamp != nil {
 		return "Terminating"
 	}
+	// The Secret/ConfigMap wait marker carries the reason a kubelet would
+	// show, even before a container status exists or while init containers
+	// have not started.
+	if reason, _, ok := configWaitFromPod(p); ok {
+		return reason
+	}
 	// Init containers have their own STATUS prefix, as in kubectl. Once all of
 	// them finished (Initialized), the pod status falls through to the app
 	// containers below.

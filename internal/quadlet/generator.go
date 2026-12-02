@@ -445,6 +445,9 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 
 	writeResourceLimits(&b, spec.Containers[0].Resources.Limits)
 	writePodRunFlags(&b, spec, spec.Containers[0])
+	if err := writeContainerSysctls(&b, spec); err != nil {
+		return nil, err
+	}
 
 	if envFile != "" {
 		if err := validatePath("envFile", envFile); err != nil {
@@ -806,6 +809,9 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 
 	writeResourceLimits(&b, spec.Containers[0].Resources.Limits)
 	writePodRunFlags(&b, spec, spec.Containers[0])
+	if err := writeContainerSysctls(&b, spec); err != nil {
+		return nil, err
+	}
 
 	if envFile != "" {
 		if err := validatePath("envFile", envFile); err != nil {

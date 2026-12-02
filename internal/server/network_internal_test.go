@@ -37,6 +37,7 @@ type netTestCall struct {
 type fakeNetTestOps struct {
 	mu           sync.Mutex
 	subnets      map[string]string
+	pools        []string
 	ensures      []string
 	connects     []netTestCall
 	disconnects  []netTestCall
@@ -58,6 +59,14 @@ func (f *fakeNetTestOps) NetworkSubnet(name string) (string, error) {
 		return "", fmt.Errorf("no such network %s", name)
 	}
 	return subnet, nil
+}
+
+// SubnetPools makes the fake satisfy subnetPoolOps. An empty list keeps the
+// default behaviour of falling back to the smallest covering CIDR.
+func (f *fakeNetTestOps) SubnetPools() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.pools...)
 }
 
 func (f *fakeNetTestOps) NetworkConnect(network, container, ip string) error {

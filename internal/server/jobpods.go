@@ -306,6 +306,28 @@ func (s *Server) jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Po
 		}
 	}
 
+	if reason, message, ok := jobConfigWaitFromStatus(job); ok {
+		// The Job is held back by a missing Secret or ConfigMap. The derived
+		// Pod is what kubectl lists, so it carries the same waiting state a
+		// stored Pod gets; no unit exists until the reference appears.
+		pod.Status.Phase = corev1.PodPending
+		pod.Status.Conditions = []corev1.PodCondition{{
+			Type:               configWaitConditionType,
+			Status:             corev1.ConditionFalse,
+			Reason:             reason,
+			Message:            message,
+			LastTransitionTime: job.CreationTimestamp,
+		}}
+		if containerName != "" {
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name:  containerName,
+				Image: containerImage,
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: message}},
+			}}
+		}
+		return pod
+	}
+
 	if run == nil {
 		return pod
 	}

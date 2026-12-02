@@ -329,6 +329,11 @@ func (s *Server) StartPodsWaitingForClaims() {
 			s.startWaitingCronJob(cj.Namespace, cj.Name)
 		}
 	}
+
+	// The same pass also retries pods held back by a missing Secret or
+	// ConfigMap. Both waits are marker-driven and independent, so one sync
+	// pass (and the startup call) covers them without another callback.
+	s.startPodsWaitingForConfigRefs("", false)
 }
 
 // The start helpers below take the same locks an API write of the object

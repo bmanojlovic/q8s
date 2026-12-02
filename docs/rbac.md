@@ -94,6 +94,10 @@ remain governed by RBAC.
 - `spec.hostIPC: true`
 - `spec.hostNetwork: true`
 - `spec.hostUsers: true`
+- any `spec.securityContext.sysctls[i]` outside the Kubernetes safe set; the
+  safe set (`kernel.shm_rmid_forced`, the `net.ipv4.*` port, ping, keepalive
+  and syncookie names listed in [configuration.md](configuration.md#host-access))
+  stays available to ordinary users
 - any `spec.volumes[i].hostPath` volume
 - a PersistentVolumeClaim whose resolved storage class is `hostpath` (an
   empty `storageClassName` resolves to `standard`, so it is not host access)

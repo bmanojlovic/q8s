@@ -336,6 +336,9 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 // here: network, published ports, /dev/shm and labels are pod-level because
 // all containers in the pod share them.
 func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks []NetworkAttachment, identity *workloadIdentity) ([]byte, error) {
+	if err := ValidateSysctls(pod.Spec); err != nil {
+		return nil, err
+	}
 	var b strings.Builder
 
 	b.WriteString("[Pod]\n")
@@ -390,6 +393,12 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 	// memory size limit belongs on the pod.
 	if size, ok := podShmSize(pod); ok {
 		b.WriteString(fmt.Sprintf("ShmSize=%d\n", size))
+	}
+
+	// Sysctls belong to the network and IPC namespaces shared by every
+	// container in the pod, so they are pod-level.
+	if err := writePodSysctls(&b, pod.Spec); err != nil {
+		return nil, err
 	}
 
 	if err := writePodLabels(&b, pod, "", identity); err != nil {
@@ -510,6 +519,14 @@ func renderContainer(r containerRender) ([]byte, error) {
 
 	if c.SecurityContext != nil && c.SecurityContext.RunAsUser != nil {
 		b.WriteString(fmt.Sprintf("User=%d\n", *c.SecurityContext.RunAsUser))
+	}
+
+	// The standalone shape has no .pod unit, so the pod's sysctls belong to
+	// its only container. The pod shape writes them once on the .pod.
+	if r.standalone {
+		if err := writeContainerSysctls(&b, pod.Spec); err != nil {
+			return nil, err
+		}
 	}
 
 	writeResourceLimits(&b, c.Resources.Limits)

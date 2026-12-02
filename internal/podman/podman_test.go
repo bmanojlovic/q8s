@@ -110,3 +110,33 @@ func TestContainerInfoParsesExitTiming(t *testing.T) {
 		t.Errorf("StartedAt/ExitedAt = %d/%d, want 1700000000/1700000060", got[0].StartedAt, got[0].ExitedAt)
 	}
 }
+
+func TestParseDefaultSubnetPools(t *testing.T) {
+	contents := `
+[network]
+# default_subnet_pools = [
+#   { "base" = "10.99.0.0/16", "size" = 24 },
+# ]
+default_subnet_pools = [
+  { "base" = "10.88.0.0/16", "size" = 24 },
+  { "base" = "10.89.0.0/16", "size" = 24 },
+]
+`
+	pools, found := parseDefaultSubnetPools(contents)
+	if !found {
+		t.Fatal("default_subnet_pools not found")
+	}
+	want := []string{"10.88.0.0/16", "10.89.0.0/16"}
+	if len(pools) != len(want) || pools[0] != want[0] || pools[1] != want[1] {
+		t.Fatalf("pools = %v, want %v", pools, want)
+	}
+
+	pools, found = parseDefaultSubnetPools("[network]\ndefault_subnet = \"192.0.2.0/24\"\n")
+	if !found || len(pools) != 1 || pools[0] != "192.0.2.0/24" {
+		t.Fatalf("default_subnet = %v, found=%v", pools, found)
+	}
+
+	if _, found := parseDefaultSubnetPools("[network]\n"); found {
+		t.Fatal("empty config reported a pool")
+	}
+}

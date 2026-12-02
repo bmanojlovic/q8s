@@ -750,6 +750,9 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec) error {
 	if err := validateVolumes(spec); err != nil {
 		return err
 	}
+	if err := validatePodSysctls(kind, spec); err != nil {
+		return err
+	}
 	if err := validatePodExecStrings(kind, spec); err != nil {
 		return err
 	}
@@ -844,6 +847,22 @@ func validatePodProbes(kind string, spec *corev1.PodSpec) error {
 		if err := quadlet.ValidateProbes(c); err != nil {
 			return fmt.Errorf("%s: init container %q: %w", kind, c.Name, err)
 		}
+	}
+	return nil
+}
+
+// validatePodSysctls rejects a sysctl q8s cannot render or that conflicts with
+// the pod's host namespaces. It reuses quadlet.ValidateSysctls, the same rule
+// every render path applies, so a bad sysctl gets 422 at the API instead of
+// being stored and then failing to generate a unit. Namespaced sysctls outside
+// the Kubernetes safe set pass here and are made administrator-only by
+// quadlet.HostAccessReasons.
+func validatePodSysctls(kind string, spec *corev1.PodSpec) error {
+	if spec == nil {
+		return nil
+	}
+	if err := quadlet.ValidateSysctls(*spec); err != nil {
+		return fmt.Errorf("%s: %w", kind, err)
 	}
 	return nil
 }

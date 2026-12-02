@@ -615,6 +615,8 @@ func cmdServe() {
 	srv.RestoreProjectedVolumes()
 	ensureNamespaceNetworks(d.quadletDir, mgr, st)
 	srv.ReconcileQuadlets()
+	// This pass retries workloads held back by a missing PVC or by a missing
+	// Secret/ConfigMap reference; both are marked on the stored object.
 	srv.StartPodsWaitingForClaims()
 	srv.FinishTerminatingPVCs()
 	srv.ReconcileNetworkAttachments()
@@ -1294,8 +1296,9 @@ func syncLoop(ctx context.Context, st *store.Store, mgr *systemd.Manager, jobRun
 		before := servablePods(st.AllPods())
 		live := reconcileOnce(st, mgr, jobRuns)
 		if startPodsWaitingForClaims != nil {
-			// Retry pods held back by a missing claim. The callback walks
-			// the in-memory store and does nothing when no pod is waiting.
+			// Retry pods held back by a missing claim, Secret or ConfigMap.
+			// The callback walks the in-memory store and does nothing when
+			// no workload is waiting.
 			startPodsWaitingForClaims()
 		}
 		if finishTerminatingPVCs != nil {

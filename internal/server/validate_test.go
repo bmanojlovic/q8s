@@ -343,3 +343,32 @@ func TestValidatePodSpecShapeRejectsSubPathOnDeploymentJobAndCronJob(t *testing.
 		}
 	}
 }
+
+func TestValidatePodSpecShapeChecksSysctls(t *testing.T) {
+	base := func(sysctls ...corev1.Sysctl) *corev1.PodSpec {
+		return &corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "demo-app", Image: "busybox:1.36"}},
+			SecurityContext: &corev1.PodSecurityContext{
+				Sysctls: sysctls,
+			},
+		}
+	}
+
+	if err := validatePodSpecShape("pod", base(corev1.Sysctl{Name: "net.ipv4.tcp_syncookies", Value: "1"})); err != nil {
+		t.Fatalf("safe sysctl was rejected: %v", err)
+	}
+	if err := validatePodSpecShape("pod", base(corev1.Sysctl{Name: "net.ipv4.tcp_rmem", Value: "4096 87380 6291456"})); err != nil {
+		t.Fatalf("administrator-only sysctl was rejected before the host access check: %v", err)
+	}
+
+	nonNamespaced := base(corev1.Sysctl{Name: "vm.swappiness", Value: "10"})
+	if err := validatePodSpecShape("pod", nonNamespaced); err == nil || !strings.Contains(err.Error(), "not a namespaced sysctl") {
+		t.Fatalf("non-namespaced sysctl: got %v", err)
+	}
+
+	hostNetwork := base(corev1.Sysctl{Name: "net.ipv4.tcp_syncookies", Value: "1"})
+	hostNetwork.HostNetwork = true
+	if err := validatePodSpecShape("pod", hostNetwork); err == nil || !strings.Contains(err.Error(), "hostNetwork") {
+		t.Fatalf("net sysctl with hostNetwork: got %v", err)
+	}
+}

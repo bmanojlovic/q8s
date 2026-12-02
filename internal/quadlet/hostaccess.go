@@ -41,6 +41,13 @@ func HostAccessReasons(spec corev1.PodSpec, annotations map[string]string) []str
 			reasons = append(reasons, fmt.Sprintf("spec.volumes[%d].hostPath", i))
 		}
 	}
+	if spec.SecurityContext != nil {
+		for i, sysctl := range spec.SecurityContext.Sysctls {
+			if sysctlIsHostAccess(NormalizeSysctlName(sysctl.Name)) {
+				reasons = append(reasons, fmt.Sprintf("spec.securityContext.sysctls[%d]", i))
+			}
+		}
+	}
 	if spec.HostPID {
 		reasons = append(reasons, "spec.hostPID")
 	}

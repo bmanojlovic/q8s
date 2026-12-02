@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"q8s/internal/names"
@@ -57,7 +58,9 @@ func (s *Server) handleMetricsV1beta1(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleNodeMetrics serves GET /apis/metrics.k8s.io/v1beta1/nodes with real
-// CPU and memory usage from /proc/stat and /proc/meminfo.
+// CPU and memory usage from /proc/stat and /proc/meminfo. A request for one
+// node (metrics.k8s.io reports the single synthetic node) returns a single
+// NodeMetrics object, as metrics-server does; an unknown name is 404.
 func (s *Server) handleNodeMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -65,6 +68,12 @@ func (s *Server) handleNodeMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hostname, _ := os.Hostname()
+	name := strings.Trim(strings.TrimPrefix(r.URL.Path, "/apis/metrics.k8s.io/v1beta1/nodes"), "/")
+	if name != "" && name != hostname {
+		s.respondStatus(w, http.StatusNotFound, "NotFound", "nodes.metrics.k8s.io %q not found", name)
+		return
+	}
+
 	cpuUsage := getCPUUsageNanocores()
 	memUsage := getMemoryUsageKi()
 	now := time.Now().UTC()
@@ -84,6 +93,13 @@ func (s *Server) handleNodeMetrics(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
+	if name != "" {
+		data, _ := json.Marshal(nodeMetrics)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(data)
+		return
+	}
+
 	nodeMetricsList := map[string]interface{}{
 		"kind":       "NodeMetricsList",
 		"apiVersion": "metrics.k8s.io/v1beta1",
@@ -96,59 +112,88 @@ func (s *Server) handleNodeMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
-// handlePodMetrics serves GET /apis/metrics.k8s.io/v1beta1/pods and
-// /apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods with per-pod CPU/memory
-// from podman stats.
+// podMetricsStats is the per-container stats lookup. Tests replace it so the
+// metrics handlers can be exercised without podman.
+var podMetricsStats = getPodStats
+
+// podMetricsFor builds one PodMetrics object. Every app container gets the
+// same pod-level usage, which is what podman stats reports for a container
+// that joins a pod.
+func podMetricsFor(pod *corev1.Pod, now time.Time) map[string]interface{} {
+	containerName := names.Host(names.KindPod, pod.Namespace, pod.Name)
+	cpu, mem := podMetricsStats(containerName)
+
+	containers := make([]map[string]interface{}, 0, len(pod.Spec.Containers))
+	for _, c := range pod.Spec.Containers {
+		containers = append(containers, map[string]interface{}{
+			"name": c.Name,
+			"usage": map[string]string{
+				"cpu":    cpu,
+				"memory": mem,
+			},
+		})
+	}
+
+	return map[string]interface{}{
+		"kind":       "PodMetrics",
+		"apiVersion": "metrics.k8s.io/v1beta1",
+		"metadata": map[string]interface{}{
+			"name":              pod.Name,
+			"namespace":         pod.Namespace,
+			"creationTimestamp": now.Format(time.RFC3339),
+		},
+		"timestamp":  now.Format(time.RFC3339),
+		"window":     "30s",
+		"containers": containers,
+	}
+}
+
+// handlePodMetrics serves GET /apis/metrics.k8s.io/v1beta1/pods,
+// /apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods and the single-object
+// forms .../pods/{name}. Lists keep their PodMetricsList shape; one pod
+// returns a PodMetrics object, as metrics-server does, and an unknown pod is
+// a Kubernetes Status 404.
 func (s *Server) handlePodMetrics(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	// Check if this is a namespaced request
-	var nsFilter string
-	path := r.URL.Path
-	if strings.Contains(path, "/namespaces/") {
-		parts := strings.Split(strings.TrimPrefix(path, "/apis/metrics.k8s.io/v1beta1/namespaces/"), "/")
+	// "/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods[/{name}]"
+	var nsFilter, podName string
+	const namespacedPrefix = "/apis/metrics.k8s.io/v1beta1/namespaces/"
+	if strings.HasPrefix(r.URL.Path, namespacedPrefix) {
+		parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, namespacedPrefix), "/"), "/")
 		if len(parts) >= 1 {
 			nsFilter = parts[0]
+		}
+		if len(parts) >= 3 && parts[1] == "pods" {
+			podName = parts[2]
 		}
 	}
 
 	pods := s.config.Store.AllPods()
 	now := time.Now().UTC()
-	var items []interface{}
 
+	if podName != "" {
+		for _, pod := range pods {
+			if pod.Namespace == nsFilter && pod.Name == podName {
+				data, _ := json.Marshal(podMetricsFor(pod, now))
+				w.Header().Set("Content-Type", "application/json")
+				w.Write(data)
+				return
+			}
+		}
+		s.respondStatus(w, http.StatusNotFound, "NotFound", "pods.metrics.k8s.io %q not found", podName)
+		return
+	}
+
+	var items []interface{}
 	for _, pod := range pods {
 		if nsFilter != "" && pod.Namespace != nsFilter {
 			continue
 		}
-		containerName := names.Host(names.KindPod, pod.Namespace, pod.Name)
-		cpu, mem := getPodStats(containerName)
-
-		var containers []map[string]interface{}
-		for _, c := range pod.Spec.Containers {
-			containers = append(containers, map[string]interface{}{
-				"name": c.Name,
-				"usage": map[string]string{
-					"cpu":    cpu,
-					"memory": mem,
-				},
-			})
-		}
-
-		items = append(items, map[string]interface{}{
-			"kind":       "PodMetrics",
-			"apiVersion": "metrics.k8s.io/v1beta1",
-			"metadata": map[string]interface{}{
-				"name":              pod.Name,
-				"namespace":         pod.Namespace,
-				"creationTimestamp": now.Format(time.RFC3339),
-			},
-			"timestamp":  now.Format(time.RFC3339),
-			"window":     "30s",
-			"containers": containers,
-		})
+		items = append(items, podMetricsFor(pod, now))
 	}
 
 	if items == nil {

@@ -4566,6 +4566,10 @@ func (s *Server) ReconcileQuadlets() {
 				s.markPodWaitingForClaim(dep.Namespace, instanceName, claim, message)
 				continue
 			}
+			if reason, message, missingConfig := s.firstMissingConfigRef(dep.Namespace, &dep.Spec.Template.Spec); missingConfig && missing(f) {
+				s.markPodWaitingForConfigRef(dep.Namespace, instanceName, reason, message)
+				continue
+			}
 			socketUnits, socketChanged := s.reconcilePodSockets(pod, instanceName)
 			socketUnitsToStart = append(socketUnitsToStart, socketUnits...)
 			if socketChanged {
@@ -4584,6 +4588,7 @@ func (s *Server) ReconcileQuadlets() {
 			}
 			writePod(dep.Namespace, instanceName, files, &resolved.Spec, wasMissing)
 			s.clearPodWaitingForClaim(dep.Namespace, instanceName)
+			s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
 		}
 	}
 
@@ -4609,6 +4614,10 @@ func (s *Server) ReconcileQuadlets() {
 			s.markPodWaitingForClaim(pod.Namespace, pod.Name, claim, message)
 			continue
 		}
+		if reason, message, missingConfig := s.firstMissingConfigRef(pod.Namespace, &pod.Spec); missingConfig && missing(f) {
+			s.markPodWaitingForConfigRef(pod.Namespace, pod.Name, reason, message)
+			continue
+		}
 		// A bare pod that already ran to completion (restartPolicy Never or
 		// OnFailure) gets its file back but is not started again: a missing
 		// file (a wiped quadlet dir, or the names migration) must not rerun it.
@@ -4627,6 +4636,7 @@ func (s *Server) ReconcileQuadlets() {
 		}
 		writePod(pod.Namespace, pod.Name, files, &resolved.Spec, wasMissing)
 		s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
+		s.clearPodWaitingForConfigRef(pod.Namespace, pod.Name)
 	}
 
 	for _, pvc := range s.config.Store.AllPVCs() {
@@ -4925,6 +4935,10 @@ func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 		s.markPodWaitingForClaim(pod.Namespace, pod.Name, claim, message)
 		return false
 	}
+	if reason, message, missing := s.firstMissingConfigRef(pod.Namespace, &pod.Spec); missing {
+		s.markPodWaitingForConfigRef(pod.Namespace, pod.Name, reason, message)
+		return false
+	}
 	pod = s.applyNodePorts(pod)
 	resolved, envFile, err := s.resolveEnvFrom(pod)
 	if err != nil {
@@ -4939,6 +4953,7 @@ func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 	socketChanged := s.deployPodSockets(resolved, pod.Name)
 	s.deployPodFiles(s.config.QuadletDir, pod.Namespace, pod.Name, files, podUnitNames(pod.Namespace, pod.Name, &pod.Spec), restart, restart && socketChanged)
 	s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
+	s.clearPodWaitingForConfigRef(pod.Namespace, pod.Name)
 	return true
 }
 
@@ -5369,6 +5384,10 @@ func (s *Server) generateJobQuadlet(job *batchv1.Job) bool {
 		s.markJobWaitingForClaim(job.Namespace, job.Name, claim, message)
 		return false
 	}
+	if reason, message, missing := s.firstMissingConfigRef(job.Namespace, &job.Spec.Template.Spec); missing {
+		s.markJobWaitingForConfigRef(job.Namespace, job.Name, reason, message)
+		return false
+	}
 	resolved, envFile, err := s.resolvedJobEnv(job)
 	if err != nil {
 		fmt.Printf("job quadlet %s: %v\n", job.Name, err)
@@ -5381,6 +5400,7 @@ func (s *Server) generateJobQuadlet(job *batchv1.Job) bool {
 	}
 	s.deployJobFiles(job, files, []string{names.Host(names.KindJobService, job.Namespace, job.Name)})
 	s.clearJobWaitingForClaim(job.Namespace, job.Name)
+	s.clearJobWaitingForConfigRef(job.Namespace, job.Name)
 	return true
 }
 
@@ -5966,6 +5986,13 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		s.markPodWaitingForClaim(dep.Namespace, instanceName, claim, message)
 		return false
 	}
+	if reason, message, missing := s.firstMissingConfigRef(dep.Namespace, &dep.Spec.Template.Spec); missing {
+		// The replica Pod exists, but no unit is written until every
+		// referenced Secret and ConfigMap is present.
+		s.syncInstancePod(pod)
+		s.markPodWaitingForConfigRef(dep.Namespace, instanceName, reason, message)
+		return false
+	}
 	resolved, envFile, err := s.resolveEnvFrom(pod)
 	if err != nil {
 		fmt.Printf("deployment instance quadlet %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
@@ -6002,6 +6029,7 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	}
 	s.reloadAndRun(podUnitNames(dep.Namespace, instanceName, &pod.Spec), restart, removed, socketChanged, changed)
 	s.clearPodWaitingForClaim(dep.Namespace, instanceName)
+	s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
 	return true
 }
 
@@ -6596,13 +6624,19 @@ func podSpecUsesEnvSource(spec *corev1.PodSpec, secretName, configMapName string
 }
 
 // unlockAndRefreshCronJobs releases a Secret or ConfigMap lock and only then
-// re-renders the CronJobs that read it. The object lock must be gone first
-// because objlock.go orders CronJob before Secret and ConfigMap; the caller
-// still holds the shared Namespace lock. unlock is idempotent, so the handler's
-// deferred unlock remains a harmless second call on an error path.
+// re-renders the CronJobs that read it and retries the Pods waiting for it.
+// The object lock must be gone first because objlock.go orders CronJob before
+// Secret and ConfigMap; the caller still holds the shared Namespace lock.
+// unlock is idempotent, so the handler's deferred unlock remains a harmless
+// second call on an error path.
 func (s *Server) unlockAndRefreshCronJobs(unlock func(), ns, secretName, configMapName string) {
 	unlock()
 	s.refreshCronJobsUsingEnvSource(ns, secretName, configMapName)
+	// A Pod whose non-optional env or volume reference was missing is stored
+	// with a marker and no unit. Retry every waiting Pod in this namespace;
+	// the pass re-reads each marker under its object lock, so a concurrent
+	// sync-loop retry can never render the same Pod twice.
+	s.retryPodsWaitingForConfigRefs(ns)
 }
 
 // refreshCronJobsUsingEnvSource re-renders every CronJob in ns whose pod

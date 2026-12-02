@@ -24,7 +24,7 @@ workload in any namespace already generates that name. See
 
 | Resource | kubectl verbs | Notes |
 |---|---|---|
-| `nodes` | get, list | Synthetic single node with real machine stats |
+| `nodes` | get, list | Synthetic single node with real machine stats and the pod network CIDR |
 | `namespaces` | get, list, create, patch, delete | Creates a `q8s-{ns}.network` Podman network; delete stops `q8s-{ns}-network.service`, removes the `.network` Quadlet and runs `podman network rm q8s-{ns}`; patch updates labels and annotations |
 | `pods` | get, list, create, patch, delete | Writes a `.container` Quadlet, or `.container` units plus a `.pod` unit for a multi-container pod; patch rewrites and restarts; also lists derived CronJob runs |
 | `services` | get, list, create, patch, delete | Selector + port map: DNS aliases (NetworkAlias) and ingress backend resolution; never binds a host port |
@@ -33,6 +33,29 @@ workload in any namespace already generates that name. See
 | `secrets` | get, list, create, patch, delete | Files at `{secretDir}/{ns}/{name}/` (mode 0600); `data` and `stringData` values, 1 MiB total |
 | `serviceaccounts` | get, list, create, update, patch, delete | Identity for pod credentials; no token Secrets |
 | `events` | get, list, watch | In-memory, last 500, server-generated |
+
+### Nodes
+
+The single synthetic node reports the pod network in `spec.podCIDR` and the
+one-entry list `spec.podCIDRs` (Kubernetes allows at most one CIDR per IP
+family). The value is derived from the subnets of the existing `q8s-{ns}`
+namespace networks:
+
+- If podman's `containers.conf` sets `default_subnet_pools` (or the older
+  single `default_subnet`), the first pool base that covers every namespace
+  subnet is reported. Reporting the pool
+  rather than today's smallest covering CIDR keeps the value stable while
+  namespaces and their subnets come and go. The file is read from the usual
+  system, user and `CONTAINERS_CONF` paths, with the highest-precedence file
+  winning.
+- Otherwise the smallest IPv4 CIDR covering every namespace subnet is
+  reported. For example, `10.89.0.0/24` and `10.89.3.0/24` produce
+  `10.89.0.0/22`.
+- Both fields are absent until the first namespace network exists.
+
+The result is cached and refreshed when a namespace network is created or
+deleted, and at most every 60 seconds otherwise, so a node GET does not run
+`podman network inspect` for every namespace.
 
 A ServiceAccount is only an identity: q8s stores no token Secret for it and
 runs no token controller. See
@@ -142,8 +165,8 @@ reference rewrite.
 
 | Resource | Notes |
 |---|---|
-| `nodes` | Real CPU (from /proc/stat) and memory usage |
-| `pods` | Per-pod stats from podman stats |
+| `nodes` | Real CPU (from /proc/stat) and memory usage; GET of one node returns a `NodeMetrics` object, unknown names are 404 |
+| `pods` | Per-pod stats from podman stats; GET of one pod returns a `PodMetrics` object, unknown pods are 404, lists unchanged |
 
 ## coordination.k8s.io/v1
 
@@ -247,6 +270,19 @@ relabel option). `hostPath.type` accepts an unset or empty value, `Directory`,
 q8s does not check it against the host. `DirectoryOrCreate` renders nothing
 special, so podman fails to start the container when the source is missing,
 and that is the visible error.
+
+A Pod or Deployment replica that references a missing non-optional
+`configMap` or `secret` through `env[].valueFrom`, `envFrom[]` or a volume is
+stored and visible in `kubectl get pods`, but no quadlet or unit is written.
+Its STATUS is `CreateContainerConfigError` for an env reference and
+`ContainerCreating` for a volume, with the Kubernetes message (`secret
+"demo-creds" not found`, `couldn't find key token in Secret default/demo-creds`
+and the ConfigMap equivalents). `optional: true` references never wait. As
+soon as the object, or the listed key, exists the unit is rendered and the
+container starts without a rollout restart; creating or updating the Secret
+or ConfigMap triggers the retry directly, and the sync loop retries as a
+safety net. A Job gets the same wait marker on its status and is started when
+its references appear.
 
 ### subPath
 
@@ -389,6 +425,12 @@ also counts a new container instance: `status.containerStatuses[].containerID`
 is `podman://<id>`, and a new ID that no automatic restart explains is one
 restart. The reported count never decreases while the pod exists.
 
+A Pod waiting for a Secret or ConfigMap keeps phase Pending, Ready false and
+a container waiting state that carries the reason and message. The
+`kubectl get pods` STATUS column shows the same reason. The marker is also a
+`PodReadyToStartContainers=False` condition, so status sync preserves the
+waiting state until the unit is rendered and the marker is cleared.
+
 ## apiextensions.k8s.io/v1
 
 | Resource | kubectl verbs | Notes |
@@ -438,6 +480,7 @@ Traefik Middleware, TLSOption and IngressRouteTCP objects.
 - **GPU**: `resources.limits["nvidia.com/gpu"]` of at least 1 → `AddDevice=nvidia.com/gpu=all` (CDI; podman resolves the GPU devices). The count is not allocated, so any request of 1 or more exposes every CDI GPU on the host.
 - **Shared memory**: an `emptyDir` with `medium: Memory` mounted at `/dev/shm` → `ShmSize=<bytes>` from `sizeLimit`; no `Volume=` line is generated for it. Without a `sizeLimit`, nothing is emitted.
 - **Ulimits**: pod annotation `q8s.io/ulimits` (for example `memlock=-1:-1,nofile=65536`) → one `Ulimit=<item>` line per comma separated item. Items must match `name=soft[:hard]` and are rejected otherwise.
+- **Sysctls**: `spec.securityContext.sysctls` accepts the Kubernetes safe set for every user; other namespaced sysctls (`net.*`, `kernel.shm*`, `kernel.msg*`, `kernel.sem`, `fs.mqueue.*`) are administrator-only host access, and non-namespaced names (`vm.*`, `kernel.panic`) are rejected with 422. A single-container pod renders one `Sysctl=<name>=<value>` line per entry in `[Container]`; a multi-container pod renders `PodmanArgs=--sysctl=<name>=<value>` on the `.pod`, because the sysctl belongs to the namespaces its containers share. `net.*` with `hostNetwork: true` and IPC sysctls with `hostIPC: true` are rejected with 422.
 - **Health checks**: `livenessProbe` owns the container's single podman health check (`HealthCmd=` in JSON exec form, plus `HealthOnFailure=kill` so the unit's `Restart=` actually restarts a failed container); otherwise `readinessProbe` supplies a status-only check. Both render `HealthInterval=` (from `periodSeconds`, default 10s), `HealthTimeout=` (from `timeoutSeconds`, default 1s), `HealthRetries=` (from `failureThreshold`, default 3) and `HealthStartPeriod=` (from `initialDelaySeconds`, only when set). An httpGet probe becomes a small `sh` script that requests `<scheme>://127.0.0.1:<port><path>` with the first client the image has (curl, else wget, else python3), so it needs `/bin/sh` and one of those in the image (distroless images need an exec probe); a named port is resolved against the container's ports and an unknown name is an error. `startupProbe` maps to `HealthStartupCmd=` and its own timing keys. `tcpSocket`, `grpc`, unsupported ports/headers/hosts and a `startupProbe` without a main probe are rejected with 422. See [configuration.md](configuration.md#health-checks-probes).
 - **Port semantics**: `containerPort` is internal-only (namespace network); `hostPort` publishes to host via `PublishPort=`; a Service never binds a port, it maps selector + `targetPort` to DNS aliases and ingress backends. Ingress backends reach non-hostNetwork pods by their `<pod>.<ns>` DNS name on the namespace network; an explicit `hostPort` keeps its host publish.
 - **CrashLoopBackOff**: detected from restart count + non-zero exit, shown in pod status

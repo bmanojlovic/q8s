@@ -99,6 +99,9 @@ type Server struct {
 	disableUnitHook  func(name string) error
 	// disk caches the short-lived disk pressure check for write requests.
 	disk diskPressureCache
+	// podCIDR caches node.spec.podCIDR, refreshed when a namespace network is
+	// created or deleted and at most every podCIDRRefreshInterval.
+	podCIDR podCIDRCache
 	// objLocks serializes writes to the same object; see objlock.go for the
 	// lock order. The zero value is ready to use, so tests that build a
 	// Server literal directly still get working locks.
@@ -502,6 +505,7 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/apis/metrics.k8s.io", s.handleMetricsRoot)
 	s.mux.HandleFunc("/apis/metrics.k8s.io/v1beta1", s.handleMetricsV1beta1)
 	s.mux.HandleFunc("/apis/metrics.k8s.io/v1beta1/nodes", s.handleNodeMetrics)
+	s.mux.HandleFunc("/apis/metrics.k8s.io/v1beta1/nodes/", s.handleNodeMetrics)
 	s.mux.HandleFunc("/apis/metrics.k8s.io/v1beta1/pods", s.handlePodMetrics)
 	s.mux.HandleFunc("/apis/metrics.k8s.io/v1beta1/namespaces/", s.handlePodMetrics)
 

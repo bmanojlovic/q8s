@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -311,4 +314,65 @@ func isAlreadyConnected(output string) bool {
 func isAlreadyDisconnected(output string) bool {
 	lower := strings.ToLower(output)
 	return strings.Contains(lower, "not connected") || strings.Contains(lower, "no such")
+}
+
+// containersConfPaths lists containers.conf in increasing precedence, the way
+// podman reads it. CONTAINERS_CONF overrides the user and system files when
+// set (podman accepts a colon separated list there).
+func containersConfPaths() []string {
+	paths := []string{
+		"/usr/share/containers/containers.conf",
+		"/etc/containers/containers.conf",
+	}
+	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
+		paths = append(paths, filepath.Join(dir, "containers", "containers.conf"))
+	} else if home, err := os.UserHomeDir(); err == nil {
+		paths = append(paths, filepath.Join(home, ".config", "containers", "containers.conf"))
+	}
+	if override := os.Getenv("CONTAINERS_CONF"); override != "" {
+		paths = append(paths, strings.Split(override, ":")...)
+	}
+	return paths
+}
+
+var (
+	containersConfCommentRE = regexp.MustCompile(`(?m)^[ 	]*#.*$`)
+	subnetPoolsRE           = regexp.MustCompile(`(?ms)^[ 	]*default_subnet_pools[ 	]*=[ 	]*\[(.*?)\]`)
+	subnetPoolBaseRE        = regexp.MustCompile(`"?base"?[ 	]*=[ 	]*"([^"]+)"`)
+	defaultSubnetRE         = regexp.MustCompile(`(?m)^[ 	]*default_subnet[ 	]*=[ 	]*"([^"]+)"`)
+)
+
+// DefaultSubnetPools returns the configured default subnet pool bases, with
+// the highest precedence containers.conf file winning. It reads files only, so
+// it never shells out to podman. An absent or unparsable file simply
+// contributes no pool, and callers fall back to the smallest covering CIDR.
+func DefaultSubnetPools() []string {
+	var pools []string
+	for _, path := range containersConfPaths() {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if parsed, ok := parseDefaultSubnetPools(string(data)); ok {
+			pools = parsed
+		}
+	}
+	return pools
+}
+
+// parseDefaultSubnetPools extracts [network] default_subnet_pools (or the
+// older single default_subnet) from containers.conf text. It returns
+// found=false when the file does not set either key.
+func parseDefaultSubnetPools(contents string) (pools []string, found bool) {
+	contents = containersConfCommentRE.ReplaceAllString(contents, "")
+	if match := subnetPoolsRE.FindStringSubmatch(contents); match != nil {
+		for _, base := range subnetPoolBaseRE.FindAllStringSubmatch(match[1], -1) {
+			pools = append(pools, base[1])
+		}
+		return pools, true
+	}
+	if match := defaultSubnetRE.FindStringSubmatch(contents); match != nil {
+		return []string{match[1]}, true
+	}
+	return nil, false
 }

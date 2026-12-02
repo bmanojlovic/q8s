@@ -174,6 +174,14 @@ A value taken from a Secret through `env[].valueFrom.secretKeyRef` or
 one line per variable, so a Secret value with a newline is refused when the
 pod is rendered.
 
+A non-optional `env[].valueFrom` or `envFrom[]` reference to a missing Secret
+or ConfigMap (or a missing key in one) does not fail the API request. The Pod
+or Deployment replica is stored and waits with `CreateContainerConfigError`,
+the same STATUS and message a kubelet reports, and its unit is written as soon
+as the object or key exists. `optional: true` skips a missing reference. The
+same retry runs when a referenced Secret or ConfigMap is created or updated
+and in the sync loop.
+
 Pod labels become `Label=` lines after the labels q8s sets. A label key under
 `io.kubernetes.`, `io.podman.`, `io.containers.`, `PODMAN_` or `q8s.io/`, or
 the key `app.kubernetes.io/managed-by`, is rejected with 422.
@@ -203,10 +211,22 @@ Host path storage is available to administrators only: a non-administrator creat
 
 The pod fields `securityContext.privileged: true`, `hostPID`, `hostIPC`,
 `hostNetwork` and `hostUsers: true` reach host namespaces or switch off the
-rootful user namespace. They are rendered as podman flags and are available to
-administrators only: a non-administrator creating or patching such a Pod,
-Deployment, Job or CronJob gets 403 Forbidden, even when the change itself
-does not touch the field. See [Host access](rbac.md#host-access).
+rootful user namespace. So do namespaced sysctls outside the Kubernetes safe
+set (`net.*`, `kernel.shm*`, `kernel.msg*`, `kernel.sem`, `fs.mqueue.*`). They
+are rendered as podman flags and are available to administrators only: a
+non-administrator creating or patching such a Pod, Deployment, Job or CronJob
+gets 403 Forbidden, even when the change itself does not touch the field. See
+[Host access](rbac.md#host-access).
+
+The safe sysctls (`kernel.shm_rmid_forced`, `net.ipv4.ip_local_port_range`,
+`net.ipv4.tcp_syncookies`, `net.ipv4.ping_group_range`,
+`net.ipv4.ip_unprivileged_port_start`, `net.ipv4.ip_local_reserved_ports` and
+the `net.ipv4.tcp_keepalive_*`/`tcp_fin_timeout` names) are available to every
+user. q8s rejects non-namespaced sysctls with 422, and rejects any `net.*`
+sysctl together with `hostNetwork: true` or an IPC sysctl together with
+`hostIPC: true`. A single-container pod gets `Sysctl=<name>=<value>` lines; a
+multi-container pod gets `PodmanArgs=--sysctl=<name>=<value>` on its `.pod`
+unit, so the setting reaches the namespaces the containers share.
 
 ## Port semantics
 

@@ -86,6 +86,26 @@ func TestHostAccessReasons(t *testing.T) {
 			want: "spec.hostUsers",
 		},
 		{
+			name: "unsafe net sysctl",
+			spec: func(spec corev1.PodSpec) corev1.PodSpec {
+				spec.SecurityContext = &corev1.PodSecurityContext{
+					Sysctls: []corev1.Sysctl{{Name: "net.ipv4.tcp_rmem", Value: "4096 87380 6291456"}},
+				}
+				return spec
+			},
+			want: "spec.securityContext.sysctls[0]",
+		},
+		{
+			name: "unsafe ipc sysctl with slash name",
+			spec: func(spec corev1.PodSpec) corev1.PodSpec {
+				spec.SecurityContext = &corev1.PodSecurityContext{
+					Sysctls: []corev1.Sysctl{{Name: "kernel/shmmax", Value: "67108864"}},
+				}
+				return spec
+			},
+			want: "spec.securityContext.sysctls[0]",
+		},
+		{
 			name:        "attach-all-networks true",
 			annotations: map[string]string{AnnotationAttachAllNetworks: "true"},
 			want:        "attach-all-networks",
@@ -111,6 +131,16 @@ func TestHostAccessReasons(t *testing.T) {
 
 	if got := HostAccessReasons(base, map[string]string{AnnotationAttachAllNetworks: "false"}); len(got) != 0 {
 		t.Fatalf("attach-all-networks false produced reasons %v", got)
+	}
+	safe := *base.DeepCopy()
+	safe.SecurityContext = &corev1.PodSecurityContext{
+		Sysctls: []corev1.Sysctl{
+			{Name: "net.ipv4.tcp_syncookies", Value: "1"},
+			{Name: "kernel.shm_rmid_forced", Value: "1"},
+		},
+	}
+	if got := HostAccessReasons(safe, nil); len(got) != 0 {
+		t.Fatalf("safe sysctls produced reasons %v", got)
 	}
 	if got := HostAccessReasons(base, map[string]string{AnnotationAttachAllNetworks: "sometimes"}); len(got) != 0 {
 		t.Fatalf("invalid attach-all-networks produced reasons %v", got)

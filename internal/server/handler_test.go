@@ -3997,9 +3997,9 @@ func TestPodPatchRejectsUnrenderableSpec(t *testing.T) {
 }
 
 // TestPodMaterializationFailureRecordsEvent: a pod whose env references a
-// missing secret is accepted (k8s allows creating pod before its secret),
-// but the failure to materialize it must surface as a Warning event —
-// visible via kubectl describe — instead of only the server log.
+// missing secret is accepted (k8s allows creating pod before its secret) and
+// waits with the CreateContainerConfigError status a kubelet reports, instead
+// of disappearing with only a server log line.
 func TestPodMaterializationFailureRecordsEvent(t *testing.T) {
 	quadletDir := t.TempDir()
 	st := store.New()
@@ -4036,18 +4036,18 @@ func TestPodMaterializationFailureRecordsEvent(t *testing.T) {
 	assertStatus(t, resp, http.StatusCreated)
 	resp.Body.Close()
 
-	// The Warning event must be in the events feed.
-	resp, err = http.Get(ts.URL + "/api/v1/namespaces/default/events")
+	// The status must carry the waiting reason and the Kubernetes message.
+	resp, err = http.Get(ts.URL + "/api/v1/namespaces/default/pods/needsec")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(raw), "MaterializationFailed") {
-		t.Errorf("expected MaterializationFailed event, got:\n%s", raw)
+	if !strings.Contains(string(raw), "CreateContainerConfigError") {
+		t.Errorf("expected CreateContainerConfigError status, got:\n%s", raw)
 	}
-	if !strings.Contains(string(raw), "no-such") {
-		t.Errorf("event should mention the missing secret, got:\n%s", raw)
+	if !strings.Contains(string(raw), `secret \"no-such\" not found`) {
+		t.Errorf("status should mention the missing secret, got:\n%s", raw)
 	}
 }
 

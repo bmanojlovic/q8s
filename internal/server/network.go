@@ -42,6 +42,13 @@ func (p podmanNetworkOps) NetworkSubnet(name string) (string, error) {
 	return podman.NetworkSubnet(name)
 }
 
+// SubnetPools reports the default_subnet_pools bases from containers.conf, so
+// the node can report a stable pod CIDR instead of the smallest CIDR covering
+// today's namespace networks.
+func (p podmanNetworkOps) SubnetPools() []string {
+	return podman.DefaultSubnetPools()
+}
+
 func (p podmanNetworkOps) NetworkConnect(network, container, ip string) error {
 	return podman.NetworkConnect(network, container, ip)
 }
@@ -108,6 +115,7 @@ func (s *Server) subnetForNamespace(ns string) (string, error) {
 // dropSubnetCache forgets a deleted namespace's network, so a later
 // namespace of the same name does not inherit the old subnet.
 func (s *Server) dropSubnetCache(ns string) {
+	s.invalidatePodCIDR()
 	if s.network == nil {
 		return
 	}
@@ -236,6 +244,7 @@ func (s *Server) attachNamespaceNetwork(ns string) {
 	if err := s.ensureNetwork(ns); err != nil {
 		fmt.Printf("ensure network q8s-%s: %v\n", ns, err)
 	}
+	s.invalidatePodCIDR()
 	for _, pod := range s.config.Store.AllPods() {
 		if pod.Spec.HostNetwork || !attachAllNetworks(pod) {
 			continue
@@ -249,6 +258,7 @@ func (s *Server) attachNamespaceNetwork(ns string) {
 // the network unit is removed: podman refuses to delete a network that
 // still has containers attached.
 func (s *Server) detachNamespaceNetwork(ns string) {
+	s.invalidatePodCIDR()
 	ops := s.networkOps()
 	for _, pod := range s.config.Store.AllPods() {
 		if pod.Spec.HostNetwork || !attachAllNetworks(pod) {
