@@ -79,7 +79,7 @@ func TestCRDDiscovery(t *testing.T) {
 		crd.Namespaced || crd.Kind != "CustomResourceDefinition" {
 		t.Fatalf("CRD resource = %+v", crd)
 	}
-	if strings.Join(crd.Verbs, ",") != "get,list" {
+	if strings.Join(crd.Verbs, ",") != "get,list,watch,create,update,patch,delete" {
 		t.Fatalf("CRD verbs = %v", crd.Verbs)
 	}
 	if strings.Join(crd.ShortNames, ",") != "crd,crds" {
@@ -200,7 +200,7 @@ func TestCRDGetNotFound(t *testing.T) {
 func TestCRDMethodNotAllowed(t *testing.T) {
 	ts, _ := newTestServer(t)
 
-	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		url := ts.URL + "/apis/apiextensions.k8s.io/v1/customresourcedefinitions"
 		var resp *http.Response
 		if method == http.MethodDelete {

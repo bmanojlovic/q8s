@@ -84,7 +84,7 @@ func (s *Server) handleAPIV1(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAPIsRoot(w http.ResponseWriter, r *http.Request) {
-	data, _ := json.Marshal(metav1.APIGroupList{
+	doc := metav1.APIGroupList{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "v1",
 			Kind:       "APIGroupList",
@@ -201,7 +201,9 @@ func (s *Server) handleAPIsRoot(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 		},
-	})
+	}
+	doc.Groups = append(doc.Groups, s.customAPIGroups()...)
+	data, _ := json.Marshal(doc)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
 }
@@ -846,7 +848,7 @@ func (s *Server) handleAPIExtensionsV1(w http.ResponseWriter, r *http.Request) {
 		TypeMeta:     metav1.TypeMeta{APIVersion: "v1", Kind: "APIResourceList"},
 		GroupVersion: "apiextensions.k8s.io/v1",
 		APIResources: []metav1.APIResource{
-			{Name: "customresourcedefinitions", SingularName: "customresourcedefinition", Namespaced: false, Kind: "CustomResourceDefinition", Verbs: []string{"get", "list"}, ShortNames: []string{"crd", "crds"}},
+			{Name: "customresourcedefinitions", SingularName: "customresourcedefinition", Namespaced: false, Kind: "CustomResourceDefinition", Verbs: []string{"get", "list", "watch", "create", "update", "patch", "delete"}, ShortNames: []string{"crd", "crds"}},
 		},
 	})
 	w.Header().Set("Content-Type", "application/json")

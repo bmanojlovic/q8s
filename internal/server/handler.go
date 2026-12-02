@@ -1432,6 +1432,18 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 				journalEphemeral()
 				return
 			}
+			// A pod whose container does not exist yet answers like the
+			// kubelet: 400, waiting to start. Before, podman's error text was
+			// returned as the log with 200.
+			if pod != nil && pod.Status.Phase == corev1.PodPending && !podmanContainerExists(r.Context(), containerName) {
+				name := requested
+				if name == "" && len(pod.Spec.Containers) > 0 {
+					name = pod.Spec.Containers[0].Name
+				}
+				s.respondStatus(w, http.StatusBadRequest, "BadRequest",
+					"container %q in pod %q is waiting to start: %s", name, pod.Name, podWaitingReason(pod, name))
+				return
+			}
 			if len(out) == 0 {
 				s.respondStatus(w, http.StatusInternalServerError, "InternalError", "podman logs: %v", err)
 				return
@@ -3349,6 +3361,12 @@ func (s *Server) handleNamespaceDelete(w http.ResponseWriter, r *http.Request, n
 	if err := s.config.Store.DeleteNamespaceWithResources(name); err != nil {
 		s.respondStoreError(w, deleteStoreError("namespace", name, err), http.StatusNotFound, "NotFound")
 		return
+	}
+	if s.config.CRStore != nil {
+		if err := s.config.CRStore.DeleteNamespace(name); err != nil {
+			s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
+			return
+		}
 	}
 	// The namespace objects are out of the store now, so the claim-user check
 	// sees no user left in it. A claim force-deleted while its pod still used
@@ -7261,4 +7279,15 @@ func (s *Server) deleteIngressByName(ns, name string) error {
 	}
 	s.removeTraefikConfig(ns, name)
 	return nil
+}
+
+// podWaitingReason is the waiting reason of a pod's container for log
+// errors, ContainerCreating when the status has none.
+func podWaitingReason(pod *corev1.Pod, container string) string {
+	for _, cs := range append(append([]corev1.ContainerStatus(nil), pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...) {
+		if cs.Name == container && cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+			return cs.State.Waiting.Reason
+		}
+	}
+	return "ContainerCreating"
 }

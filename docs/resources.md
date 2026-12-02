@@ -393,12 +393,31 @@ restart. The reported count never decreases while the pod exists.
 
 | Resource | kubectl verbs | Notes |
 |---|---|---|
-| `customresourcedefinitions` | get, list | Read-only fixed list of `middlewares.traefik.io`, `tlsoptions.traefik.io` and `ingressroutetcps.traefik.io`, generated from the Traefik CRD file |
+| `customresourcedefinitions` | get, list, watch, create, update, patch, delete | User CRDs are stored and served. The three Traefik CRDs `middlewares.traefik.io`, `tlsoptions.traefik.io` and `ingressroutetcps.traefik.io` stay read-only |
 
-CRDs are not stored or modified by q8s. The list exists so clients that
-build their type information from CRD schemas (Terraform's
-`kubernetes_manifest`, for example) can plan Traefik Middleware, TLSOption and
-IngressRouteTCP objects.
+q8s stores user CRDs and their custom resources in a store of their own,
+`{dataDir}/crs`, not in `store.json`. Frequent status writes from an operator
+therefore never rewrite the main store. The API validates that the CRD name is
+`<plural>.<group>`, that the group is a DNS subdomain not already served by
+q8s, that the scope is `Namespaced`, that exactly one version is the storage
+version and that the conversion strategy is `None`. `Established` and
+`NamesAccepted` conditions and `status.acceptedNames` are set on create, and
+deleting a CRD deletes all of its objects.
+
+For every served version q8s serves
+`/apis/<group>/<version>/namespaces/<namespace>/<plural>` and the
+all-namespaces list and watch at `/apis/<group>/<version>/<plural>`. Create,
+get, list, watch, update, patch, delete, label and field selectors,
+optimistic concurrency, generation changes on spec edits, `additionalPrinterColumns`
+for `kubectl get`, and the `status` subresource when the CRD declares it are
+supported. Finalizers are honored on delete. q8s does not validate custom
+resources against `openAPIV3Schema`, does not apply schema defaults and does
+not render custom resources into Podman units. Cluster-scoped custom resources
+are rejected with 422.
+
+The embedded Traefik CRD list remains so clients that build type information
+from CRD schemas (Terraform's `kubernetes_manifest`, for example) can plan
+Traefik Middleware, TLSOption and IngressRouteTCP objects.
 
 ## Pod subresources
 

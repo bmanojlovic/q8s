@@ -5,7 +5,7 @@ q8s embeds two generated files in the server binary:
 | File | Contents |
 |---|---|
 | `internal/server/openapi_v2.json` | Trimmed Swagger 2.0 document served at `/openapi/v2` |
-| `internal/server/crds.json` | Read-only `CustomResourceDefinitionList` served at `/apis/apiextensions.k8s.io/v1/customresourcedefinitions` |
+| `internal/server/crds.json` | Read-only Traefik `CustomResourceDefinition` list merged into `/apis/apiextensions.k8s.io/v1/customresourcedefinitions` |
 
 Both are outputs; the upstream files are not committed. Regenerate them with
 `hack/gen-openapi`, which needs the upstream Kubernetes `swagger.json` that
@@ -83,3 +83,9 @@ validation now enforces the upstream schemas instead of accepting any
 object shape. The protobuf representation of the same document is generated
 lazily from the embedded JSON for clients that request
 `application/com.github.proto-openapi.spec.v2.v1.0+protobuf`.
+
+User CustomResourceDefinitions created through the API are not added to the
+embedded `/openapi/v2` document, and `/openapi/v3` stays 404 so kubectl falls
+back to v2. `kubectl create`, `kubectl apply` and `kubectl get` still work for
+custom resources because discovery lists them and kubectl sends objects whose
+schema it does not know. `kubectl explain` has no schema for them.

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"q8s/internal/cronruns"
+	"q8s/internal/crstore"
 	"q8s/internal/store"
 	"q8s/internal/systemd"
 )
@@ -40,6 +41,10 @@ type Config struct {
 	// DataDir is the q8s data directory. When RevokedFile is empty it is
 	// used to locate revoked.json. Empty disables certificate revocation.
 	DataDir string
+	// CRStore holds user CustomResourceDefinitions and their objects. When
+	// nil it is opened from <DataDir>/crs, or kept in memory if DataDir is
+	// empty.
+	CRStore *crstore.Store
 	// RevokedFile overrides <DataDir>/revoked.json. Empty means derive it
 	// from DataDir, and if that is empty too, revocation is disabled.
 	RevokedFile string
@@ -115,6 +120,17 @@ func New(cfg Config) (*Server, error) {
 	if len(cfg.CertPEM) == 0 || len(cfg.KeyPEM) == 0 {
 		return nil, fmt.Errorf("TLS certificate and key are required")
 	}
+	if cfg.CRStore == nil {
+		dir := ""
+		if cfg.DataDir != "" {
+			dir = filepath.Join(cfg.DataDir, "crs")
+		}
+		crStore, err := crstore.Open(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open custom resource store: %w", err)
+		}
+		cfg.CRStore = crStore
+	}
 
 	revokedFile := cfg.RevokedFile
 	if revokedFile == "" && cfg.DataDir != "" {
@@ -154,6 +170,9 @@ func New(cfg Config) (*Server, error) {
 		ReadHeaderTimeout: 10 * time.Second,
 		ErrorLog:          s.errorLog,
 	}
+	// Custom resources can own built-in objects; the garbage collector asks
+	// the custom resource store about their kinds.
+	s.AddOwnerResolver(cfg.CRStore.Exists)
 
 	return s, nil
 }
@@ -334,6 +353,9 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/api", s.handleAPIRoot)
 	s.mux.HandleFunc("/api/v1", s.handleAPIV1)
 	s.mux.HandleFunc("/apis", s.handleAPIsRoot)
+	// User API groups are discovered and served through this fallback; the
+	// fixed group routes below are more specific and keep winning.
+	s.mux.HandleFunc("/apis/", s.handleCustomAPI)
 	s.mux.HandleFunc("/apis/apps", s.handleAppsRoot)
 	s.mux.HandleFunc("/apis/apps/v1", s.handleAppsV1)
 	s.mux.HandleFunc("/apis/batch", s.handleBatchRoot)

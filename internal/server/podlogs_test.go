@@ -213,7 +213,10 @@ func TestPodLogsJournalTailAndTimestamps(t *testing.T) {
 	}
 }
 
-func TestPodLogsPendingPodKeepsPodmanError(t *testing.T) {
+// A Pending pod has no container yet: like the kubelet, logs answer 400
+// "waiting to start" instead of podman's error text, and the journal is not
+// read.
+func TestPodLogsPendingPodIsWaitingToStart(t *testing.T) {
 	fake := newFakeJournal()
 	ts, st := newCronRunServer(t, fake)
 	errText := fmt.Sprintf("Error: no container with name or ID %q found: no such container\n", "default_pending")
@@ -222,9 +225,12 @@ func TestPodLogsPendingPodKeepsPodmanError(t *testing.T) {
 		map[string]interface{}{"name": "app", "image": "busybox"},
 	}, corev1.PodPending)
 
-	body := readLogs(t, ts.URL+"/api/v1/namespaces/default/pods/pending/log")
-	if !strings.Contains(body, "no container") {
-		t.Fatalf("pending pod logs = %q, want the podman error", body)
+	resp := get(t, ts.URL+"/api/v1/namespaces/default/pods/pending/log")
+	assertStatus(t, resp, http.StatusBadRequest)
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if body := string(raw); !strings.Contains(body, `container \"app\" in pod \"pending\" is waiting to start: ContainerCreating`) {
+		t.Fatalf("pending pod logs = %q, want waiting to start", body)
 	}
 	if calls := fake.callCount(); calls != 0 {
 		t.Fatalf("pending pod read the journal %d times", calls)

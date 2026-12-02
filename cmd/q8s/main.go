@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"q8s/internal/cronruns"
+	"q8s/internal/crstore"
 	"q8s/internal/fsutil"
 	"q8s/internal/hostcheck"
 	"q8s/internal/names"
@@ -504,6 +505,11 @@ func cmdServe() {
 		fmt.Fprintf(os.Stderr, "failed to load store: %v\n", err)
 		os.Exit(1)
 	}
+	crStore, err := crstore.Open(filepath.Join(d.dataDir, "crs"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to load custom resource store: %v\n", err)
+		os.Exit(1)
+	}
 
 	mgr, err := systemd.NewManager(mode)
 	if err != nil {
@@ -536,6 +542,7 @@ func cmdServe() {
 		},
 		TraefikDir:  d.dataDir + "/traefik",
 		DataDir:     d.dataDir,
+		CRStore:     crStore,
 		RevokedFile: install.RevokedPath(d.dataDir),
 		Mode:        mode,
 		Manager:     mgr,

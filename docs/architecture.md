@@ -32,7 +32,8 @@ internal/
     server.go     HTTP server, TLS setup, route registration
     handler.go    All resource handlers (Pod, Service, PVC, ConfigMap, Secret, Deployment, Job, CronJob)
     discovery.go  API discovery, /version, /api/v1/nodes, storage.k8s.io/v1/storageclasses, apiextensions.k8s.io
-    crds.go       Embedded read-only CustomResourceDefinition list and table
+    crds.go       CustomResourceDefinition API: embedded read-only Traefik CRDs and user CRDs
+    custom_resources.go  User API group discovery, custom resource handlers, table output
     traefik.go    traefik.io/v1alpha1 Middleware, TLSOption and IngressRouteTCP handlers, rendering
     traefik_validate.go  Validation for the Traefik CRD subset
     gc.go         Owner-reference garbage collection and owner resolvers
@@ -62,6 +63,9 @@ internal/
   store/
     store.go      In-memory resource store with synchronous JSON persistence and snapshots
 
+  crstore/
+    crstore.go    User CRDs and custom resources, one JSON file per object, watch history
+
   fsutil/
     fsutil.go     Atomic file writes (temporary file, fsync, rename)
 
@@ -87,7 +91,7 @@ pkg/
 
 ## State persistence
 
-Every store mutation is written to `{dataDir}/store.json` before the API
+Every main-store mutation is written to `{dataDir}/store.json` before the API
 answers. The write is synchronous and atomic: a temporary file in the same
 directory, `fsync`, then `rename`. Each save logs one line with the
 resourceVersion that reached disk:
@@ -317,6 +321,10 @@ user's subordinate uid range.
   store.json                         # persisted resource state
   store.json.corrupt-<time>          # kept after a recovery from a snapshot
   snapshots/store.<rv>.json.gz       # newest 20 snapshots
+  crs/                               # user CRDs and custom resources
+    rv                               # custom resource store resourceVersion
+    crds/<name>.json                 # one file per CRD
+    objects/<group>/<plural>/<namespace>/<name>.json
   certs/                             # TLS certificates
   revoked.json                       # revoked users and serials, after a revocation
   workload-bin/q8s                   # exec credential plugin copy
