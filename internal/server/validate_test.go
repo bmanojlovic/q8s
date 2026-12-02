@@ -244,37 +244,62 @@ func TestValidateVolumesHostPath(t *testing.T) {
 	}
 }
 
-// TestValidateVolumesHostPathSubPath: the renderer has no subPath support for
-// any volume, so a hostPath mount must reject it instead of silently mounting
-// the whole host directory.
-func TestValidateVolumesHostPathSubPath(t *testing.T) {
+// TestValidateVolumesSubPath covers the API rules for volumeMounts[].subPath
+// across every volume type q8s renders. subPath is accepted only as a relative,
+// clean path; subPathExpr and a subPath on the memory-backed /dev/shm emptyDir
+// stay rejected with 422.
+func TestValidateVolumesSubPath(t *testing.T) {
+	configMapVolume := corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{
+		ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "demo-options"}},
+	}}
+	secretVolume := corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{
+		Secret: &corev1.SecretVolumeSource{SecretName: "demo-secret"},
+	}}
+	hostPathVolume := corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{
+		HostPath: &corev1.HostPathVolumeSource{Path: "/srv/demo"},
+	}}
+	emptyDirVolume := corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{
+		EmptyDir: &corev1.EmptyDirVolumeSource{},
+	}}
+	shmVolume := corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{
+		EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
+	}}
+	pvcVolume := corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "demo-data"},
+	}}
+
 	tests := []struct {
 		name    string
 		init    bool
+		vol     corev1.Volume
 		mount   corev1.VolumeMount
 		wantErr string
 	}{
-		{
-			name:    "subPath on a container",
-			mount:   corev1.VolumeMount{Name: "host-root", MountPath: "/host", SubPath: "etc"},
-			wantErr: "spec.containers[0].volumeMounts[0].subPath",
-		},
-		{
-			name:    "subPathExpr on an init container",
-			init:    true,
-			mount:   corev1.VolumeMount{Name: "host-root", MountPath: "/host", SubPathExpr: "$(POD_NAME)"},
-			wantErr: "spec.initContainers[0].volumeMounts[0].subPathExpr",
-		},
+		{name: "configMap file", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data/options.json", SubPath: "options.json"}},
+		{name: "configMap nested item", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data/options.json", SubPath: "nested/options.json"}},
+		{name: "secret file", vol: secretVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/etc/creds", SubPath: "user"}},
+		{name: "hostPath entry", vol: hostPathVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/host/etc", SubPath: "etc"}},
+		{name: "hostPath entry on an init container", init: true, vol: hostPathVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/host/etc", SubPath: "etc"}},
+		{name: "emptyDir entry", vol: emptyDirVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/cache/logs", SubPath: "logs"}},
+		{name: "PVC entry", vol: pvcVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data/logs", SubPath: "logs"}},
+		{name: "absolute path", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "/etc/passwd"}, wantErr: `spec.containers[0].volumeMounts[0].subPath: Invalid value: "/etc/passwd": must be a relative path`},
+		{name: "parent element", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "a/../../secret"}, wantErr: "must not contain '..'"},
+		{name: "empty element", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "a//b"}, wantErr: "must not contain an empty path element"},
+		{name: "trailing slash", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "a/"}, wantErr: "must not contain an empty path element"},
+		{name: "dot element", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "a/./b"}, wantErr: "must not contain a '.' path element"},
+		{name: "colon", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "a:b"}, wantErr: "must not contain ':' or ','"},
+		{name: "comma", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: "a,b"}, wantErr: "must not contain ':' or ','"},
+		{name: "double quote", vol: configMapVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/data", SubPath: `a"b`}, wantErr: "must not contain control characters or double quotes"},
+		{name: "subPathExpr", vol: secretVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/etc/creds", SubPathExpr: "$(POD_NAME)"}, wantErr: `spec.containers[0].volumeMounts[0].subPathExpr: Unsupported value: "$(POD_NAME)": subPathExpr is not supported`},
+		{name: "subPathExpr on an init container", init: true, vol: secretVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/etc/creds", SubPathExpr: "$(POD_NAME)"}, wantErr: "spec.initContainers[0].volumeMounts[0].subPathExpr"},
+		{name: "memory emptyDir at /dev/shm", vol: shmVolume, mount: corev1.VolumeMount{Name: "data", MountPath: "/dev/shm", SubPath: "shm"}, wantErr: "a memory-backed emptyDir mounted at /dev/shm cannot have a subPath"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			container := corev1.Container{Name: "demo-app", Image: "busybox:1.36", VolumeMounts: []corev1.VolumeMount{tc.mount}}
 			spec := &corev1.PodSpec{
 				Containers: []corev1.Container{{Name: "demo-app", Image: "busybox:1.36"}},
-				Volumes: []corev1.Volume{{
-					Name:         "host-root",
-					VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}},
-				}},
+				Volumes:    []corev1.Volume{tc.vol},
 			}
 			if tc.init {
 				spec.InitContainers = []corev1.Container{container}
@@ -282,9 +307,39 @@ func TestValidateVolumesHostPathSubPath(t *testing.T) {
 				spec.Containers = []corev1.Container{container}
 			}
 			err := validateVolumes(spec)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("got %v, want an error containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestValidatePodSpecShapeRejectsSubPathOnDeploymentJobAndCronJob checks that
+// the shared template entry point applies the same rule to every workload kind.
+func TestValidatePodSpecShapeRejectsSubPathOnDeploymentJobAndCronJob(t *testing.T) {
+	spec := &corev1.PodSpec{
+		Containers: []corev1.Container{{
+			Name: "demo-app", Image: "busybox:1.36",
+			VolumeMounts: []corev1.VolumeMount{{Name: "data", MountPath: "/data", SubPath: "../escape"}},
+		}},
+		Volumes: []corev1.Volume{{
+			Name: "data",
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "demo-options"}},
+			},
+		}},
+	}
+	for _, kind := range []string{"deployment spec.template", "job spec.template.spec", "cronjob spec.jobTemplate.spec.template.spec"} {
+		// validatePodSpecShape does not include the kind prefix for validateVolumes
+		// errors; the subPath field is the part that matters.
+		if err := validatePodSpecShape(kind, spec); err == nil || !strings.Contains(err.Error(), "volumeMounts[0].subPath") {
+			t.Fatalf("%s: got %v, want a subPath error", kind, err)
+		}
 	}
 }

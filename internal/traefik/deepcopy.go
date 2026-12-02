@@ -58,6 +58,9 @@ func (in *MiddlewareSpec) DeepCopy() *MiddlewareSpec {
 	if in.AddPrefix != nil {
 		out.AddPrefix = in.AddPrefix.DeepCopy()
 	}
+	if in.ForwardAuth != nil {
+		out.ForwardAuth = in.ForwardAuth.DeepCopy()
+	}
 	return out
 }
 
@@ -163,6 +166,23 @@ func (in *AddPrefix) DeepCopy() *AddPrefix {
 	}
 	out := new(AddPrefix)
 	*out = *in
+	return out
+}
+
+// DeepCopy returns a deep copy of the ForwardAuth middleware.
+func (in *ForwardAuth) DeepCopy() *ForwardAuth {
+	if in == nil {
+		return nil
+	}
+	out := new(ForwardAuth)
+	*out = *in
+	out.AuthResponseHeaders = append([]string(nil), in.AuthResponseHeaders...)
+	out.AuthRequestHeaders = append([]string(nil), in.AuthRequestHeaders...)
+	out.AddAuthCookiesToResponse = append([]string(nil), in.AddAuthCookiesToResponse...)
+	if in.MaxBodySize != nil {
+		v := *in.MaxBodySize
+		out.MaxBodySize = &v
+	}
 	return out
 }
 

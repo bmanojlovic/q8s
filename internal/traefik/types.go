@@ -40,6 +40,7 @@ type MiddlewareSpec struct {
 	StripPrefix      *StripPrefix      `json:"stripPrefix,omitempty"`
 	StripPrefixRegex *StripPrefixRegex `json:"stripPrefixRegex,omitempty"`
 	AddPrefix        *AddPrefix        `json:"addPrefix,omitempty"`
+	ForwardAuth      *ForwardAuth      `json:"forwardAuth,omitempty"`
 }
 
 // IPAllowList limits allowed requests based on the client IP.
@@ -94,6 +95,22 @@ type StripPrefixRegex struct {
 // AddPrefix prepends a path prefix to the request.
 type AddPrefix struct {
 	Prefix string `json:"prefix,omitempty"`
+}
+
+// ForwardAuth delegates request authentication to an external service. tls
+// references Secrets and is deliberately absent: the strict decoder rejects
+// it as an unknown field, the same way TLSOption rejects clientAuth.
+type ForwardAuth struct {
+	Address                  string   `json:"address,omitempty"`
+	TrustForwardHeader       bool     `json:"trustForwardHeader,omitempty"`
+	AuthResponseHeaders      []string `json:"authResponseHeaders,omitempty"`
+	AuthResponseHeadersRegex string   `json:"authResponseHeadersRegex,omitempty"`
+	AuthRequestHeaders       []string `json:"authRequestHeaders,omitempty"`
+	AddAuthCookiesToResponse []string `json:"addAuthCookiesToResponse,omitempty"`
+	ForwardBody              bool     `json:"forwardBody,omitempty"`
+	MaxBodySize              *int64   `json:"maxBodySize,omitempty"`
+	PreserveLocationHeader   bool     `json:"preserveLocationHeader,omitempty"`
+	HeaderField              string   `json:"headerField,omitempty"`
 }
 
 // Headers manages request and response headers.

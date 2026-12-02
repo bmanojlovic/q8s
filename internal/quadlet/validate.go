@@ -146,6 +146,43 @@ func ValidateHostPath(value string) error {
 	return nil
 }
 
+// ValidateSubPath checks a volumeMounts[].subPath before it becomes part of a
+// bind mount source or the subpath option of a Mount= line. Kubernetes accepts
+// only a relative path inside the volume. q8s additionally requires the path to
+// be clean and to consist of non-empty elements, and refuses anything that
+// would break out of the generated line or name another host path than it
+// displays.
+func ValidateSubPath(value string) error {
+	if value == "" {
+		return fmt.Errorf("must not be empty")
+	}
+	if filepath.IsAbs(value) || strings.HasPrefix(value, "/") {
+		return fmt.Errorf("must be a relative path")
+	}
+	for _, elem := range strings.Split(value, "/") {
+		switch elem {
+		case "":
+			return fmt.Errorf("must not contain an empty path element")
+		case ".":
+			return fmt.Errorf("must not contain a '.' path element")
+		case "..":
+			return fmt.Errorf("must not contain '..'")
+		}
+	}
+	if cleaned := filepath.Clean(value); cleaned != value {
+		return fmt.Errorf("must be a clean relative path")
+	}
+	for _, r := range value {
+		if r < 0x20 || r == '"' {
+			return fmt.Errorf("must not contain control characters or double quotes")
+		}
+	}
+	if strings.ContainsAny(value, ":,") {
+		return fmt.Errorf("must not contain ':' or ','")
+	}
+	return nil
+}
+
 // noControlChars rejects newlines, carriage returns, and NUL bytes - the
 // characters that let a value break out of a single "Key=Value" line. It is
 // for fields that must stay on one line and are not free-form argv or env

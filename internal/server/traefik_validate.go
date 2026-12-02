@@ -101,8 +101,11 @@ func validateMiddleware(mw *traefik.Middleware) error {
 	if mw.Spec.AddPrefix != nil {
 		set++
 	}
+	if mw.Spec.ForwardAuth != nil {
+		set++
+	}
 	if set != 1 {
-		return fmt.Errorf("spec must set exactly one of ipAllowList, redirectRegex, redirectScheme, headers, replacePath, replacePathRegex, stripPrefix, stripPrefixRegex or addPrefix, got %d", set)
+		return fmt.Errorf("spec must set exactly one of ipAllowList, redirectRegex, redirectScheme, headers, replacePath, replacePathRegex, stripPrefix, stripPrefixRegex, addPrefix or forwardAuth, got %d", set)
 	}
 
 	switch {
@@ -122,6 +125,8 @@ func validateMiddleware(mw *traefik.Middleware) error {
 		return validateStripPrefix(mw.Spec.StripPrefix)
 	case mw.Spec.StripPrefixRegex != nil:
 		return validateStripPrefixRegex(mw.Spec.StripPrefixRegex)
+	case mw.Spec.ForwardAuth != nil:
+		return validateForwardAuth(mw.Spec.ForwardAuth, mw.Namespace)
 	default:
 		return validateAddPrefix(mw.Spec.AddPrefix)
 	}

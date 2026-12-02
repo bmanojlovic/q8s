@@ -157,7 +157,6 @@ func validateVolumes(spec *corev1.PodSpec) error {
 	if spec == nil {
 		return nil
 	}
-	hostPathVolumes := make(map[string]bool)
 	for i, vol := range spec.Volumes {
 		// The volume name becomes a host path element (emptyDir volumes and
 		// projected Secret/ConfigMap directories), so it must be a safe label
@@ -185,10 +184,9 @@ func validateVolumes(spec *corev1.PodSpec) error {
 			if err := validateHostPathVolume(fmt.Sprintf("spec.volumes[%d].hostPath", i), vol.HostPath); err != nil {
 				return err
 			}
-			hostPathVolumes[vol.Name] = true
 		}
 	}
-	return validateHostPathSubPaths(spec, hostPathVolumes)
+	return validateVolumeMountSubPaths(spec)
 }
 
 // validateHostPathVolume checks one spec.volumes[i].hostPath. The path must
@@ -213,13 +211,16 @@ func validateHostPathVolume(field string, hp *corev1.HostPathVolumeSource) error
 	}
 }
 
-// validateHostPathSubPaths rejects subPath and subPathExpr on a mount of a
-// hostPath volume. The renderer has no subPath support for any volume type,
-// so accepting one here would silently mount the whole host directory
-// instead of the requested entry.
-func validateHostPathSubPaths(spec *corev1.PodSpec, hostPathVolumes map[string]bool) error {
-	if len(hostPathVolumes) == 0 {
-		return nil
+// validateVolumeMountSubPaths applies the Kubernetes subPath rules to every
+// container of a pod spec, including init containers and native sidecars.
+// subPathExpr stays unsupported and is rejected rather than ignored. The
+// memory-backed emptyDir at /dev/shm is rendered as ShmSize= instead of a
+// volume mount, so it cannot carry a subPath either. The generator rechecks
+// the same rules for stored objects that predate this validation.
+func validateVolumeMountSubPaths(spec *corev1.PodSpec) error {
+	volumes := make(map[string]corev1.Volume, len(spec.Volumes))
+	for _, vol := range spec.Volumes {
+		volumes[vol.Name] = vol
 	}
 	targets := []struct {
 		field string
@@ -231,14 +232,19 @@ func validateHostPathSubPaths(spec *corev1.PodSpec, hostPathVolumes map[string]b
 	for _, target := range targets {
 		for i, c := range target.list {
 			for j, vm := range c.VolumeMounts {
-				if !hostPathVolumes[vm.Name] {
+				field := fmt.Sprintf("%s[%d].volumeMounts[%d]", target.field, i, j)
+				if vm.SubPathExpr != "" {
+					return fmt.Errorf("%s.subPathExpr: Unsupported value: %q: subPathExpr is not supported", field, vm.SubPathExpr)
+				}
+				if vm.SubPath == "" {
 					continue
 				}
-				if vm.SubPath != "" {
-					return fmt.Errorf("%s[%d].volumeMounts[%d].subPath: Unsupported value: %q: subPath is not supported on hostPath volumes", target.field, i, j, vm.SubPath)
+				if err := quadlet.ValidateSubPath(vm.SubPath); err != nil {
+					return fmt.Errorf("%s.subPath: Invalid value: %q: %v", field, vm.SubPath, err)
 				}
-				if vm.SubPathExpr != "" {
-					return fmt.Errorf("%s[%d].volumeMounts[%d].subPathExpr: Unsupported value: %q: subPathExpr is not supported on hostPath volumes", target.field, i, j, vm.SubPathExpr)
+				if vol, ok := volumes[vm.Name]; ok && vol.EmptyDir != nil &&
+					vol.EmptyDir.Medium == corev1.StorageMediumMemory && vm.MountPath == "/dev/shm" {
+					return fmt.Errorf("%s.subPath: Unsupported value: %q: a memory-backed emptyDir mounted at /dev/shm cannot have a subPath", field, vm.SubPath)
 				}
 			}
 		}

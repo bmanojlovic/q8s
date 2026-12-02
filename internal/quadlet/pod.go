@@ -773,6 +773,10 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 			if err := validatePath("mountPath", vm.MountPath); err != nil {
 				return err
 			}
+			subPath, err := volumeMountSubPath(vol, vm)
+			if err != nil {
+				return err
+			}
 			if isEmptyDirShm(vol, vm.MountPath) {
 				if r.standalone && vol.EmptyDir.SizeLimit != nil && vol.EmptyDir.SizeLimit.Sign() > 0 {
 					b.WriteString(fmt.Sprintf("ShmSize=%d\n", vol.EmptyDir.SizeLimit.Value()))
@@ -786,11 +790,14 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 					return err
 				}
 				if pvc, ok := r.pvcMap[vol.PersistentVolumeClaim.ClaimName]; ok {
-					line, err := pvcVolumeDirective(pod.Namespace, pvc, vm.MountPath, readOnly, userNS)
+					line, err := pvcVolumeDirective(pod.Namespace, pvc, vm.MountPath, subPath, readOnly, userNS)
 					if err != nil {
 						return err
 					}
 					b.WriteString(line)
+				} else if subPath != "" {
+					// PVC not found in map - fall back to named volume with :z
+					b.WriteString(namedVolumeMountDirective(names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, subPath, readOnly, "z", userNS))
 				} else {
 					// PVC not found in map - fall back to named volume with :z
 					b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
@@ -802,7 +809,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 				if err := validateProjectedVolumeName(&vol); err != nil {
 					return err
 				}
-				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, userNS)
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS)
 			case vol.Secret != nil:
 				if err := validateRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 					return err
@@ -810,9 +817,9 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 				if err := validateProjectedVolumeName(&vol); err != nil {
 					return err
 				}
-				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, userNS)
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS)
 			case vol.HostPath != nil:
-				line, err := hostPathVolumeDirective(vol, vm.MountPath, readOnly)
+				line, err := hostPathVolumeDirective(vol, vm.MountPath, subPath, readOnly)
 				if err != nil {
 					return err
 				}
@@ -826,6 +833,10 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) error {
 				// workload-owned volume name. A bare vol.Name would be a
 				// host-global volume shared with every other namespace.
 				volName := EmptyDirVolumeName(pod.Namespace, r.emptyDirOwner(), vol.Name)
+				if subPath != "" {
+					b.WriteString(namedVolumeMountDirective(volName, vm.MountPath, subPath, readOnly, "", userNS))
+					break
+				}
 				b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", volName, vm.MountPath, volumeOptions(readOnly, "", userNS)))
 			}
 		}

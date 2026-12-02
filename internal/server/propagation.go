@@ -1,0 +1,127 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// deletePropagation parses the DELETE request's propagationPolicy and answers
+// 400 BadRequest for a value Kubernetes does not accept.
+func (s *Server) deletePropagation(w http.ResponseWriter, r *http.Request) (metav1.DeletionPropagation, bool) {
+	policy, err := deletePropagationPolicy(r)
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		return "", false
+	}
+	return policy, true
+}
+
+// deletePropagationPolicy reads propagationPolicy from the query string or a
+// DeleteOptions body. Query parameters take precedence, as they do in the
+// Kubernetes API server. Foreground is accepted and treated as Background:
+// q8s has no finalizer-based foreground deletion, and the GC pass removes
+// dependents after the owner is gone.
+func deletePropagationPolicy(r *http.Request) (metav1.DeletionPropagation, error) {
+	policy := ""
+
+	body, err := readDeleteOptionsBody(r)
+	if err != nil {
+		return "", err
+	}
+	if len(body) > 0 {
+		var options metav1.DeleteOptions
+		if err := json.Unmarshal(body, &options); err != nil {
+			return "", fmt.Errorf("decode DeleteOptions: %v", err)
+		}
+		if options.PropagationPolicy != nil {
+			policy = string(*options.PropagationPolicy)
+		}
+		// The API server still honours the deprecated field for old clients.
+		//lint:ignore SA1019 kept for clients that still send orphanDependents
+		if options.OrphanDependents != nil && *options.OrphanDependents {
+			policy = string(metav1.DeletePropagationOrphan)
+		}
+	}
+
+	query := r.URL.Query()
+	if value, ok := query["propagationPolicy"]; ok && len(value) > 0 {
+		policy = value[len(value)-1]
+	}
+	if value, ok := query["orphanDependents"]; ok && len(value) > 0 {
+		orphan, err := strconv.ParseBool(value[len(value)-1])
+		if err != nil {
+			return "", fmt.Errorf("invalid orphanDependents value %q", value[len(value)-1])
+		}
+		if orphan {
+			policy = string(metav1.DeletePropagationOrphan)
+		}
+	}
+
+	switch metav1.DeletionPropagation(policy) {
+	case "", metav1.DeletePropagationBackground:
+		return metav1.DeletePropagationBackground, nil
+	case metav1.DeletePropagationOrphan:
+		return metav1.DeletePropagationOrphan, nil
+	case metav1.DeletePropagationForeground:
+		return metav1.DeletePropagationBackground, nil
+	default:
+		return "", fmt.Errorf("invalid propagationPolicy %q", policy)
+	}
+}
+
+func readDeleteOptionsBody(r *http.Request) ([]byte, error) {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil, nil
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read DeleteOptions: %v", err)
+	}
+	if len(body) > maxRequestBodyBytes {
+		return nil, fmt.Errorf("request body too large")
+	}
+	return body, nil
+}
+
+// deleteKindWithPropagation applies Orphan to the object's dependents before
+// running the kind's normal delete. Background, and Foreground (which this
+// implementation treats as Background), rely on the GC pass.
+func (s *Server) deleteKindWithPropagation(policy metav1.DeletionPropagation, kind, namespace, name string, del func(ns, name string) error) error {
+	if policy == metav1.DeletePropagationOrphan {
+		if err := s.orphanDependents(kind, namespace, name); err != nil {
+			return err
+		}
+		// A Deployment's normal delete also stops and removes its replica
+		// pods. Orphaning must leave those pods running, so only the
+		// Deployment entry is removed here.
+		if kind == "Deployment" {
+			return s.deleteObjectByName(kind, namespace, name, s.deleteDeploymentByNameOrphan)
+		}
+	}
+	return s.deleteObjectByName(kind, namespace, name, del)
+}
+
+func (s *Server) deleteDeploymentByNameOrphan(namespace, name string) error {
+	if _, err := s.config.Store.GetDeployment(namespace, name); err != nil {
+		return err
+	}
+	if err := s.config.Store.DeleteDeployment(namespace, name); err != nil {
+		return deleteStoreError("deployment", name, err)
+	}
+	return nil
+}
+
+func (s *Server) deletePodWithPropagation(policy metav1.DeletionPropagation, namespace, name string) (*corev1.Pod, error) {
+	if policy == metav1.DeletePropagationOrphan {
+		if err := s.orphanDependents("Pod", namespace, name); err != nil {
+			return nil, err
+		}
+	}
+	return s.deletePodForAPI(namespace, name)
+}

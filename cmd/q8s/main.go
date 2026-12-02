@@ -627,7 +627,7 @@ func cmdServe() {
 	if mgr != nil {
 		syncCtx, stopSync := context.WithCancel(context.Background())
 		defer stopSync()
-		go syncLoop(syncCtx, st, mgr, journal.RunsForJob, mode, d.quadletDir, srv.RegenerateIngressConfigs, srv.StartPodsWaitingForClaims, srv.FinishTerminatingPVCs)
+		go syncLoop(syncCtx, st, mgr, journal.RunsForJob, mode, d.quadletDir, srv.RegenerateIngressConfigs, srv.StartPodsWaitingForClaims, srv.FinishTerminatingPVCs, srv.CollectGarbage)
 	}
 
 	daemon.SdNotify(false, daemon.SdNotifyReady)
@@ -1266,7 +1266,11 @@ func syncUnitMatcher(quadletDir string, ids *atomic.Pointer[map[string]struct{}]
 // Unit changes arrive over a dedicated D-Bus connection to systemd: no child
 // process is started and the journal is never read, so a host with a large
 // journal costs q8s nothing extra.
-func syncLoop(ctx context.Context, st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc, mode systemd.Mode, quadletDir string, backendsChanged func(ns string), startPodsWaitingForClaims, finishTerminatingPVCs func()) {
+func syncLoop(ctx context.Context, st *store.Store, mgr *systemd.Manager, jobRuns jobRunsFunc, mode systemd.Mode, quadletDir string, backendsChanged func(ns string), startPodsWaitingForClaims, finishTerminatingPVCs func(), garbageCollectors ...func(context.Context)) {
+	var collectGarbage func(context.Context)
+	if len(garbageCollectors) > 0 {
+		collectGarbage = garbageCollectors[0]
+	}
 	// Podman runs each health check as a transient systemd unit whose name
 	// carries the container ID (see healthCheckContainerID). Which containers
 	// are worth watching is recomputed after every reconcile pass, because it
@@ -1291,6 +1295,12 @@ func syncLoop(ctx context.Context, st *store.Store, mgr *systemd.Manager, jobRun
 			// Complete claims whose last user went away. The callback walks
 			// the in-memory store and does nothing when no claim is Terminating.
 			finishTerminatingPVCs()
+		}
+		if collectGarbage != nil {
+			// Owner-reference collection is its own pass: index the store,
+			// then delete dangling dependents. Running it in a goroutine
+			// keeps a slow unit stop from delaying pod status updates.
+			go collectGarbage(ctx)
 		}
 		after := st.AllPods()
 		ids := watchedHealthIDs(after, live, time.Now())

@@ -171,15 +171,27 @@ func ProjectedVolumeItemPath(value string) (string, error) {
 	return cleaned, nil
 }
 
+// volumeSourcePath appends a validated subPath to a bind-mount source. An
+// empty subPath keeps the source byte-identical. subPath is relative and clean
+// (ValidateSubPath), so filepath.Join cannot leave the source directory.
+func volumeSourcePath(source, subPath string) string {
+	if subPath == "" {
+		return source
+	}
+	return filepath.Join(source, subPath)
+}
+
 // writeVolumeSourceLine emits the bind mount for a Secret or ConfigMap
 // volume. Shared volumes keep their historic directory; projected volumes
-// point at the per-workload directory. Both come from VolumeHostDir.
-func writeVolumeSourceLine(b *strings.Builder, configDir, namespace, workload string, vol *corev1.Volume, mountPath string, userNS bool) {
+// point at the per-workload directory. Both come from VolumeHostDir. A
+// subPath selects one entry below that directory, exactly as Kubernetes
+// resolves a ConfigMap or Secret subPath below the volume root.
+func writeVolumeSourceLine(b *strings.Builder, configDir, namespace, workload string, vol *corev1.Volume, mountPath, subPath string, userNS bool) {
 	dir, _ := VolumeHostDir(configDir, namespace, workload, vol)
 	if dir == "" {
 		return
 	}
-	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", dir, mountPath, volumeOptions(true, "z", userNS)))
+	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", volumeSourcePath(dir, subPath), mountPath, volumeOptions(true, "z", userNS)))
 }
 
 // safePathElementRE matches a generated workload name (it may carry the "_"

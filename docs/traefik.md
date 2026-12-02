@@ -5,7 +5,8 @@ same manifests that work on a real Kubernetes cluster with the Traefik
 Kubernetes provider also work here:
 
 - `Middleware` for the HTTP middlewares needed by web front ends: IP
-  allowlists, redirects, path rewriting and security headers.
+  allowlists, redirects, path rewriting, security headers and forward
+  authentication.
 - `TLSOption` for TLS connection settings such as the minimum version and
   the advertised ALPN protocols.
 - `IngressRouteTCP` for TCP entrypoints such as mail ports, including the
@@ -183,6 +184,83 @@ spec:
 
 Path and regex fields may not contain control characters (anything below
 0x20 or 0x7f).
+
+### `forwardAuth`
+
+```yaml
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: demo-auth
+  namespace: demo
+spec:
+  forwardAuth:
+    address: http://auth.demo.svc.cluster.local/ingress/validate_session
+    trustForwardHeader: true
+    authResponseHeaders:
+      - X-Ingress-Path
+```
+
+Supported fields are `address`, `trustForwardHeader`,
+`authResponseHeaders`, `authResponseHeadersRegex`, `authRequestHeaders`,
+`addAuthCookiesToResponse`, `forwardBody`, `maxBodySize`,
+`preserveLocationHeader` and `headerField`. `tls` references Secrets and is
+outside the subset, so it is rejected as an unknown field with HTTP 422,
+the same way `TLSOption.clientAuth` is rejected. Other Traefik forwardAuth
+fields that q8s does not render, such as `preserveRequestMethod` and
+`maxResponseBodySize`, are rejected too.
+
+`address` is required and must be an absolute `http` or `https` URL. It may
+not contain user information (a `user:password@` part), control characters,
+or a double quote, backtick or backslash. Header and cookie names must be
+HTTP tokens, `authResponseHeadersRegex` must compile with Go's `regexp`
+package, and `maxBodySize` must not be negative.
+
+#### Address rule
+
+An address whose host names a Service in the Middleware's own namespace is
+resolved to the backend address Traefik can actually reach, using the same
+Service selector and port resolution as an Ingress backend. All four of
+these forms are in-namespace, where `demo` is the Middleware's namespace:
+
+- `http://auth/...`
+- `http://auth.demo/...`
+- `http://auth.demo.svc/...`
+- `http://auth.demo.svc.cluster.local/...`
+
+A port is optional. When it is present it is the Service port; when it is
+absent the scheme default (80 or 443) is used if the Service publishes it,
+otherwise a single-port Service supplies its only port. A bridged pod is
+reached at `<pod>.<namespace>:<containerPort>`; a hostNetwork pod is reached
+at its published `hostIP:hostPort`; an ExternalName Service is reached at
+its external name. The scheme, path and query from the Middleware are kept.
+Anyone who may create Middlewares may use an in-namespace Service address.
+
+If the Service does not exist or has no reachable endpoint, the file still
+contains the Middleware, with the original path and query on a closed
+loopback address (`127.0.0.1:1`). Traefik's forwardAuth then fails to connect
+and denies the request, rather than forwarding it unauthenticated. The file
+is re-rendered when the backing pods or Service change, just like an Ingress
+backend.
+
+Every other address is host access and only an administrator may configure
+it: an IP address, an external host name, or a Service in another namespace.
+It is rendered verbatim after URL validation. A non-administrator who tries
+to create, update or patch such a Middleware gets HTTP 403.
+
+For the example, if `auth` is backed by pod `auth-0` on container port 8080,
+the generated file contains:
+
+```yaml
+http:
+  middlewares:
+    demo-demo-auth:
+      forwardAuth:
+        address: http://auth-0.demo:8080/ingress/validate_session
+        authResponseHeaders:
+        - X-Ingress-Path
+        trustForwardHeader: true
+```
 
 ## TLSOption
 

@@ -98,6 +98,8 @@ type Server struct {
 	// lock order. The zero value is ready to use, so tests that build a
 	// Server literal directly still get working locks.
 	objLocks objectLocks
+	// gc holds the owner-reference garbage collection state and pass lock.
+	gc gcState
 }
 
 // maxRequestBodyBytes caps request bodies (same order of magnitude as real

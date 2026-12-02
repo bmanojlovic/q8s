@@ -130,7 +130,7 @@ its Roles and RoleBindings. See [RBAC and user identities](rbac.md).
 
 | Resource | kubectl verbs | Notes |
 |---|---|---|
-| `middlewares` | get, list, create, update, patch, delete | HTTP `ipAllowList`, `redirectRegex`, `redirectScheme`, `headers`, `replacePath`, `replacePathRegex`, `stripPrefix`, `stripPrefixRegex` and `addPrefix` subsets; one type per object, rendered as a Traefik file-provider middleware |
+| `middlewares` | get, list, create, update, patch, delete | HTTP `ipAllowList`, `redirectRegex`, `redirectScheme`, `headers`, `replacePath`, `replacePathRegex`, `stripPrefix`, `stripPrefixRegex`, `addPrefix` and `forwardAuth` subsets; one type per object, rendered as a Traefik file-provider middleware. In-namespace forwardAuth Service addresses resolve to pod backend addresses; other addresses are administrator-only |
 | `tlsoptions` | get, list, create, update, patch, delete | `minVersion`, `maxVersion`, `cipherSuites`, `curvePreferences`, `alpnProtocols`, `sniStrict` and `preferServerCipherSuites`, rendered as a Traefik file-provider TLS option |
 | `ingressroutetcps` | get, list, create, update, patch, delete | `HostSNI` TCP routers (catch-all or literal host lists) with optional PROXY protocol, TLS passthrough or TLS termination via `certResolver`, `domains` and `options`; objects conflict on the same entrypoint when either is catch-all or they share a host |
 
@@ -238,15 +238,63 @@ privileged, which disables SELinux labelling.
 `hostPath.path` must be absolute and clean (no `..`, and no trailing slash
 except for `/` itself), must pass the same unit-file field validation as every
 other generated path, and must not contain `:` or `,` because those separate
-the source, destination and options of the `Volume=` line. `subPath` and
-`subPathExpr` are rejected with 422 on a `hostPath` mount: q8s has no subPath
-rendering for any volume, so accepting one would silently mount the whole host
-directory. `hostPath.type` accepts an unset or empty value, `Directory`,
+the source, destination and options of the `Volume=` line. A `subPath` on a
+`hostPath` mount appends the validated relative path to the host path and keeps
+the same options (`:ro` when the mount is read-only, and never an SELinux
+relabel option). `hostPath.type` accepts an unset or empty value, `Directory`,
 `DirectoryOrCreate`, `File`, `FileOrCreate`, `Socket`, `CharDevice` and
 `BlockDevice`; any other value is rejected with 422. The type is intent only:
 q8s does not check it against the host. `DirectoryOrCreate` renders nothing
 special, so podman fails to start the container when the source is missing,
 and that is the visible error.
+
+### subPath
+
+A `volumeMounts[].subPath` selects one entry inside a volume instead of
+mounting the whole volume. q8s implements it for every volume source it
+renders: Pods, Deployments, Jobs, CronJobs, init containers and native
+sidecars. The path must be relative and clean: no leading `/`, no `..`
+element, no empty element (so no `//` or trailing `/`), no `.` element, no
+control characters or `"`, and no `:` or `,`. Invalid values are rejected
+with 422. `subPathExpr` is not implemented and is also rejected with 422
+instead of being ignored.
+
+For a `configMap` or `secret` volume the source is `<projected directory>/<subPath>`
+and the line is a read-only bind mount, for example:
+
+```yaml
+volumeMounts:
+- name: options
+  mountPath: /data/options.json
+  subPath: options.json
+volumes:
+- name: options
+  configMap:
+    name: demo-options
+```
+
+renders `Volume=/run/q8s/configmaps/<namespace>/demo-options/options.json:/data/options.json:ro,z`.
+When the volume lists `items`, the projection directory is the per-workload
+one and `subPath` refers to the projected item path below it. As in
+Kubernetes, q8s does not update a `subPath` mount when the ConfigMap or Secret
+changes; the container sees the content from the time it started. If the
+selected file is missing from the projection, podman fails the container
+start. Kubernetes creates an empty directory in that case, so this is a
+deliberate difference.
+
+For a `hostPath` volume or a `hostpath` class PVC, the source is
+`<host path>/<subPath>` with the same options as without `subPath`. Host
+access remains administrator-only, and the SELinux relabel behaviour of the
+PVC class is unchanged.
+
+For a standard or `standard-shared` PVC, and for an `emptyDir`, the volume is
+a named Podman volume. Quadlet's `Volume=` syntax has no subpath option, so a
+`subPath` is rendered as `Mount=type=volume,source=<volume>,destination=<mountPath>,subpath=<subPath>`
+with the usual `ro`, `z`/`Z` and `idmap` options. This relies on podman 5's
+`subpath` support for `--mount type=volume`; podman 5 is the minimum q8s
+requires. A `subPath` on a memory-backed `emptyDir` mounted at `/dev/shm` is
+rejected with 422, because that volume is rendered as `ShmSize=` and has no
+mount point of its own.
 
 `kubectl debug node/<node> --image=busybox -it` creates this shape for an
 administrator, with `/` mounted at `/host` and `hostPID`, `hostNetwork`,
@@ -375,7 +423,8 @@ IngressRouteTCP objects.
 - **Port semantics**: `containerPort` is internal-only (namespace network); `hostPort` publishes to host via `PublishPort=`; a Service never binds a port, it maps selector + `targetPort` to DNS aliases and ingress backends. Ingress backends reach non-hostNetwork pods by their `<pod>.<ns>` DNS name on the namespace network; an explicit `hostPort` keeps its host publish.
 - **CrashLoopBackOff**: detected from restart count + non-zero exit, shown in pod status
 - **StartLimitBurst=5**: systemd gives up after 5 failures within 60s
-- **Delete cascade**: deployment delete removes owned pods, stops units, removes quadlets
+- **Delete cascade**: deployment delete removes owned pods, stops units, removes quadlets; a background garbage collection pass deletes objects whose `metadata.ownerReferences` point at owners that no longer exist
+- **Propagation policy**: `DELETE` accepts `propagationPolicy` (query or `DeleteOptions` body); `Orphan` strips the owner reference from dependents and keeps them, `Background` is the default and `Foreground` is treated as `Background`
 - **Namespace delete**: stops the namespace's workload units, then stops its `{namespace}-{pvc}-volume.service` units, removes the `.volume` Quadlets and keeps the Podman volumes for `q8s doctor` to report; also stops `q8s-{ns}-network.service`, removes the `q8s-{ns}.network` Quadlet and runs `podman network rm q8s-{ns}`. The `rm` has no `--force`, so a container still joined to the network makes it fail and leaves the network for `q8s doctor` to report
 - **Deployment restore**: on restart, deployment recreated from container labels if missing
 - **command and args**: `command` replaces the image ENTRYPOINT (`Entrypoint=`) and `args` replaces CMD (`Exec=`), as in Kubernetes

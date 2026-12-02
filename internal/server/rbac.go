@@ -289,6 +289,10 @@ func (s *Server) handleRoles(w http.ResponseWriter, r *http.Request, ns, name st
 		}
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			s.deleteCollection(w,
 				func() []string {
@@ -298,10 +302,12 @@ func (s *Server) handleRoles(w http.ResponseWriter, r *http.Request, ns, name st
 					}
 					return names
 				},
-				func(n string) error { return s.config.Store.DeleteRole(ns, n) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "Role", ns, n, s.config.Store.DeleteRole)
+				})
 			return
 		}
-		if err := s.config.Store.DeleteRole(ns, name); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "Role", ns, name, s.config.Store.DeleteRole); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -417,6 +423,10 @@ func (s *Server) handleRoleBindings(w http.ResponseWriter, r *http.Request, ns, 
 		}
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			s.deleteCollection(w,
 				func() []string {
@@ -426,10 +436,12 @@ func (s *Server) handleRoleBindings(w http.ResponseWriter, r *http.Request, ns, 
 					}
 					return names
 				},
-				func(n string) error { return s.config.Store.DeleteRoleBinding(ns, n) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "RoleBinding", ns, n, s.config.Store.DeleteRoleBinding)
+				})
 			return
 		}
-		if err := s.config.Store.DeleteRoleBinding(ns, name); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "RoleBinding", ns, name, s.config.Store.DeleteRoleBinding); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}

@@ -88,6 +88,9 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if s.rejectHostAccess(w, r, "Middleware", mw.Name, forwardAuthHostAccessReasons(&mw)) {
+			return
+		}
 		created, err := s.config.Store.CreateMiddleware(&mw)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -115,6 +118,9 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 		}
 		if err := validateMiddleware(&mw); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if s.rejectHostAccess(w, r, "Middleware", mw.Name, forwardAuthHostAccessReasons(&mw)) {
 			return
 		}
 		updated, err := s.config.Store.UpdateMiddleware(&mw)
@@ -145,6 +151,9 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if s.rejectHostAccess(w, r, "Middleware", mw.Name, forwardAuthHostAccessReasons(mw)) {
+			return
+		}
 		updated, err := s.config.Store.UpdateMiddleware(mw)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -153,6 +162,10 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 		s.generateMiddlewareConfig(updated)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			s.deleteCollection(w,
 				func() []string {
@@ -162,10 +175,12 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 					}
 					return names
 				},
-				func(n string) error { return s.deleteMiddlewareByName(ns, n) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "Middleware", ns, n, s.deleteMiddlewareByName)
+				})
 			return
 		}
-		if err := s.deleteMiddlewareByName(ns, name); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "Middleware", ns, name, s.deleteMiddlewareByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -284,6 +299,10 @@ func (s *Server) handleTLSOptions(w http.ResponseWriter, r *http.Request, ns, na
 		s.generateTLSOptionConfig(updated)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			s.deleteCollection(w,
 				func() []string {
@@ -293,10 +312,12 @@ func (s *Server) handleTLSOptions(w http.ResponseWriter, r *http.Request, ns, na
 					}
 					return names
 				},
-				func(n string) error { return s.deleteTLSOptionByName(ns, n) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "TLSOption", ns, n, s.deleteTLSOptionByName)
+				})
 			return
 		}
-		if err := s.deleteTLSOptionByName(ns, name); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "TLSOption", ns, name, s.deleteTLSOptionByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -427,6 +448,10 @@ func (s *Server) handleIngressRouteTCPs(w http.ResponseWriter, r *http.Request, 
 		s.generateTCPConfig(updated)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			s.deleteCollection(w,
 				func() []string {
@@ -436,10 +461,12 @@ func (s *Server) handleIngressRouteTCPs(w http.ResponseWriter, r *http.Request, 
 					}
 					return names
 				},
-				func(n string) error { return s.deleteIngressRouteTCPByName(ns, n) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "IngressRouteTCP", ns, n, s.deleteIngressRouteTCPByName)
+				})
 			return
 		}
-		if err := s.deleteIngressRouteTCPByName(ns, name); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "IngressRouteTCP", ns, name, s.deleteIngressRouteTCPByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -596,6 +623,7 @@ type middlewareBody struct {
 	StripPrefix      *traefik.StripPrefix      `json:"stripPrefix,omitempty"`
 	StripPrefixRegex *traefik.StripPrefixRegex `json:"stripPrefixRegex,omitempty"`
 	AddPrefix        *traefik.AddPrefix        `json:"addPrefix,omitempty"`
+	ForwardAuth      *traefik.ForwardAuth      `json:"forwardAuth,omitempty"`
 }
 
 type tlsOptionDocument struct {
@@ -691,6 +719,13 @@ func (s *Server) generateMiddlewareConfig(mw *traefik.Middleware) {
 		StripPrefix:      mw.Spec.StripPrefix,
 		StripPrefixRegex: mw.Spec.StripPrefixRegex,
 		AddPrefix:        mw.Spec.AddPrefix,
+	}
+	if mw.Spec.ForwardAuth != nil {
+		// The rendered address is the resolved backend, so it must be a copy:
+		// the stored object keeps the Service-shaped address the user wrote.
+		forwardAuth := *mw.Spec.ForwardAuth
+		forwardAuth.Address = s.renderForwardAuthAddress(mw)
+		body.ForwardAuth = &forwardAuth
 	}
 	doc := middlewareDocument{HTTP: middlewareHTTP{
 		Middlewares: map[string]middlewareBody{
@@ -844,6 +879,10 @@ func (s *Server) removeTraefikConfigFile(filename string) {
 	}
 }
 
+// regenerateMiddlewareConfigs rewrites every Middleware file in a namespace.
+// A forwardAuth address that points at an in-namespace Service is resolved
+// from the current pods, so this is how a recreated pod or changed Service
+// reaches the middleware file.
 func (s *Server) regenerateMiddlewareConfigs(ns string) {
 	if s.config.TraefikDir == "" {
 		return

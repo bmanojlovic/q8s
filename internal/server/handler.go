@@ -1188,6 +1188,10 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		s.redeployPodQuadlet(updated)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			if dry {
 				s.respondDryRunDeleteCollection(w, len(s.config.Store.Pods(ns)))
@@ -1201,7 +1205,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 					}
 					return names
 				},
-				func(n string) error { _, err := s.deletePodForAPI(ns, n); return err })
+				func(n string) error { _, err := s.deletePodWithPropagation(policy, ns, n); return err })
 			return
 		}
 		// Like Kubernetes, a pod DELETE answers with the deleted Pod (its uid
@@ -1217,7 +1221,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			encode(w, deletedPodResponse(pod), http.StatusOK)
 			return
 		}
-		pod, err := s.deletePodForAPI(ns, name)
+		pod, err := s.deletePodWithPropagation(policy, ns, name)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
@@ -1686,6 +1690,10 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 		}
 		s.updateService(w, ns, name, svc, &patched)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			if dry {
 				s.respondDryRunDeleteCollection(w, len(s.config.Store.Services(ns)))
@@ -1699,7 +1707,9 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 					}
 					return names
 				},
-				func(n string) error { return s.deleteObjectByName("Service", ns, n, s.deleteServiceByName) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "Service", ns, n, s.deleteServiceByName)
+				})
 			return
 		}
 		if dry {
@@ -1710,7 +1720,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
-		if err := s.deleteObjectByName("Service", ns, name, s.deleteServiceByName); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "Service", ns, name, s.deleteServiceByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -1962,6 +1972,10 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			s.deleteCollection(w,
 				func() []string {
@@ -1972,11 +1986,11 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 					return names
 				},
 				func(n string) error {
-					return s.deleteObjectByName("PersistentVolumeClaim", ns, n, s.deletePVCByName)
+					return s.deleteKindWithPropagation(policy, "PersistentVolumeClaim", ns, n, s.deletePVCByName)
 				})
 			return
 		}
-		if err := s.deleteObjectByName("PersistentVolumeClaim", ns, name, s.deletePVCByName); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "PersistentVolumeClaim", ns, name, s.deletePVCByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -2182,6 +2196,10 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 		s.unlockAndRefreshCronJobs(unlock, ns, "", updated.Name)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			s.deleteCollection(w,
 				func() []string {
@@ -2191,10 +2209,12 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 					}
 					return names
 				},
-				func(n string) error { return s.deleteObjectByName("ConfigMap", ns, n, s.deleteConfigMapByName) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "ConfigMap", ns, n, s.deleteConfigMapByName)
+				})
 			return
 		}
-		if err := s.deleteObjectByName("ConfigMap", ns, name, s.deleteConfigMapByName); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "ConfigMap", ns, name, s.deleteConfigMapByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -2356,6 +2376,10 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		s.unlockAndRefreshCronJobs(unlock, ns, updated.Name, "")
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			s.deleteCollection(w,
 				func() []string {
@@ -2365,10 +2389,12 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 					}
 					return names
 				},
-				func(n string) error { return s.deleteObjectByName("Secret", ns, n, s.deleteSecretByName) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "Secret", ns, n, s.deleteSecretByName)
+				})
 			return
 		}
-		if err := s.deleteObjectByName("Secret", ns, name, s.deleteSecretByName); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "Secret", ns, name, s.deleteSecretByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -2518,6 +2544,10 @@ func (s *Server) handleServiceAccounts(w http.ResponseWriter, r *http.Request, n
 		}
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			s.deleteCollection(w,
 				func() []string {
@@ -2527,10 +2557,12 @@ func (s *Server) handleServiceAccounts(w http.ResponseWriter, r *http.Request, n
 					}
 					return names
 				},
-				func(n string) error { return s.config.Store.DeleteServiceAccount(ns, n) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "ServiceAccount", ns, n, s.config.Store.DeleteServiceAccount)
+				})
 			return
 		}
-		if err := s.config.Store.DeleteServiceAccount(ns, name); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "ServiceAccount", ns, name, s.config.Store.DeleteServiceAccount); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -2898,6 +2930,10 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		if !ok {
 			return
 		}
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			if dry {
 				s.respondDryRunDeleteCollection(w, len(s.config.Store.Deployments(ns)))
@@ -2912,7 +2948,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 					return names
 				},
 				func(n string) error {
-					return s.deleteObjectByName("Deployment", ns, n, s.deleteDeploymentByName)
+					return s.deleteKindWithPropagation(policy, "Deployment", ns, n, s.deleteDeploymentByName)
 				})
 			return
 		}
@@ -2924,7 +2960,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
-		if err := s.deleteObjectByName("Deployment", ns, name, s.deleteDeploymentByName); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "Deployment", ns, name, s.deleteDeploymentByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -3595,6 +3631,10 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		if !ok {
 			return
 		}
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			if dry {
 				s.respondDryRunDeleteCollection(w, len(s.config.Store.Jobs(ns)))
@@ -3608,7 +3648,9 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 					}
 					return names
 				},
-				func(n string) error { return s.deleteObjectByName("Job", ns, n, s.deleteJobByName) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "Job", ns, n, s.deleteJobByName)
+				})
 			return
 		}
 		if dry {
@@ -3619,7 +3661,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
-		if err := s.deleteObjectByName("Job", ns, name, s.deleteJobByName); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "Job", ns, name, s.deleteJobByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -3855,6 +3897,10 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 		if !ok {
 			return
 		}
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			if dry {
 				s.respondDryRunDeleteCollection(w, len(s.config.Store.CronJobs(ns)))
@@ -3869,7 +3915,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 					return names
 				},
 				func(n string) error {
-					return s.deleteObjectByName("CronJob", ns, n, s.deleteCronJobByName)
+					return s.deleteKindWithPropagation(policy, "CronJob", ns, n, s.deleteCronJobByName)
 				})
 			return
 		}
@@ -3881,7 +3927,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
-		if err := s.deleteObjectByName("CronJob", ns, name, s.deleteCronJobByName); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "CronJob", ns, name, s.deleteCronJobByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -4057,6 +4103,10 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 		s.generateTraefikConfig(updated)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		policy, ok := s.deletePropagation(w, r)
+		if !ok {
+			return
+		}
 		if name == "" {
 			s.deleteCollection(w,
 				func() []string {
@@ -4066,10 +4116,12 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 					}
 					return names
 				},
-				func(n string) error { return s.deleteIngressByName(ns, n) })
+				func(n string) error {
+					return s.deleteKindWithPropagation(policy, "Ingress", ns, n, s.deleteIngressByName)
+				})
 			return
 		}
-		if err := s.deleteIngressByName(ns, name); err != nil {
+		if err := s.deleteKindWithPropagation(policy, "Ingress", ns, name, s.deleteIngressByName); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
@@ -6942,8 +6994,9 @@ func backendHostPort(hostIP string, port int32) string {
 // whenever pod or Service churn can change the backend set a selector resolves
 // to (pod create/delete, deployment scale/redeploy, Service
 // create/update/delete) so the servers list tracks reality the way Endpoints
-// do. Middleware and TLSOption files have no backends but are cheap to refresh
-// and unchanged files are not rewritten.
+// do. Middleware forwardAuth addresses resolve through the same backends.
+// TLSOption files have no backends but are cheap to refresh and unchanged
+// files are not rewritten.
 func (s *Server) regenerateIngressConfigs(ns string) {
 	if s.config.TraefikDir == "" {
 		return

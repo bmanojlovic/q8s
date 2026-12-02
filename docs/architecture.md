@@ -35,6 +35,8 @@ internal/
     crds.go       Embedded read-only CustomResourceDefinition list and table
     traefik.go    traefik.io/v1alpha1 Middleware, TLSOption and IngressRouteTCP handlers, rendering
     traefik_validate.go  Validation for the Traefik CRD subset
+    gc.go         Owner-reference garbage collection and owner resolvers
+    propagation.go  DELETE propagationPolicy parsing and orphan handling
     apply.go      Server-side apply translation to create/merge-patch
     openapi_v2.json  Generated Swagger 2.0 schema for client-side validation
     crds.json     Generated Traefik CRD list
@@ -167,6 +169,43 @@ like a unit that has not started. q8s compares the unit's
 or after the pod was created ran for this pod.
 
 Deployment-owned pods are restored from container labels on startup if the deployment is missing from the store.
+
+## Garbage collection
+
+Every sync-loop pass also runs a garbage collection pass, in its own
+goroutine so a slow unit stop cannot delay pod status updates. The pass reads
+the store once, builds an index of every stored UID and owner reference, and
+finds dependents whose owners are gone. It then deletes at most one object at
+a time through the same kind-specific delete the API handlers use, so units
+are stopped and Quadlet, ConfigMap, Secret and Traefik files are removed
+exactly as with `kubectl delete`. A pass already in flight makes a new one a
+no-op.
+
+A dependent is collected when every owner reference matches a UID that no
+longer exists. A namespaced owner must have been in the dependent's namespace;
+a cluster-scoped owner (Namespace, ClusterRole, ClusterRoleBinding) matches by
+name and UID. An owner reference with no UID is never treated as gone. If only
+some owners are gone, those owner references are removed and the dependent is
+kept, as in Kubernetes. An owner kind the store does not know is kept unless a
+registered `OwnerResolver` reports the kind as known and missing; this is the
+extension point the custom resource store uses.
+
+A newly created dependent gets a grace period: an owner must have been absent
+on two consecutive passes, or the dependent must be older than 10 seconds,
+before it is deleted. This protects a dependent created just before its owner
+is written.
+
+Deployment and Job replica pods are skipped. Their owner references carry the
+real Deployment or Job UID, but their workload delete path owns their
+lifecycle; collecting one here would fight scale-down, rollout and delete.
+CronJob run objects are derived rather than stored, so the pass never sees
+them.
+
+`DELETE` accepts `propagationPolicy` in the query string or in a
+`DeleteOptions` body. `Orphan` removes the deleted owner's references from its
+dependents before deleting it, so they survive; a Deployment is then removed
+without stopping its replica pods. `Foreground` is accepted and treated as
+`Background`, which relies on the next garbage collection pass.
 
 ## Node endpoint
 
