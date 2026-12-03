@@ -13,9 +13,10 @@ and Service CIDR checks), `nft --version`, `/usr/sbin/nft --version` and
 `install.LingerEnabled`. Everything else is a read of an existing file or
 directory, a `statfs` call, or the `serviceCIDR` and `devices` keys in
 `<data dir>/config.json`.
-The orphaned volumes, networks and env-file checks read
-`<data dir>/store.json` read-only: they take no lock and write nothing, so
-they are safe while `q8s serve` is running.
+The orphaned volumes, networks, env-file and hostNetwork Service proxy checks
+read `<data dir>/store.json` read-only: they take no lock and write nothing, so
+they are safe while `q8s serve` is running. The hostNetwork check also reads
+`/proc/sys/net/ipv4/ip_unprivileged_port_start`.
 
 ```sh
 q8s doctor          # human report
@@ -192,6 +193,25 @@ sbin on PATH. Rootless hosts also try
 are applied inside the rootless network namespace. Missing is a fail: the
 Service network data plane cannot install its nftables rules without it. The command usually comes with the netavark package that podman already
 needs.
+
+### `hostnetwork-proxy`
+
+Rootless only. Rootful binds Service proxy ports as root, so the check is not
+emitted there.
+
+Reads `/proc/sys/net/ipv4/ip_unprivileged_port_start` and the stored Services
+and hostNetwork `ClusterFirstWithHostNet` pods (including Deployment
+instances). When a TCP Service port in such a namespace is below the limit,
+q8s cannot bind the host listener in `127.53.A.B`, so the rootless hostNetwork
+pod cannot reach that Service by name. The check is a warn that names the
+Service ports and gives both fixes: the running `sysctl
+net.ipv4.ip_unprivileged_port_start=<lowest port>` and a
+`/etc/sysctl.d/99-q8s-hostnetwork.conf` file with the same setting. UDP ports
+are skipped because they are not proxied in this step.
+
+When no hostNetwork pod needs a Service, or every needed port is at or above
+the limit, the check is ok. A missing `/proc` file or an unreadable store makes
+it informational instead of a false warning.
 
 ### `firewall-reload`
 

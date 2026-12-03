@@ -110,6 +110,13 @@ The socket is $XDG_RUNTIME_DIR/q8s/hook.sock (rootless) or
 warns and exits 0 in that case.
 `
 
+const svcProxyUsage = `Usage: q8s svc-proxy --socket <path>
+
+Runs the rootless Service proxy helper. q8s serve starts it inside the
+rootless network namespace and hands it the host listeners over the unix
+socket; running it by hand has no effect.
+`
+
 const credentialUsage = `Usage: q8s credential
 
 Prints the ExecCredential for the service account of the pod this command
@@ -127,6 +134,8 @@ type command struct {
 	summary string
 	usage   string
 	run     func()
+	// hidden commands are dispatched but not listed by printUsage.
+	hidden bool
 }
 
 var commands = []command{
@@ -143,6 +152,7 @@ var commands = []command{
 	{name: "kubeconfig", summary: "Print a kubeconfig file for this q8s instance", usage: kubeconfigUsage, run: cmdKubeconfig},
 	{name: "credential", summary: "Print the service account ExecCredential for this pod", usage: credentialUsage, run: cmdCredential},
 	{name: "hook", summary: "Run the pre or post hook of this q8s unit (used by systemd)", usage: hookUsage, run: cmdHook},
+	{name: "svc-proxy", summary: "Run the rootless Service proxy helper (used by q8s serve)", usage: svcProxyUsage, run: cmdSvcProxy, hidden: true},
 }
 
 func commandFor(name string) (command, bool) {
@@ -178,6 +188,9 @@ func printUsage() {
 	fmt.Println()
 	fmt.Println("Commands:")
 	for _, c := range commands {
+		if c.hidden {
+			continue
+		}
 		gap := ""
 		if len(c.name) >= 11 {
 			gap = "  "

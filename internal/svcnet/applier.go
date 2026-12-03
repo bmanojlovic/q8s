@@ -41,6 +41,15 @@ type ApplierConfig struct {
 	Logf func(format string, args ...interface{})
 }
 
+// SetNetnsRecreatedHook sets the callback run when a rootless apply finds the
+// q8s table missing in an existing network namespace. The callback must not
+// block: the applier holds its own mutex while calling it.
+func (a *Applier) SetNetnsRecreatedHook(fn func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.netnsRecreated = fn
+}
+
 // Applier owns the nftables table and the q8s lines in the aardvark-dns
 // files. One Applier serializes every apply, so q8s never runs two nft
 // transactions or rewrites an aardvark file concurrently.
@@ -56,6 +65,10 @@ type Applier struct {
 	legacy       bool
 	sysctlsSet   bool
 	rulesApplied bool
+	// netnsRecreated is called when the q8s table is missing in an existing
+	// rootless netns, which means the netns was recreated and everything
+	// holding a socket inside it is gone.
+	netnsRecreated func()
 }
 
 // NewApplier builds an Applier and fills in the production defaults.
@@ -139,6 +152,11 @@ func (a *Applier) applyRules(ctx context.Context, plan *Plan) error {
 		}
 		if !missing {
 			return nil
+		}
+		if a.rootless && a.netnsRecreated != nil {
+			// The table is gone but the netns exists: the namespace was
+			// recreated, and anything started inside the old one is dead.
+			a.netnsRecreated()
 		}
 	}
 	if a.rootless && !a.sysctlsSet {

@@ -53,6 +53,7 @@ internal/
     requestinfo.go    Request path to RBAC attributes
     workload.go   ServiceAccount credential socket
     hooks.go      Unit hook socket and host-side pre/post actions
+    svcproxy.go   Rootless Service proxy: host listeners and helper lifecycle
     table.go      Table response rendering for kubectl get
     selector.go   Label selector filtering
     exec.go       kubectl exec WebSocket handler
@@ -92,6 +93,10 @@ hack/
     ruleset.go    Deterministic nftables ruleset rendering
     aardvark.go   Synthetic Service records in an aardvark-dns config file
     applier.go    Rootless/rootful nft and DNS applier behind Runner
+
+  svcproxy/
+    framing.go    Length-prefixed JSON headers and SCM_RIGHTS file descriptors
+    helper.go     `q8s svc-proxy`: accepts host listeners and dials ClusterIPs
 
 pkg/
   install/
@@ -258,6 +263,24 @@ the apply is skipped and the first post hook or sync pass retries.
 Headless Services (`clusterIP: None`) are not in the data plane and keep their
 pod-level `NetworkAlias`. A Service with a ClusterIP has no such alias, so its
 name cannot resolve to a single pod behind the virtual address.
+Rootless hostNetwork pods need one more piece: the host network namespace
+cannot reach the rootless network namespace, so the `AddHost=` entries of a
+`ClusterFirstWithHostNet` pod point at `127.53.A.B` instead of the ClusterIP.
+For every TCP port of every Service in such a namespace q8s creates a listener
+with `net.Listen("tcp4", "127.53.A.B:<port>")` in the host namespace and hands
+a duplicate of its descriptor to one helper process over the unix socket
+`<runtime dir>/q8s/svc-proxy.sock` (mode 0600, SCM_RIGHTS). The helper runs as
+`podman unshare --rootless-netns <q8s binary> svc-proxy --socket <path>`, so it
+lives in the rootless network namespace: it accepts a host connection and dials
+`<clusterIP>:<port>` there, where the `output` chain translates it to a pod
+backend. The manager accepts exactly one connection, checks `SO_PEERCRED` for
+its own uid, diffs the desired listener set on Service and hostNetwork pod
+changes and from the sync loop, and restarts the helper with a 1 s doubling to
+30 s backoff when it exits or the applier finds the nft table gone in an
+existing rootless netns. The helper exits when the control connection closes,
+so it never outlives q8s. TCP only in this step; UDP Services are not proxied.
+A port below the host's `net.ipv4.ip_unprivileged_port_start` cannot be bound
+and is reported as a `HostProxyBindFailed` Warning event on the Service.
 
 ## Garbage collection
 
@@ -448,6 +471,7 @@ user's subordinate uid range.
 $XDG_RUNTIME_DIR/q8s/               # runtime (tmpfs)
   api.sock
   hook.sock                          # unit hook socket, mode 0600
+  svc-proxy.sock                     # rootless Service proxy control, mode 0600
   configmaps/{ns}/{name}/{key}
   secrets/{ns}/{name}/{key}          # mode 0600
   workload/kubeconfig

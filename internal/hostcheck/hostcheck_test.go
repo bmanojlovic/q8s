@@ -19,7 +19,12 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+
 	"q8s/internal/quadlet"
+	"q8s/internal/store"
 )
 
 var testNow = time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
@@ -678,7 +683,7 @@ func TestCheckOrderAndRootfulSkipsLinger(t *testing.T) {
 
 	rootless := newFake(t, false)
 	got = checkIDs(Run(rootless.env))
-	want = []string{"podman", "kernel", "userns", "idmap", "linger", "cgroups", "network", "service-cidr", "nft", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names"}
+	want = []string{"podman", "kernel", "userns", "idmap", "linger", "cgroups", "network", "service-cidr", "nft", "hostnetwork-proxy", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("rootless check ids = %v, want %v", got, want)
 	}
@@ -971,6 +976,90 @@ func TestHookBinaryCheck(t *testing.T) {
 		c := getCheck(t, Run(f.env), "hook-binary")
 		if c.Status != StatusOK {
 			t.Fatalf("status = %q, want ok: %+v", c.Status, c)
+		}
+	})
+}
+
+func hostNetworkProxyStore(t *testing.T, port int32, protocol corev1.Protocol, headless bool) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "store.json")
+	st, err := store.Load(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "host-app", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			HostNetwork: true,
+			DNSPolicy:   corev1.DNSClusterFirstWithHostNet,
+			Containers:  []corev1.Container{{Name: "app", Image: "example.com/demo-app:1"}},
+		},
+	}
+	if _, err := st.CreatePod(pod); err != nil {
+		t.Fatal(err)
+	}
+	clusterIP := "172.30.1.10"
+	if headless {
+		clusterIP = corev1.ClusterIPNone
+	}
+	if _, err := st.CreateService(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: clusterIP,
+			Ports: []corev1.ServicePort{{
+				Name: "http", Port: port, TargetPort: intstr.FromInt(8080), Protocol: protocol,
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestHostNetworkProxyPortCheck(t *testing.T) {
+	tests := []struct {
+		name     string
+		port     int32
+		protocol corev1.Protocol
+		headless bool
+		want     Status
+	}{
+		{name: "privileged port", port: 80, protocol: corev1.ProtocolTCP, want: StatusWarn},
+		{name: "unprivileged port", port: 8080, protocol: corev1.ProtocolTCP, want: StatusOK},
+		{name: "udp is not proxied", port: 53, protocol: corev1.ProtocolUDP, want: StatusOK},
+		{name: "headless has no proxy", port: 80, protocol: corev1.ProtocolTCP, headless: true, want: StatusOK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t, false)
+			f.files[filepath.Join(f.env.Dirs.Data, "store.json")] = hostNetworkProxyStore(t, tc.port, tc.protocol, tc.headless)
+			f.files[unprivilegedPortStartPath] = []byte("1024\n")
+			c := getCheck(t, Run(f.env), "hostnetwork-proxy")
+			if c.Status != tc.want {
+				t.Fatalf("status = %q, want %q: %+v", c.Status, tc.want, c)
+			}
+			if tc.want == StatusWarn {
+				if !strings.Contains(c.Detail, "port 80") ||
+					!strings.Contains(c.Fix, "sysctl net.ipv4.ip_unprivileged_port_start=80") ||
+					!strings.Contains(c.Fix, "/etc/sysctl.d/") {
+					t.Fatalf("warn does not name the port and both fixes: %+v", c)
+				}
+			}
+		})
+	}
+
+	t.Run("rootful has no check", func(t *testing.T) {
+		f := newFake(t, true)
+		r := Run(f.env)
+		for _, c := range r.Checks {
+			if c.ID == "hostnetwork-proxy" {
+				t.Fatal("rootful doctor emitted the rootless Service proxy check")
+			}
 		}
 	})
 }

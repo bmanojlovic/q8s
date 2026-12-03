@@ -738,6 +738,11 @@ func cmdServe() {
 	svcNetCtx, stopSvcNet := context.WithTimeout(context.Background(), 30*time.Second)
 	srv.ApplyServiceNetwork(svcNetCtx)
 	stopSvcNet()
+	// The Service proxy desired set depends on stored Services and
+	// hostNetwork pods, so it can be reconciled as soon as the store is
+	// restored. The pass is asynchronous and does nothing when the set is
+	// empty.
+	srv.SyncServiceProxy()
 	if namesMigrationPending {
 		// ReconcileQuadlets starts only units whose file was missing. A
 		// crash after writing the new files but before starting their units

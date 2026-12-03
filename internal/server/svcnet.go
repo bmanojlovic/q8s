@@ -63,14 +63,17 @@ func (s *Server) ApplyServiceNetwork(ctx context.Context) {
 // SyncServiceNetwork schedules the cheap periodic data-plane pass the sync
 // loop runs. The applier compares the rendered text and the aardvark files and
 // touches the host only when something changed or the nft table disappeared
-// (a recreated netns).
+// (a recreated netns). The rootless Service proxy is diffed from the store on
+// the same pass; it opens nothing when the desired set is unchanged.
 func (s *Server) SyncServiceNetwork() {
 	s.scheduleServiceNetwork("")
+	s.SyncServiceProxy()
 }
 
 // serviceNetworkChanged schedules an apply after a Service write or a pod
 // status change. An empty namespace means every namespace.
 func (s *Server) serviceNetworkChanged(namespace string) {
+	s.svcProxyChanged()
 	s.scheduleServiceNetwork(namespace)
 }
 

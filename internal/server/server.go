@@ -141,6 +141,8 @@ type Server struct {
 	// hostLoopbackWarn keeps the shorter-than-/16 warning to one line per
 	// server.
 	hostLoopbackWarn sync.Once
+	// svcProxy owns the rootless Service proxy listeners and helper lifecycle.
+	svcProxy svcProxyState
 }
 
 // maxRequestBodyBytes caps request bodies (same order of magnitude as real
@@ -213,6 +215,13 @@ func New(cfg Config) (*Server, error) {
 	// the custom resource store about their kinds.
 	s.AddOwnerResolver(cfg.CRStore.Exists)
 
+	// A rootless apply that finds the q8s nft table missing in an existing
+	// network namespace means the netns was recreated, so the helper lives in
+	// a dead namespace. Restart it on the next reconcile.
+	if cfg.ServiceNet != nil && cfg.Mode == systemd.ModeRootless {
+		cfg.ServiceNet.SetNetnsRecreatedHook(s.svcProxyRestart)
+	}
+
 	return s, nil
 }
 
@@ -248,6 +257,7 @@ func (s *Server) StartTLS(listeners []net.Listener) error {
 
 // Shutdown gracefully shuts down the server.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.stopSvcProxy()
 	return s.httpServer.Shutdown(ctx)
 }
 

@@ -34,6 +34,7 @@ import (
 	"q8s/internal/quadlet"
 	"q8s/internal/servicecidr"
 	"q8s/internal/store"
+	"q8s/internal/svcnet"
 )
 
 type Status string
@@ -214,6 +215,11 @@ func Run(env Env) Report {
 	r.Checks = append(r.Checks, checkNetwork(env))
 	r.Checks = append(r.Checks, checkServiceCIDR(env))
 	r.Checks = append(r.Checks, checkNFT(env))
+	// Rootless hostNetwork pods reach Services through host listeners the
+	// q8s user has to bind; rootful binds as root and has no port limit.
+	if !env.Rootful {
+		r.Checks = append(r.Checks, checkHostNetworkProxyPorts(env))
+	}
 	// Rootless bridge networks live inside the rootless network namespace, so
 	// firewalld on the host cannot drop their rules; the check is rootful only.
 	if env.Rootful {
@@ -780,6 +786,122 @@ func checkServiceCIDR(env Env) Check {
 	c.Detail = cidr + " has no overlap with podman subnet pools or namespace networks" + networkNote
 	c.Gain = "ClusterIPs are outside every podman network address"
 	return c
+}
+
+const unprivilegedPortStartPath = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
+
+// checkHostNetworkProxyPorts warns when a rootless hostNetwork pod needs a
+// Service TCP port below the host's unprivileged port start. The Service proxy
+// binds that port in the host network namespace, so the limit is the same one
+// a rootless Kubernetes has. Rootful binds as root and is not checked.
+func checkHostNetworkProxyPorts(env Env) Check {
+	c := Check{ID: "hostnetwork-proxy", Title: "hostNetwork Service proxy ports"}
+	data, err := env.readFile(unprivilegedPortStartPath)
+	if err != nil {
+		c.Status = StatusInfo
+		c.Detail = "skipped: cannot read " + unprivilegedPortStartPath + ": " + err.Error()
+		return c
+	}
+	start, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || start < 1 {
+		c.Status = StatusInfo
+		c.Detail = "skipped: unexpected value in " + unprivilegedPortStartPath + ": " + strings.TrimSpace(string(data))
+		return c
+	}
+	if env.Dirs.Data == "" {
+		c.Status = StatusInfo
+		c.Detail = "skipped: no data directory"
+		return c
+	}
+	storeFile := filepath.Join(env.Dirs.Data, "store.json")
+	raw, err := env.readFile(storeFile)
+	if err != nil {
+		c.Status = StatusInfo
+		c.Detail = "skipped: cannot read " + storeFile + ": " + err.Error()
+		return c
+	}
+	st, err := store.LoadReadOnly(raw)
+	if err != nil {
+		c.Status = StatusInfo
+		c.Detail = "skipped: cannot read " + storeFile + ": " + err.Error()
+		return c
+	}
+	namespaces := hostNetworkServiceNamespaces(st)
+	if len(namespaces) == 0 {
+		c.Status = StatusOK
+		c.Detail = "no hostNetwork ClusterFirstWithHostNet pod needs a Service proxy"
+		c.Gain = "no host listener is needed for hostNetwork pods"
+		return c
+	}
+	lowest := int32(0)
+	var found []string
+	for namespace := range namespaces {
+		for _, svc := range st.Services(namespace) {
+			if svc == nil || svc.Spec.Type == corev1.ServiceTypeExternalName {
+				continue
+			}
+			if svcnet.ClusterIPv4(svc.Spec.ClusterIP) == "" {
+				continue
+			}
+			seen := make(map[int32]bool)
+			for _, port := range svc.Spec.Ports {
+				protocol := strings.ToLower(string(port.Protocol))
+				if protocol == "" {
+					protocol = "tcp"
+				}
+				if protocol != "tcp" || port.Port < 1 || port.Port >= int32(start) || seen[port.Port] {
+					continue
+				}
+				seen[port.Port] = true
+				found = append(found, fmt.Sprintf("%s/%s port %d", namespace, svc.Name, port.Port))
+				if lowest == 0 || port.Port < lowest {
+					lowest = port.Port
+				}
+			}
+		}
+	}
+	if len(found) == 0 {
+		c.Status = StatusOK
+		c.Detail = fmt.Sprintf("every Service TCP port a hostNetwork pod needs is at or above %d", start)
+		c.Gain = "q8s can bind the host listeners for hostNetwork pods"
+		return c
+	}
+	sort.Strings(found)
+	config := fmt.Sprintf("net.ipv4.ip_unprivileged_port_start=%d", lowest)
+	c.Status = StatusWarn
+	c.Detail = fmt.Sprintf("net.ipv4.ip_unprivileged_port_start is %d, but hostNetwork pods need: %s", start, strings.Join(found, ", "))
+	c.Loss = "q8s cannot bind those host listeners, so rootless hostNetwork pods cannot reach those Services by name"
+	c.Fix = strings.Join([]string{
+		fmt.Sprintf("sudo sysctl net.ipv4.ip_unprivileged_port_start=%d", lowest),
+		fmt.Sprintf("printf '%%s\\n' '%s' | sudo tee /etc/sysctl.d/99-q8s-hostnetwork.conf", config),
+		"sudo sysctl --system",
+	}, "\n")
+	return c
+}
+
+// hostNetworkServiceNamespaces returns the namespaces with at least one stored
+// hostNetwork pod that uses ClusterFirstWithHostNet, including Deployment
+// instances.
+func hostNetworkServiceNamespaces(st *store.Store) map[string]bool {
+	namespaces := make(map[string]bool)
+	if st == nil {
+		return namespaces
+	}
+	for _, pod := range st.AllPods() {
+		if pod != nil && pod.Spec.HostNetwork && pod.Spec.DNSPolicy == corev1.DNSClusterFirstWithHostNet {
+			namespaces[pod.Namespace] = true
+		}
+	}
+	for _, dep := range st.AllDeployments() {
+		if dep == nil || quadlet.DeploymentReplicaCount(dep) == 0 {
+			continue
+		}
+		spec := &dep.Spec.Template.Spec
+		if spec.HostNetwork && spec.DNSPolicy == corev1.DNSClusterFirstWithHostNet {
+			namespaces[dep.Namespace] = true
+		}
+	}
+	return namespaces
 }
 
 // checkNFT reports whether the nft command the Service data plane needs is

@@ -444,6 +444,43 @@ func TestApplierReappliesWhenTableMissing(t *testing.T) {
 	}
 }
 
+func TestApplierRootlessNetnsRecreatedHook(t *testing.T) {
+	runner := &fakeRunner{listErr: errors.New("No such file or directory")}
+	applier := NewApplier(ApplierConfig{Rootless: true, Runner: runner, AardvarkDir: t.TempDir()})
+	calls := 0
+	applier.SetNetnsRecreatedHook(func() { calls++ })
+	plan := testPlan()
+	if err := applier.Apply(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("hook ran %d times on the first apply, want 0", calls)
+	}
+	if err := applier.Apply(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("hook ran %d times after the table disappeared, want 1", calls)
+	}
+}
+
+func TestApplierRootfulDoesNotRunNetnsRecreatedHook(t *testing.T) {
+	runner := &fakeRunner{listErr: errors.New("No such file or directory")}
+	applier := NewApplier(ApplierConfig{Runner: runner, AardvarkDir: t.TempDir()})
+	calls := 0
+	applier.SetNetnsRecreatedHook(func() { calls++ })
+	plan := testPlan()
+	if err := applier.Apply(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	if err := applier.Apply(context.Background(), plan); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("rootful applier ran the netns hook %d times, want 0", calls)
+	}
+}
+
 func TestApplierDestroyFallback(t *testing.T) {
 	runner := &fakeRunner{applyErrs: []error{errors.New("unknown command \"destroy\"")}}
 	applier := NewApplier(ApplierConfig{Runner: runner, AardvarkDir: t.TempDir()})

@@ -164,6 +164,30 @@ alone. The nft table is not reapplied when its rendered text is unchanged and
 the table still exists, so the periodic pass is cheap. A rootless network
 namespace that does not exist yet (no container running) is skipped silently.
 
+On a rootless host q8s also listens in the host network namespace for every TCP
+Service port of a namespace that has a hostNetwork `ClusterFirstWithHostNet`
+pod. The address is the loopback address derived from the ClusterIP
+(`127.53.A.B`, see [Pod IP addresses](#pod-ip-addresses)), so the `AddHost=`
+entries of those pods point at a socket q8s owns. One helper process,
+`q8s svc-proxy`, runs with `podman unshare --rootless-netns`; q8s starts it when
+the first listener is needed and hands it the listening sockets over a unix
+socket in its runtime directory with SCM_RIGHTS. The helper accepts a
+connection in the host namespace, dials `<clusterIP>:<port>` inside the
+rootless network namespace where the `output` chain of table `inet q8s`
+translates it, and copies both directions with proper half-close. Listeners are
+added and removed as Services and hostNetwork pods change. The helper is
+restarted with a 1 s doubling to 30 s backoff when it exits or the rootless
+network namespace is recreated.
+
+Rootless hostNetwork pods reach Services through those listeners for **TCP
+only**; a UDP Service has no proxy in this step. Ports below the host's
+`net.ipv4.ip_unprivileged_port_start` cannot be bound by the q8s user, the same
+limit rootless Kubernetes has. q8s logs the failed bind once per Service port
+and records a Warning event on the Service with reason `HostProxyBindFailed`;
+`q8s doctor` warns before it happens. The fix is to raise the sysctl, for
+example `sysctl net.ipv4.ip_unprivileged_port_start=<port>` plus a
+`/etc/sysctl.d/` file so it survives a reboot.
+
 Service data plane limitations:
 
 - Only IPv4 ClusterIPs. IPv6 ClusterIPs, `externalIPs` and `loadBalancerIP` are
@@ -180,9 +204,10 @@ Service data plane limitations:
   container. When it is absent, applying DNS records is skipped and a later
   pod hook or sync pass retries.
 - A hostNetwork pod reaches a Service through the `AddHost=` entries described
-  in [Pod IP addresses](#pod-ip-addresses). The rootless Service proxy is not
-  implemented yet, so rootless a hostNetwork pod cannot use those entries for
-  TCP or UDP traffic until it exists.
+  in [Pod IP addresses](#pod-ip-addresses). Rootful the entries point at the
+  ClusterIP and the `output` chain translates it. Rootless they point at
+  `127.53.A.B` and the `q8s svc-proxy` helper carries the connection into the
+  rootless network namespace. UDP Services are not proxied in this step.
 
 A ServiceAccount is only an identity: q8s stores no token Secret for it and
 runs no token controller. See
@@ -681,6 +706,13 @@ not hostNetwork render without these entries. The same `dnsPolicy` on a
 Deployment, Job or CronJob pod template renders the same entries. A Service
 create or delete re-renders the affected pods and Deployment instances,
 restarting only units whose file content changed.
+
+Rootless those loopback addresses are where the Service proxy listens. q8s
+binds one listener per TCP Service port in the host network namespace and hands
+it to the helper in the rootless network namespace; a Service port below the
+host's `net.ipv4.ip_unprivileged_port_start` cannot be bound and is reported
+with a `HostProxyBindFailed` Warning event on the Service. See
+[Services](#services) for the helper and its limits.
 
 A Job gets a fixed address from the same range, kept in the server-owned
 `q8s.io/pod-ip` annotation on the Job and used by its single run pod; deleting

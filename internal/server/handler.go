@@ -1631,6 +1631,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 		}
 		s.rerenderHostNetworkPods(ns)
 		s.regenerateIngressConfigs(ns)
+		s.svcProxyChanged()
 		encode(w, created, http.StatusCreated)
 	case http.MethodPut:
 		unlock := s.lockObject("Service", ns, name)
@@ -2877,6 +2878,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		}
 		s.generateDeploymentQuadlets(created)
 		s.regenerateIngressConfigs(ns)
+		s.svcProxyChanged()
 		encode(w, created, http.StatusCreated)
 	case http.MethodPut:
 		// Full-resource replace (kubectl replace / client-go Update()).
@@ -2935,6 +2937,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		}
 		s.applyDeploymentUpdate(existing, updated, oldR)
 		s.regenerateIngressConfigs(ns)
+		s.svcProxyChanged()
 		encode(w, updated, http.StatusOK)
 	case http.MethodPatch:
 		unlock := s.lockObject("Deployment", ns, name)
@@ -3018,6 +3021,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		}
 		s.applyDeploymentUpdate(dep, updated, oldR)
 		s.regenerateIngressConfigs(ns)
+		s.svcProxyChanged()
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
 		dry, ok := s.dryRunWrite(w, r)
@@ -3129,6 +3133,7 @@ func (s *Server) handleDeploymentScale(w http.ResponseWriter, r *http.Request, n
 		}
 		s.scaleDeployment(updated, oldR, deploymentReplicas(updated))
 		s.regenerateIngressConfigs(ns)
+		s.svcProxyChanged()
 		scaleResp(updated)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -7387,6 +7392,7 @@ func (s *Server) deletePodByName(ns, name string) error {
 		s.removeEmptyDirVolumes(quadlet.EmptyDirVolumeNames(pod))
 	}
 	s.regenerateIngressConfigs(ns)
+	s.svcProxyChanged()
 	return nil
 }
 
@@ -7602,6 +7608,7 @@ func (s *Server) deleteDeploymentByName(ns, name string) error {
 	s.stopOrphanedPVCVolumeUnits(ns, dep.Spec.Template.Spec)
 	s.removeEmptyDirVolumes(replicaVolumes)
 	s.regenerateIngressConfigs(dep.Namespace)
+	s.svcProxyChanged()
 	return nil
 }
 
