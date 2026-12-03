@@ -1081,7 +1081,10 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		// Set initial status before storing: the store hands the pointer to
 		// any concurrent reader (watch, other requests) the moment it's
-		// inserted, so mutating fields on it afterwards would race.
+		// inserted, so mutating fields on it afterwards would race. The pod
+		// address is server-owned: a client cannot pin one on create.
+		pod.Status.PodIP = ""
+		pod.Status.PodIPs = nil
 		pod.Status.Phase = corev1.PodPending
 		pod.Status.StartTime = &metav1.Time{Time: time.Now()}
 		unlock := s.lockObject("Pod", ns, pod.Name)
@@ -1091,6 +1094,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 				s.respondStatus(w, http.StatusConflict, "AlreadyExists", "pod %q already exists in namespace %q", pod.Name, ns)
 				return
 			}
+			s.previewPodIP(&pod)
 			s.dryRunCreated(&pod)
 			encode(w, &pod, http.StatusCreated)
 			return
@@ -1100,7 +1104,17 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
 			return
 		}
-		s.generatePodQuadlet(created)
+		// The fixed address is part of the pod from creation, before any
+		// container runs. A full namespace subnet keeps the pod Pending and
+		// no unit is written; falling back to a dynamic address would bring
+		// back the restart-changes-address bug this allocation prevents.
+		stored, ready := s.ensurePodIP(ns, created.Name)
+		if stored != nil {
+			created = stored
+		}
+		if ready {
+			s.generatePodQuadlet(created)
+		}
 		s.regenerateIngressConfigs(ns)
 		s.serviceNetworkChanged(ns)
 		encode(w, created, http.StatusCreated)
@@ -1147,6 +1161,9 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		// A regular pod update keeps the stored list and can neither add nor
 		// remove an entry.
 		patched.Spec.EphemeralContainers = append([]corev1.EphemeralContainer(nil), pod.Spec.EphemeralContainers...)
+		// The fixed pod address belongs to the pod, not to a patch body.
+		patched.Status.PodIP = pod.Status.PodIP
+		patched.Status.PodIPs = pod.Status.PodIPs
 		if patched.Spec.RestartPolicy == "" {
 			patched.Spec.RestartPolicy = corev1.RestartPolicyAlways
 		}
@@ -3547,6 +3564,8 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			return
 		}
 		ensureJobPodIdentity(&job)
+		// The pod address is server-owned: a client cannot pin one.
+		delete(job.Annotations, quadlet.AnnotationPodIP)
 		unlock := s.lockObject("Job", ns, job.Name)
 		defer unlock()
 		created, err := s.config.Store.CreateJob(&job)
@@ -3554,7 +3573,13 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
 			return
 		}
-		s.generateJobQuadlet(created)
+		stored, ipReady := s.ensureJobPodIP(created)
+		if stored != nil {
+			created = stored
+		}
+		if ipReady {
+			s.generateJobQuadlet(created)
+		}
 		encode(w, created, http.StatusCreated)
 	case http.MethodPut:
 		// Full-resource replace (kubectl replace / client-go Update()).
@@ -3616,8 +3641,10 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		if job.CreationTimestamp.IsZero() {
 			job.CreationTimestamp = existing.CreationTimestamp
 		}
-		// Status is server-owned: a PUT on the main resource cannot change it.
+		// Status and the fixed pod address are server-owned: a PUT on the main
+		// resource cannot change either.
 		job.Status = existing.Status
+		preserveJobPodIPAnnotation(existing, &job)
 		updated, err := s.config.Store.UpdateJob(&job)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
@@ -3694,6 +3721,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			return
 		}
 		ensureJobPodIdentity(&patched)
+		preserveJobPodIPAnnotation(job, &patched)
 		updated, err := s.config.Store.UpdateJob(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -4621,8 +4649,18 @@ func (s *Server) ReconcileQuadlets() {
 			}
 			pod := s.materializeDeploymentInstance(dep, i)
 			// Heal instances stored by an older q8s with a stale spec
-			// (tic-d0fc) before anything below reads the store.
-			s.syncInstancePod(pod)
+			// (tic-d0fc) before anything below reads the store. The
+			// returned pod carries the fixed address assigned now, so the
+			// rendered Network= line is stable from the first start.
+			stored, ipReady := s.syncInstancePod(pod)
+			if !ipReady {
+				// No free address on the namespace network: keep the
+				// instance Pending and render nothing until one is free.
+				continue
+			}
+			if stored != nil {
+				pod = stored
+			}
 			// Only hold an instance that has no unit yet: a claim deleted
 			// under a running pod must not turn it Pending on restart.
 			if claim, message, missingClaim := s.firstMissingClaim(dep.Namespace, dep.Spec.Template.Spec); missingClaim && missing(f) {
@@ -4672,6 +4710,14 @@ func (s *Server) ReconcileQuadlets() {
 		// Deployment instances were rendered by their Deployment above.
 		if isDeploymentOwned(pod) {
 			continue
+		}
+		// A stored bare pod without an address (created by an older q8s, or
+		// while the namespace subnet was full) gets one now. No free address
+		// keeps it Pending and renders no unit.
+		if storedPod, ipReady := s.ensurePodIP(pod.Namespace, pod.Name); !ipReady {
+			continue
+		} else if storedPod != nil {
+			pod = storedPod
 		}
 		if claim, message, missingClaim := s.firstMissingClaim(pod.Namespace, pod.Spec); missingClaim && missing(f) {
 			s.markPodWaitingForClaim(pod.Namespace, pod.Name, claim, message)
@@ -4753,7 +4799,13 @@ func (s *Server) ReconcileQuadlets() {
 	for _, job := range s.config.Store.AllJobs() {
 		// Existing Job units are re-rendered too, so an upgrade that changes
 		// rendering (e.g. the UserNS size) reaches them; only a missing unit
-		// is started.
+		// is started. A Job that still has no fixed address (an upgrade from
+		// an older store, or a full namespace subnet) gets it here.
+		if storedJob, ipReady := s.ensureJobPodIP(job); !ipReady {
+			continue
+		} else if storedJob != nil {
+			job = storedJob
+		}
 		f := filepath.Join(quadletDir, names.Host(names.KindJobFile, job.Namespace, job.Name))
 		if claim, message, missingClaim := s.firstMissingClaim(job.Namespace, job.Spec.Template.Spec); missingClaim && missing(f) {
 			s.markJobWaitingForClaim(job.Namespace, job.Name, claim, message)
@@ -4993,6 +5045,11 @@ func (s *Server) redeployPodQuadlet(pod *corev1.Pod) bool {
 func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 	if s.config.QuadletDir == "" {
 		return false
+	}
+	if current, ready := s.ensurePodIP(pod.Namespace, pod.Name); !ready {
+		return false
+	} else if current != nil {
+		pod = current
 	}
 	if claim, message, missing := s.firstMissingClaim(pod.Namespace, pod.Spec); missing {
 		s.markPodWaitingForClaim(pod.Namespace, pod.Name, claim, message)
@@ -5442,6 +5499,11 @@ func podSpecUsesClaim(spec corev1.PodSpec, claim string) bool {
 func (s *Server) generateJobQuadlet(job *batchv1.Job) bool {
 	if s.config.QuadletDir == "" {
 		return false
+	}
+	if current, ipReady := s.ensureJobPodIP(job); !ipReady {
+		return false
+	} else if current != nil {
+		job = current
 	}
 	if claim, message, missing := s.firstMissingClaim(job.Namespace, job.Spec.Template.Spec); missing {
 		s.markJobWaitingForClaim(job.Namespace, job.Name, claim, message)
@@ -6056,6 +6118,16 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		s.markPodWaitingForConfigRef(dep.Namespace, instanceName, reason, message)
 		return false
 	}
+	// Store the instance and give it its fixed address before rendering: the
+	// Network= line must carry the address the container will be started
+	// with, not one podman picks after the unit is written.
+	stored, ipReady := s.syncInstancePod(pod)
+	if !ipReady {
+		return false
+	}
+	if stored != nil {
+		pod = stored
+	}
 	resolved, envFile, err := s.resolveEnvFrom(pod)
 	if err != nil {
 		fmt.Printf("deployment instance quadlet %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
@@ -6079,7 +6151,7 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	// Ensure the pod exists in the store immediately so it shows up in
 	// `kubectl get pods` even before the container starts (or if it fails),
 	// and that an existing one carries the current template (tic-d0fc).
-	s.syncInstancePod(pod)
+	// It was stored before rendering so its fixed address could be used.
 	units := podInstanceUnits(dep.Namespace, instanceName, &pod.Spec)
 	if !restart {
 		s.reloadAndRun(units, false, removed, false, changed)
@@ -6160,11 +6232,15 @@ func (s *Server) stopInstanceUnits(ns, name string, spec *corev1.PodSpec) {
 }
 
 // syncInstancePod stores a freshly materialized Deployment instance: created
-// if missing, otherwise its spec and metadata replaced (status kept).
-func (s *Server) syncInstancePod(pod *corev1.Pod) {
+// if missing, otherwise its spec and metadata replaced (status kept). It then
+// gives the stored pod its fixed address and returns the stored pod with that
+// address, plus whether an address is available (a full namespace subnet keeps
+// the instance Pending and returns false).
+func (s *Server) syncInstancePod(pod *corev1.Pod) (*corev1.Pod, bool) {
 	if !s.config.Store.SyncPodTemplate(pod) {
 		s.config.Store.CreatePod(pod)
 	}
+	return s.ensurePodIP(pod.Namespace, pod.Name)
 }
 
 func (s *Server) stopDeploymentUnits(dep *appsv1.Deployment) {

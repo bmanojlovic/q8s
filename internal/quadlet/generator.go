@@ -558,8 +558,8 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 
 	if spec.HostNetwork {
 		b.WriteString("Network=host\n")
-	} else {
-		b.WriteString(fmt.Sprintf("Network=q8s-%s.network\n", ns))
+	} else if err := writeNetworks(&b, ns, jobNetworkAttachments(job)); err != nil {
+		return nil, err
 	}
 
 	b.WriteString(fmt.Sprintf("Label=io.kubernetes.job.name=%s\n", job.Name))
@@ -643,6 +643,7 @@ func JobUnits(name string, job *batchv1.Job, configDir string, pvcMap map[string
 		pod:            pod,
 		podName:        podName,
 		configDir:      configDir,
+		networks:       jobNetworkAttachments(job),
 		pvcMap:         pvcMap,
 		envFile:        envFile,
 		standalone:     false,

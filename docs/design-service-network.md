@@ -28,7 +28,7 @@ Kubernetes' model, built from what podman already runs:
 | address | a **ClusterIP** per Service from a **service CIDR outside every podman subnet pool** |
 | name | Service names resolve to the ClusterIP through **synthetic records in aardvark-dns**, the DNS podman already runs for each network |
 | translation | **nftables DNAT in the kernel**, in q8s's own table, in the network namespace that holds the namespace bridges (rootless: podman's rootless netns; rootful: the host) |
-| backends | the ready pods selected by the Service, `targetPort` resolved per pod (numeric or named) |
+| backends | the ready pods selected by the Service, at the pod's fixed `status.podIP`, `targetPort` resolved per pod (numeric or named) |
 | application | q8s computes the whole ruleset and DNS records from the store and applies them atomically; on every relevant change, on start, from the sync loop, and from `hook post` of a pod |
 
 Verified by prototype on a rootless host (2026-12-02): name -> ClusterIP via
@@ -84,8 +84,13 @@ One table owned by q8s, replaced atomically on every apply (`nft -f -` with
 
 - `prerouting` (nat, priority dstnat - 1): `ip daddr . <proto> dport` map to
   a per-Service chain; the chain picks a backend with `numgen random mod N`
-  and `dnat ip to <podIP>:<targetPort>`. No backends: `reject` (TCP reset /
-  ICMP port unreachable), like kube-proxy.
+  and `dnat ip to <podIP>:<targetPort>`. `podIP` is the fixed address q8s
+  allocated for the pod when it was created (see
+  [resources.md](resources.md#pod-ip-addresses)), not a podman-assigned
+  address that changes when the container restarts. Endpoints still require
+  the pod to be Ready, so a restart keeps the address while temporarily
+  removing the backend. No backends: `reject` (TCP reset / ICMP port
+  unreachable), like kube-proxy.
 - `postrouting` (nat, priority srcnat - 1): `ct status dnat` + destination in
   a namespace subnet -> `masquerade`, so replies come back through the netns
   and hairpin works.

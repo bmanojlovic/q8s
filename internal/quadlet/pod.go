@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 
 	"q8s/internal/names"
@@ -16,6 +17,27 @@ import (
 type NetworkAttachment struct {
 	Namespace string
 	IP        string
+}
+
+// AnnotationPodIP is the server-owned fixed address of a Job's run pod on the
+// Job's namespace network. Jobs are rendered directly from their object, not
+// from a stored Pod, so the address lives on the Job metadata. It is released
+// with the Job. CronJob runs do not use it: a run's pod name is only known
+// when the timer fires, so those runs keep a dynamic podman address.
+const AnnotationPodIP = "q8s.io/pod-ip"
+
+// jobNetworkAttachments is the namespace-network list of a Job's run pod. It
+// is empty when the Job has no allocated address yet, which keeps the historic
+// plain Network= line.
+func jobNetworkAttachments(job *batchv1.Job) []NetworkAttachment {
+	if job == nil {
+		return nil
+	}
+	ip := job.Annotations[AnnotationPodIP]
+	if ip == "" {
+		return nil
+	}
+	return []NetworkAttachment{{Namespace: job.Namespace, IP: ip}}
 }
 
 // LastUsableIPv4 returns the highest host address of an IPv4 CIDR: the

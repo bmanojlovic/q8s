@@ -387,6 +387,16 @@ func (s *Server) cronRunObjectFor(cj *batchv1.CronJob, run cronruns.Run, jobName
 	if pod.Spec.SecurityContext == nil {
 		pod.Spec.SecurityContext = &corev1.PodSecurityContext{}
 	}
+	// A hostNetwork run pod reports the node InternalIP, as a stored
+	// hostNetwork Pod does. A non-hostNetwork run keeps a dynamic podman
+	// address: the run pod name is only known when the timer fires, so q8s
+	// cannot render a fixed --ip for it.
+	if pod.Spec.HostNetwork {
+		if nodeIP, ok := normalizePodIPv4(getInternalIP()); ok {
+			pod.Status.PodIP = nodeIP
+			pod.Status.PodIPs = []corev1.PodIP{{IP: nodeIP}}
+		}
+	}
 	pod.Status.InitContainerStatuses = cronRunInitContainerStatuses(podSpec, run)
 	containerStatus := corev1.ContainerStatus{
 		Name:  containerName,

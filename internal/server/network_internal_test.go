@@ -308,8 +308,10 @@ func TestOrdinaryPodNeverJoinsOtherNamespaceNetworks(t *testing.T) {
 	netTestCreateNamespace(t, ts, "c")
 
 	content := netTestReadFile(t, filepath.Join(quadletDir, "a_web.container"))
-	if !netTestContainsLine(content, "Network=q8s-a.network") {
-		t.Fatalf("ordinary pod missing own Network= line:\n%s", content)
+	// The pod gets the highest address of its namespace subnet that is not
+	// reserved (network, gateway, and Traefik's last usable address).
+	if !netTestContainsLine(content, "Network=q8s-a.network:ip=10.89.2.253") {
+		t.Fatalf("ordinary pod missing its fixed own Network= line:\n%s", content)
 	}
 	for _, other := range []string{"q8s-b.network", "q8s-c.network", "q8s-default.network"} {
 		if netTestContains(content, other) {

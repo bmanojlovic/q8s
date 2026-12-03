@@ -691,6 +691,11 @@ func cmdServe() {
 	// runtime directory too, so rebuild them before READY.
 	srv.RestoreProjectedVolumes()
 	ensureNamespaceNetworks(d.quadletDir, mgr, st)
+	// Every stored pod gets the fixed address it keeps for its lifetime before
+	// any unit is re-rendered: the reconcile below writes the Network=ip= line
+	// and restarts an active unit once. A running pod keeps the address the
+	// store observed for it, so an upgrade does not move it.
+	srv.AllocatePodIPs()
 	srv.ReconcileQuadlets()
 	// This pass retries workloads held back by a missing PVC or by a missing
 	// Secret/ConfigMap reference; both are marked on the stored object.

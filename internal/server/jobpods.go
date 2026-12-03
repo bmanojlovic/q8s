@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"q8s/internal/cronruns"
 	"q8s/internal/names"
+	"q8s/internal/quadlet"
 )
 
 // Labels and the suffix of the Pod derived from a stored Job.
@@ -290,6 +291,18 @@ func (s *Server) jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Po
 	}
 	pod.Status.Phase = phase
 	pod.Status.StartTime = start
+	// The Job's fixed address is known before its unit runs, so the derived
+	// Pod reports it from the start. A hostNetwork Job reports the node
+	// InternalIP, as a hostNetwork Pod does.
+	if pod.Spec.HostNetwork {
+		if nodeIP, ok := normalizePodIPv4(getInternalIP()); ok {
+			pod.Status.PodIP = nodeIP
+			pod.Status.PodIPs = []corev1.PodIP{{IP: nodeIP}}
+		}
+	} else if ip, ok := normalizePodIPv4(job.Annotations[quadlet.AnnotationPodIP]); ok {
+		pod.Status.PodIP = ip
+		pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
+	}
 
 	// A Job with init containers shows their state even before the app unit
 	// has run, which is also the only state a restartPolicy Never Job has
@@ -325,6 +338,14 @@ func (s *Server) jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Po
 				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: message}},
 			}}
 		}
+		return pod
+	}
+
+	if cond, ok := jobIPWaitCondition(job); ok {
+		// The namespace subnet is full: the Job has no unit and its derived
+		// Pod is Pending with the server-owned scheduling reason.
+		pod.Status.Phase = corev1.PodPending
+		pod.Status.Conditions = []corev1.PodCondition{cond}
 		return pod
 	}
 

@@ -1815,10 +1815,14 @@ func (s *Store) UpdatePodPhaseState(ns, name string, phase corev1.PodPhase, obs 
 	}
 }
 
-// UpdatePodIP records the pod's IPv4 address on its namespace network. It is
-// called by the sync loop from the Podman observation; an empty address is
-// ignored so a transient inspect failure does not erase a known address. The
-// resourceVersion advances only when the stored address changes.
+// UpdatePodIP fills in the pod's IPv4 address on its namespace network from
+// the Podman observation. It is only a fallback for a pod q8s did not
+// allocate an address for (a dynamic Job run, or a network whose subnet could
+// not be looked up): a pod that already has an address keeps it, so the
+// observation can never replace the fixed address a container was started
+// with. An empty address is ignored so a transient inspect failure does not
+// erase a known address. The resourceVersion advances only when the stored
+// address changes.
 func (s *Store) UpdatePodIP(ns, name, ip string) {
 	if ip == "" {
 		return
@@ -1828,7 +1832,7 @@ func (s *Store) UpdatePodIP(ns, name, ip string) {
 		if !ok {
 			return false, nil
 		}
-		if pod.Status.PodIP == ip && len(pod.Status.PodIPs) == 1 && pod.Status.PodIPs[0].IP == ip {
+		if pod.Status.PodIP != "" {
 			return false, nil
 		}
 		pod.Status.PodIP = ip
@@ -2398,8 +2402,11 @@ func (s *Store) UpdatePodRestartInfo(ns, name string, restartCount int32, contai
 				}
 			}
 
-			// Mark not ready when crash-looping
-			if restartCount > 0 && obs.exitCode != 0 && cs.Ready {
+			// Mark not ready while the container is down between restarts.
+			// systemd keeps the previous run's exit status after the next run
+			// started, so a non-zero status alone would keep a restarted,
+			// running container not ready forever (and out of its Services).
+			if obs.hasExited && obs.exitCode != 0 && cs.Ready {
 				cs.Ready = false
 				changed = true
 			}
@@ -2775,7 +2782,11 @@ func (s *Store) ResetPodForRestart(ns, name string) {
 			return false, nil
 		}
 		pod.CreationTimestamp = metav1.Now()
-		pod.Status = corev1.PodStatus{Phase: corev1.PodPending}
+		// The fixed pod address belongs to the pod's lifetime, not to the
+		// template: keeping it keeps Service endpoints stable across a
+		// template change, even though the container is replaced.
+		podIP, podIPs := pod.Status.PodIP, pod.Status.PodIPs
+		pod.Status = corev1.PodStatus{Phase: corev1.PodPending, PodIP: podIP, PodIPs: podIPs}
 		syncPodConditions(pod)
 		pod.ResourceVersion = s.incRV()
 		return true, nil

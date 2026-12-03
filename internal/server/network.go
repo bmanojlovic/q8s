@@ -140,15 +140,25 @@ func attachAllNetworks(pod *corev1.Pod) bool {
 	return err == nil && attach
 }
 
-// networkAttachments renders the namespace-network list for a pod. Ordinary
-// pods get nil, which keeps today's single own-namespace network. An
-// attach-all pod gets one entry per namespace (its own included), pinned to
-// the last usable IPv4 of that namespace's subnet. A subnet that cannot be
-// looked up yields an empty IP: the Network= line is still rendered so a
-// restart recovers the attachment, and podman then assigns the address.
+// networkAttachments renders the namespace-network list for a pod. An ordinary
+// pod whose fixed address is known gets one attachment on its own namespace
+// network pinned to that address; without an address (or before allocation in
+// a test) the list stays nil and the historic plain Network= line is rendered.
+// An attach-all pod gets one entry per namespace (its own included), pinned to
+// the last usable IPv4 of that namespace's subnet, which is its existing
+// pinning. A subnet that cannot be looked up yields an empty IP: the Network=
+// line is still rendered so a restart recovers the attachment, and podman then
+// assigns the address.
 func (s *Server) networkAttachments(pod *corev1.Pod) []quadlet.NetworkAttachment {
-	if pod == nil || pod.Spec.HostNetwork || !attachAllNetworks(pod) {
+	if pod == nil || pod.Spec.HostNetwork {
 		return nil
+	}
+	if !attachAllNetworks(pod) {
+		ip := podIPFromStatus(pod)
+		if ip == "" {
+			return nil
+		}
+		return []quadlet.NetworkAttachment{{Namespace: pod.Namespace, IP: ip}}
 	}
 	namespaces := s.config.Store.Namespaces()
 	sort.Slice(namespaces, func(i, j int) bool { return namespaces[i].Name < namespaces[j].Name })

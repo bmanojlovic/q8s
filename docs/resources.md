@@ -26,7 +26,7 @@ workload in any namespace already generates that name. See
 |---|---|---|
 | `nodes` | get, list, watch | Synthetic single node with real machine stats and the pod network CIDR |
 | `namespaces` | get, list, create, patch, delete | Creates a `q8s-{ns}.network` Podman network; delete stops `q8s-{ns}-network.service`, removes the `.network` Quadlet and runs `podman network rm q8s-{ns}`; patch updates labels and annotations |
-| `pods` | get, list, create, patch, delete | Writes a `.container` Quadlet, or `.container` units plus a `.pod` unit for a multi-container pod; patch rewrites and restarts; also lists derived CronJob runs |
+| `pods` | get, list, create, patch, delete | Writes a `.container` Quadlet, or `.container` units plus a `.pod` unit for a multi-container pod; allocates the fixed pod IP on the namespace network; patch rewrites and restarts; also lists derived CronJob runs |
 | `services` | get, list, create, patch, delete | Allocates an immutable ClusterIP from the Service CIDR; ClusterIP DNAT and Service DNS; headless Services keep pod aliases; ingress backend resolution; never binds a host port except `type: NodePort` |
 | `persistentvolumeclaims` | get, list, create, update, patch, delete | Named Podman volume; storageClass selects mount mode |
 | `configmaps` | get, list, create, update, patch, delete | Files at `{configDir}/{ns}/{name}/`; `data` and `binaryData` values, 1 MiB total |
@@ -120,7 +120,9 @@ Service's ready pods with nftables:
   gateway line of the file are kept byte for byte.
 - Backends are the pods in the Service's namespace whose labels match
   `spec.selector`, that are Ready and have a `status.podIP` on the namespace
-  network. `targetPort` may be numeric or a named container port; a pod where
+  network. That is the fixed address q8s allocated when the pod was created,
+  so a backend address does not change when its container restarts.
+  `targetPort` may be numeric or a named container port; a pod where
   a named port does not resolve is skipped for that Service port. TCP and UDP
   are supported, SCTP is ignored.
 - nftables table `inet q8s` is replaced as a whole from `prerouting` (nat,
@@ -570,6 +572,47 @@ A missing or stopped target answers 422 and stores nothing.
 that updates the other containers. Ephemeral containers never count as app
 containers, so they do not affect the pod phase, the READY column or
 `containerStatuses`.
+
+## Pod IP addresses
+
+A pod that is not `hostNetwork` gets one IPv4 address on its namespace
+network when it is created, and keeps it for its lifetime: restarting its
+container does not change the address, and `status.podIP` and `status.podIPs`
+report it before the container starts. The address is rendered into the unit
+as `Network=q8s-<namespace>.network:ip=<address>` on the `.container` for a
+single-container pod and on the `.pod` for a multi-container pod, the same way
+the attach-all-networks Traefik address is pinned.
+
+Allocation is derived from the stored pods, so it survives a q8s restart and
+an address is released when its pod is deleted. q8s walks the namespace
+subnet from the top downward, which keeps fixed addresses away from the
+addresses podman's own IPAM hands out from the bottom. The network address,
+the subnet broadcast address, the gateway (the first host address) and the
+last usable address are never assigned: the last usable address belongs to an
+attach-all-networks pod such as Traefik on every namespace network. An
+attach-all-networks pod keeps that existing pinning.
+
+A full namespace subnet does not fall back to a podman-assigned address. The
+pod stays `Pending` with a `PodScheduled=False` condition, reason
+`Unschedulable`, and a `FailedScheduling` event that names the namespace
+network and its subnet; no unit is written until a free address appears. A
+Deployment instance keeps its address when its pod template changes, even
+though the container is replaced.
+
+A `hostNetwork` pod reports the node's `InternalIP` in `status.podIP`, as in
+Kubernetes. It is not a Service backend address: it is not attached to a
+namespace network.
+
+A Job gets a fixed address from the same range, kept in the server-owned
+`q8s.io/pod-ip` annotation on the Job and used by its single run pod; deleting
+the Job releases it. CronJob runs stay dynamic: q8s renders one unit per
+CronJob and the run pod name only exists after the timer fires.
+
+On start, a stored pod or Job without an address gets one. A running pod
+keeps the address the store already observed for it when that address is
+inside the allocatable range and free, so an upgrade does not move a running
+pod. The unit is re-rendered with the fixed address and an active one restarts
+once.
 
 ## Pod status
 
