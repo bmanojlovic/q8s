@@ -41,7 +41,7 @@ func patchDeploymentBody(t *testing.T, srv *Server, name, body string) *httptest
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPatch,
 		"/apis/apps/v1/namespaces/default/deployments/"+name, strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/merge-patch+json")
+	req.Header.Set("Content-Type", "application/strategic-merge-patch+json")
 	srv.handleDeployments(rec, req, "default", name)
 	return rec
 }

@@ -5593,3 +5593,60 @@ func TestPodInitContainerValidationIs422(t *testing.T) {
 		})
 	}
 }
+
+// TestDeploymentMergePatchReplacesLists: a JSON merge patch (RFC 7386, sent by
+// controller-runtime's MergeFrom and kubectl patch --type merge) replaces a
+// list whole. A container port the patch sends without hostPort loses it,
+// while a strategic merge patch would merge the named ports.
+func TestDeploymentMergePatchReplacesLists(t *testing.T) {
+	st := store.New()
+	srv := newTestServerWithQuadletDir(t, st, t.TempDir())
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	resp := post(t, ts.URL+"/apis/apps/v1/namespaces/default/deployments", deployBody("default", "mq", "nginx:1.0"))
+	assertStatus(t, resp, http.StatusCreated)
+	resp.Body.Close()
+
+	withPorts := func(ports ...map[string]interface{}) []byte {
+		list := make([]interface{}, len(ports))
+		for i, p := range ports {
+			list[i] = p
+		}
+		b, _ := json.Marshal(map[string]interface{}{"spec": map[string]interface{}{"template": map[string]interface{}{"spec": map[string]interface{}{
+			"containers": []interface{}{map[string]interface{}{"name": "mq", "image": "nginx:1.0", "ports": list}},
+		}}}})
+		return b
+	}
+	send := func(body []byte, contentType string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPatch, ts.URL+"/apis/apps/v1/namespaces/default/deployments/mq", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", contentType)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertStatus(t, resp, http.StatusOK)
+		resp.Body.Close()
+	}
+	send(withPorts(
+		map[string]interface{}{"name": "a", "containerPort": 1883, "hostPort": 11883, "protocol": "TCP"},
+		map[string]interface{}{"name": "p", "containerPort": 8883, "hostPort": 18883, "protocol": "TCP"},
+	), "application/strategic-merge-patch+json")
+	send(withPorts(
+		map[string]interface{}{"name": "a", "containerPort": 1883, "hostPort": 11884, "protocol": "TCP"},
+		map[string]interface{}{"name": "p", "containerPort": 8883, "protocol": "TCP"},
+	), "application/merge-patch+json")
+
+	dep, err := st.GetDeployment("default", "mq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ports := dep.Spec.Template.Spec.Containers[0].Ports
+	if len(ports) != 2 || ports[0].HostPort != 11884 || ports[1].HostPort != 0 {
+		t.Fatalf("ports after merge patch = %+v, want hostPort 11884 and none", ports)
+	}
+}

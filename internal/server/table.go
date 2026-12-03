@@ -150,14 +150,10 @@ func podStatus(p *corev1.Pod) string {
 	if init := initStatusCell(p); init != "" {
 		return init
 	}
-	// Crash detection: if the container has restarted and last terminated with error
-	for _, cs := range p.Status.ContainerStatuses {
-		if cs.RestartCount > 0 && cs.LastTerminationState.Terminated != nil &&
-			cs.LastTerminationState.Terminated.ExitCode != 0 {
-			return "CrashLoopBackOff"
-		}
-	}
-	// Mimic kubectl: check container statuses for waiting/terminated reasons
+	// Mimic kubectl: check container statuses for waiting/terminated reasons.
+	// CrashLoopBackOff is the waiting reason while a crashed container waits
+	// for its restart; once it runs again the pod shows Running, even though
+	// its last run ended with an error.
 	for _, cs := range p.Status.ContainerStatuses {
 		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
 			return cs.State.Waiting.Reason

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -61,6 +62,38 @@ func normalizePodIPv4(value string) (string, bool) {
 // marks the pod Pending and returns false: its unit is never rendered with a
 // dynamic address.
 func (s *Server) ensurePodIP(ns, name string) (*corev1.Pod, bool) {
+	return s.ensurePodIPWithin(ns, name, podIPSubnetWait)
+}
+
+// podIPSubnetWait bounds how long a render waits for a namespace network that
+// is still being created. The network is a quadlet unit started without
+// waiting for its job; the first pod of a new namespace is rendered right
+// after, and without the wait it would get no fixed address (podman would
+// pick a dynamic one, which changes on every restart).
+var podIPSubnetWait = 10 * time.Second
+
+// awaitNamespaceSubnet returns the namespace network's subnet, starting the
+// network unit and polling for up to wait while the network does not exist
+// yet. A zero wait is a single lookup.
+func (s *Server) awaitNamespaceSubnet(ns string, wait time.Duration) (string, error) {
+	subnet, err := s.subnetForNamespace(ns)
+	if err == nil || wait <= 0 || s.networkOps() == nil {
+		return subnet, err
+	}
+	_ = s.ensureNetwork(ns)
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
+		if subnet, err = s.subnetForNamespace(ns); err == nil {
+			return subnet, nil
+		}
+	}
+	return "", err
+}
+
+// ensurePodIPWithin is ensurePodIP with a bound on waiting for the namespace
+// network; the sync loop passes 0 so it never blocks on a missing network.
+func (s *Server) ensurePodIPWithin(ns, name string, wait time.Duration) (*corev1.Pod, bool) {
 	pod, err := s.config.Store.GetPod(ns, name)
 	if err != nil {
 		fmt.Printf("pod IP %s/%s: %v\n", ns, name, err)
@@ -86,7 +119,7 @@ func (s *Server) ensurePodIP(ns, name string) (*corev1.Pod, bool) {
 		}
 		return updated, true
 	}
-	subnet, err := s.subnetForNamespace(ns)
+	subnet, err := s.awaitNamespaceSubnet(ns, wait)
 	if err != nil {
 		return pod, true
 	}
@@ -252,7 +285,7 @@ func (s *Server) clearPodWaitingForIP(ns, name string) {
 // the reconcile pass that follows, which restarts an active one once.
 func (s *Server) AllocatePodIPs() {
 	for _, pod := range s.config.Store.AllPods() {
-		s.ensurePodIP(pod.Namespace, pod.Name)
+		s.ensurePodIPWithin(pod.Namespace, pod.Name, 0)
 	}
 	for _, job := range s.config.Store.AllJobs() {
 		s.ensureJobPodIP(job)

@@ -419,3 +419,29 @@ func netTestContainsLine(haystack, line string) bool {
 	}
 	return false
 }
+
+// TestAwaitNamespaceSubnetWaitsForANewNetwork: the network of a new namespace
+// is created by a unit that starts asynchronously; the render path starts it
+// and waits for its subnet instead of giving the pod no fixed address.
+func TestAwaitNamespaceSubnetWaitsForANewNetwork(t *testing.T) {
+	srv, _, fake := newNetTestServer(t, store.New(), t.TempDir(), t.TempDir())
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		fake.mu.Lock()
+		fake.subnets["q8s-fresh"] = "10.89.7.0/24"
+		fake.mu.Unlock()
+	}()
+	subnet, err := srv.awaitNamespaceSubnet("fresh", 3*time.Second)
+	if err != nil || subnet != "10.89.7.0/24" {
+		t.Fatalf("awaitNamespaceSubnet = %q, %v; want the subnet once the network exists", subnet, err)
+	}
+	fake.mu.Lock()
+	ensured := append([]string(nil), fake.ensures...)
+	fake.mu.Unlock()
+	if len(ensured) == 0 || ensured[len(ensured)-1] != "fresh" {
+		t.Errorf("network unit not started while waiting: ensures = %v", ensured)
+	}
+	if _, err := srv.awaitNamespaceSubnet("never", 0); err == nil {
+		t.Errorf("a zero wait must not wait for a missing network")
+	}
+}

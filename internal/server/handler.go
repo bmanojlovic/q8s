@@ -1149,7 +1149,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 				return
 			}
-			jsonMerge(base, overlay)
+			applyPatchOverlay(r, base, overlay)
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.Pod
@@ -1700,7 +1700,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 				return
 			}
-			jsonMerge(base, overlay)
+			applyPatchOverlay(r, base, overlay)
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.Service
@@ -1920,7 +1920,7 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 				return
 			}
-			jsonMerge(base, overlay)
+			applyPatchOverlay(r, base, overlay)
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.PersistentVolumeClaim
@@ -2198,7 +2198,7 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 				return
 			}
-			jsonMerge(base, overlay)
+			applyPatchOverlay(r, base, overlay)
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.ConfigMap
@@ -2438,7 +2438,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 				return
 			}
-			jsonMerge(base, overlay)
+			applyPatchOverlay(r, base, overlay)
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.Secret
@@ -2620,7 +2620,7 @@ func (s *Server) handleServiceAccounts(w http.ResponseWriter, r *http.Request, n
 				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 				return
 			}
-			jsonMerge(base, overlay)
+			applyPatchOverlay(r, base, overlay)
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.ServiceAccount
@@ -2971,7 +2971,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 				return
 			}
-			jsonMerge(base, overlay)
+			applyPatchOverlay(r, base, overlay)
 		}
 		merged, _ := json.Marshal(base)
 		var patched appsv1.Deployment
@@ -3234,7 +3234,7 @@ func (s *Server) handleNamespacePatch(w http.ResponseWriter, r *http.Request, na
 			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 			return
 		}
-		jsonMerge(base, overlay)
+		applyPatchOverlay(r, base, overlay)
 	}
 	merged, _ := json.Marshal(base)
 	var patched corev1.Namespace
@@ -3682,7 +3682,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 				return
 			}
-			jsonMerge(base, overlay)
+			applyPatchOverlay(r, base, overlay)
 		}
 		merged, _ := json.Marshal(base)
 		var patched batchv1.Job
@@ -3952,7 +3952,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 				return
 			}
-			jsonMerge(base, overlay)
+			applyPatchOverlay(r, base, overlay)
 		}
 		merged, _ := json.Marshal(base)
 		var patched batchv1.CronJob
@@ -4181,7 +4181,7 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 				return
 			}
-			jsonMerge(base, overlay)
+			applyPatchOverlay(r, base, overlay)
 		}
 		merged, _ := json.Marshal(base)
 		var patched networkingv1.Ingress

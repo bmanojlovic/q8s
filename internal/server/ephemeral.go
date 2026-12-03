@@ -512,7 +512,7 @@ func (s *Server) patchedEphemeralContainers(w http.ResponseWriter, r *http.Reque
 			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 			return nil, err
 		}
-		jsonMerge(base, overlay)
+		applyPatchOverlay(r, base, overlay)
 	}
 	merged, _ := json.Marshal(base)
 	var patched corev1.Pod

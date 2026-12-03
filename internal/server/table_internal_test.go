@@ -118,6 +118,23 @@ func TestPodStatusContainerStates(t *testing.T) {
 			}},
 			want: "CrashLoopBackOff",
 		},
+		{
+			// Running again after crashes: kubectl shows Running, not the
+			// last run's failure.
+			name: "running after crashes",
+			pod: &corev1.Pod{Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:         "app",
+					RestartCount: 645,
+					State:        corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
+					LastTerminationState: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"},
+					},
+				}},
+			}},
+			want: "Running",
+		},
 	}
 	for _, tc := range cases {
 		if got := podStatus(tc.pod); got != tc.want {

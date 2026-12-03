@@ -731,7 +731,7 @@ func (s *Server) patchRBACObject(w http.ResponseWriter, r *http.Request, existin
 			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 			return false
 		}
-		jsonMerge(base, overlay)
+		applyPatchOverlay(r, base, overlay)
 	}
 	merged, err := json.Marshal(base)
 	if err != nil {

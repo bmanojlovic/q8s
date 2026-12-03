@@ -506,7 +506,7 @@ func (s *Server) patchTraefikObject(w http.ResponseWriter, r *http.Request, exis
 			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
 			return nil, false
 		}
-		jsonMerge(base, overlay)
+		applyPatchOverlay(r, base, overlay)
 	}
 	merged, err := json.Marshal(base)
 	if err != nil {

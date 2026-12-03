@@ -266,3 +266,25 @@ func patchRemove(cur interface{}, segs []string) (interface{}, interface{}, erro
 		return nil, nil, fmt.Errorf("cannot descend into %T", cur)
 	}
 }
+
+// isMergePatch reports whether the request carries an RFC 7386 JSON merge
+// patch (Content-Type application/merge-patch+json), as controller-runtime's
+// client.MergeFrom and kubectl patch --type merge send.
+func isMergePatch(r *http.Request) bool {
+	ct := r.Header.Get("Content-Type")
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	return ct == "application/merge-patch+json"
+}
+
+// applyPatchOverlay applies a non-JSON-Patch body to base. A JSON merge patch
+// replaces lists whole and removes null members (RFC 7386); anything else is
+// a strategic merge patch, which merges lists of named objects by name.
+func applyPatchOverlay(r *http.Request, base, overlay map[string]interface{}) {
+	if isMergePatch(r) {
+		mergePatch(base, overlay)
+		return
+	}
+	jsonMerge(base, overlay)
+}
