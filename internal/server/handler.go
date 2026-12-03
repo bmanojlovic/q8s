@@ -1461,7 +1461,11 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 			// A pod whose container does not exist yet answers like the
 			// kubelet: 400, waiting to start. Before, podman's error text was
 			// returned as the log with 200.
-			if pod != nil && pod.Status.Phase == corev1.PodPending && !podmanContainerExists(r.Context(), containerName) {
+			// The phase can already be Running while the unit creates the
+			// container (image pull, hook pre), so any pod that has not
+			// finished counts.
+			if pod != nil && pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed &&
+				!podmanContainerExists(r.Context(), containerName) {
 				name := requested
 				if name == "" && len(pod.Spec.Containers) > 0 {
 					name = pod.Spec.Containers[0].Name
