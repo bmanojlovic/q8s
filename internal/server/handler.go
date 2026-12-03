@@ -6089,18 +6089,38 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	// old behaviour) left every other container of the previous pod running,
 	// so a changed sidecar restarted while the app kept its old template and
 	// the init containers never ran again.
-	s.stopInstanceUnits(dep.Namespace, instanceName, &pod.Spec)
-	// Reset the stored pod only once the previous incarnation really stopped:
-	// a status that describes a new pod must never coexist with a container
-	// of the pod it replaced, or the sync keeps reporting that container as
-	// still being created. rollout status then waits for the new container
-	// instead of reporting the old one as ready.
+	//
+	// The stored pod is reset now, so rollout status waits for the new
+	// container; the sync ignores a container that started before the reset
+	// (previousContainer), so the old one still stopping never counts for the
+	// new pod. Stopping can take the container's stop timeout, so the
+	// stop/wait/start runs in the background, like a rollout in Kubernetes:
+	// the write that changed the template answers at once.
 	s.config.Store.ResetPodForRestart(dep.Namespace, instanceName)
-	s.reloadAndRun(units, false, removed, false, changed)
 	s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 	s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
+	ns, spec := dep.Namespace, pod.Spec.DeepCopy()
+	replace := func() {
+		s.stopInstanceUnits(ns, instanceName, spec)
+		s.reloadAndRun(units, false, removed, false, changed)
+	}
+	if !replaceInstanceAsync {
+		replace()
+		return true
+	}
+	go func() {
+		// One replacement of an instance at a time; a later template change
+		// queues behind this one and starts from the newest files.
+		unlock := s.lockObject("Pod", ns, instanceName)
+		defer unlock()
+		replace()
+	}()
 	return true
 }
+
+// replaceInstanceAsync runs a Deployment instance replacement in the
+// background. Tests that assert the unit calls set it to false.
+var replaceInstanceAsync = true
 
 // podInstanceUnits lists every systemd unit that makes one pod instance run:
 // the .pod service of a Podman pod first, then one service per init and app
