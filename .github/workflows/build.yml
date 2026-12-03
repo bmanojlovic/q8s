@@ -106,6 +106,8 @@ jobs:
           echo "== hook and socket journal lines"; journalctl --user --no-pager | grep -E 'hook|q8s\.socket|q8s-api|Listening|Closed' | head -150 || true
           echo "== first unit failures"; journalctl --user --no-pager | grep -E 'e2e-test_' | grep -vE 'podman\[' | head -60 || true
           echo "== serve log hook lines"; grep -n -iE 'hook|refused' /tmp/q8s-e2e.log | head -60 || true
+          echo "== patchpod journal"; journalctl --user --no-pager -u e2e-test_patchpod.service | grep -vE 'podman\[' | tail -40 || true
+          echo "== serve log patchpod lines"; grep -n -i 'patchpod' /tmp/q8s-e2e.log | tail -40 || true
           echo "== runtime dir"; ls -la "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/q8s/" || true
 
   release:

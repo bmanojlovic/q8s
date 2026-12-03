@@ -304,7 +304,10 @@ def test_patch_and_edit():
     if "MY_VAR=hello" in out:
         ok("env var propagated to pod container in podman")
     else:
-        fail("env var propagated to pod container in podman", f"podman env: {out.strip()}")
+        unit, _ = run(f"grep -E 'Environment|Network=|Image=' {QUADLETS}/{NS}_patchpod.container")
+        state, _ = run(f"systemctl --user show -p ActiveState,SubState,NRestarts,ExecMainStartTimestamp {NS}_patchpod.service")
+        fail("env var propagated to pod container in podman",
+             f"podman env: {out.strip()} | unit file: {unit.strip()} | unit: {state.strip()}")
 
     # patch again — add second var, keep first (tests array merge-by-name)
     check("patch second env var",
