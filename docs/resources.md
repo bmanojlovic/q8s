@@ -75,6 +75,10 @@ resume a watch from the version returned by its list call. The condition
 `lastHeartbeatTime` is the host boot time rather than the request time, so a
 read does not change the object by itself.
 
+Every configured host device also appears in `status.capacity` and
+`status.allocatable` with quantity `1` (see
+[Extended resources and host devices](#extended-resources-and-host-devices)).
+
 ### Services
 
 A Service gets a ClusterIP from the IPv4 range configured by `serviceCIDR`
@@ -590,6 +594,51 @@ that updates the other containers. Ephemeral containers never count as app
 containers, so they do not affect the pod phase, the READY column or
 `containerStatuses`.
 
+## Extended resources and host devices
+
+The administrator configures host devices in `config.json` (see
+[Host devices](configuration.md#host-devices)). Each configured device is one
+extended resource with a quantity of `1` in the node's `status.capacity` and
+`status.allocatable`. A workload requests it like any other extended resource:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: zigbee
+spec:
+  containers:
+    - name: app
+      image: demo-app:1
+      resources:
+        limits:
+          example.com/ttyUSB0: 1
+```
+
+The container that requests the device gets `AddDevice=/dev/ttyUSB0` in its
+quadlet. This works for app containers, init containers and native sidecars of
+a Pod, Deployment, Job or CronJob. `resources.requests` is accepted too;
+Kubernetes requires requests and limits to be equal for an extended resource.
+
+Scheduling follows Kubernetes on the single node:
+
+- a request for an extended resource that is not configured (and is not
+  `nvidia.com/gpu`), or a quantity greater than one, leaves the pod Pending
+  with condition `PodScheduled=False`, reason `Unschedulable` and message
+  `0/1 nodes are available: 1 Insufficient <name>.` Nothing is rendered or
+  started for it. The sync loop retries the request and starts it when the
+  configuration changes.
+- one device has one consumer. A second pod that requests a device another
+  existing pod holds stays Pending with the same condition and message until
+  the first pod is deleted. Deployment replicas follow the same rule: the
+  replica that gets the device runs and the others wait.
+- device allocation ends when the pod is deleted, not when its container exits.
+  A finished pod keeps its device until the pod object is deleted.
+
+Device discovery, hot-plug, quantities greater than one and sharing one device
+between pods are not implemented. `privileged` and `hostPath` remain
+administrator-only and are unrelated to this feature.
+
 ## Pod IP addresses
 
 A pod that is not `hostNetwork` gets one IPv4 address on its namespace
@@ -751,6 +800,7 @@ Traefik Middleware, TLSOption and IngressRouteTCP objects.
 - **No-op writes**: a `PUT`, patch or apply that produces the same object as the stored one (after server defaulting and copying server-owned fields) returns the stored object with the same resourceVersion and generation, writes nothing and sends no watch event. `metadata.generation` still changes only when the spec changes
 - **Resource limits**: `resources.limits.memory` → `PodmanArgs=--memory=N --memory-swap=-1`, `resources.limits.cpu` → `PodmanArgs=--cpus=N` (via PodmanArgs for podman-version portability; skipped when cgroup controllers not delegated)
 - **GPU**: `resources.limits["nvidia.com/gpu"]` of at least 1 → `AddDevice=nvidia.com/gpu=all` (CDI; podman resolves the GPU devices). The count is not allocated, so any request of 1 or more exposes every CDI GPU on the host.
+- **Host devices**: a request of exactly 1 for a device configured in `devices` → `AddDevice=<host path>` (see [Extended resources and host devices](#extended-resources-and-host-devices)). The node advertises one of each and a second consumer waits until the first pod is deleted.
 - **Shared memory**: an `emptyDir` with `medium: Memory` mounted at `/dev/shm` → `ShmSize=<bytes>` from `sizeLimit`; no `Volume=` line is generated for it. Without a `sizeLimit`, nothing is emitted.
 - **Ulimits**: pod annotation `q8s.io/ulimits` (for example `memlock=-1:-1,nofile=65536`) → one `Ulimit=<item>` line per comma separated item. Items must match `name=soft[:hard]` and are rejected otherwise.
 - **Sysctls**: `spec.securityContext.sysctls` accepts the Kubernetes safe set for every user; other namespaced sysctls (`net.*`, `kernel.shm*`, `kernel.msg*`, `kernel.sem`, `fs.mqueue.*`) are administrator-only host access, and non-namespaced names (`vm.*`, `kernel.panic`) are rejected with 422. A single-container pod renders one `Sysctl=<name>=<value>` line per entry in `[Container]`; a multi-container pod renders `PodmanArgs=--sysctl=<name>=<value>` on the `.pod`, because the sysctl belongs to the namespaces its containers share. `net.*` with `hostNetwork: true` and IPC sysctls with `hostIPC: true` are rejected with 422.

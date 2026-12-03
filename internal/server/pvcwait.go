@@ -331,9 +331,11 @@ func (s *Server) StartPodsWaitingForClaims() {
 	}
 
 	// The same pass also retries pods held back by a missing Secret or
-	// ConfigMap. Both waits are marker-driven and independent, so one sync
-	// pass (and the startup call) covers them without another callback.
+	// ConfigMap and by an unavailable host device. All three waits are
+	// marker-driven and independent, so one sync pass (and the startup call)
+	// covers them without another callback.
 	s.startPodsWaitingForConfigRefs("", false)
+	s.StartPodsWaitingForDevices()
 }
 
 // The start helpers below take the same locks an API write of the object

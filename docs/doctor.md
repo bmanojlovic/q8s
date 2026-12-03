@@ -11,7 +11,7 @@ and Service CIDR checks), `nft --version`, `/usr/sbin/nft --version` and
 (rootless only) `podman unshare --rootless-netns nft --version`, `systemctl`
 (rootful only, for firewalld state), and (rootless only) `loginctl` through
 `install.LingerEnabled`. Everything else is a read of an existing file or
-directory, a `statfs` call, or the `serviceCIDR` key in
+directory, a `statfs` call, or the `serviceCIDR` and `devices` keys in
 `<data dir>/config.json`.
 The orphaned volumes, networks and env-file checks read
 `<data dir>/store.json` read-only: they take no lock and write nothing, so
@@ -300,6 +300,22 @@ when ready. A legacy PVC's `{namespace}-{claim}.volume` file and
 `{namespace}-{claim}-volume.service` are included, but its Podman volume is
 not. A host with only current-format names reports ok.
 
+### `devices`
+
+Emitted only when `<data dir>/config.json` has a non-empty `devices` map. For
+every configured extended resource it checks the host path:
+
+- the path exists
+- it is a character device
+- the q8s user can open it read-write (`access(2)` with `R_OK|W_OK`)
+
+A missing path, a non-character device or missing read-write access is a warn.
+Rootless podman passes a device through only when the user can access it, so
+the fix names the existing device and suggests the `dialout` group or a udev
+rule. When every device is usable the check is ok and lists them. An
+unreadable `config.json` is a warn, and JSON that cannot be parsed is a fail.
+The check reads no other key and runs no command.
+
 ### `networks`
 
 Reports Podman networks that carry the label
@@ -348,7 +364,8 @@ in scripts:
 
 `podman`, `kernel`, `userns`, `idmap`, `linger` (rootless only), `cgroups`,
 `network`, `firewall-reload` (rootful only), `certificates`, `traefik-dir`,
-`disk`, `volumes`, `networks`, `env-files`.
+`disk`, `volumes`, `devices` (only when devices are configured), `networks`,
+`env-files`.
 
 ### `env-files`
 

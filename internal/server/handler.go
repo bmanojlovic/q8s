@@ -868,11 +868,11 @@ func hasExactLine(content []byte, want string) bool {
 // podQuadletFiles renders every quadlet file for one pod object. A
 // single-container pod keeps today's single .container; a multi-container
 // pod becomes a Podman pod (.pod plus one .container per container).
-func podQuadletFiles(name string, pod *corev1.Pod, configDir string, serviceAliases []string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, networks []quadlet.NetworkAttachment, workload quadlet.WorkloadMount) (map[string][]byte, error) {
+func podQuadletFiles(name string, pod *corev1.Pod, configDir string, serviceAliases []string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, networks []quadlet.NetworkAttachment, devices map[string]string, workload quadlet.WorkloadMount) (map[string][]byte, error) {
 	if quadlet.IsPodShape(&pod.Spec) {
-		return quadlet.PodUnits(name, pod, configDir, serviceAliases, pvcMap, envFile, networks, workload)
+		return quadlet.PodUnitsWithDevices(name, pod, configDir, serviceAliases, pvcMap, envFile, networks, devices, workload)
 	}
-	content, err := quadlet.Container(name, pod, configDir, serviceAliases, pvcMap, envFile, networks, workload)
+	content, err := quadlet.ContainerWithDevices(name, pod, configDir, serviceAliases, pvcMap, envFile, networks, devices, workload)
 	if err != nil {
 		return nil, err
 	}
@@ -1061,7 +1061,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		// server-side only) that its spec can't be safely turned into a
 		// unit file — e.g. an image reference or env value containing
 		// characters that would corrupt the generated quadlet.
-		if _, err := podQuadletFiles(pod.Name, &pod, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, pod.Labels), s.podPVCMap(pod.Namespace, pod.Spec), "", s.networkAttachments(&pod), s.workloadMount(pod.Namespace, &pod.Spec)); err != nil {
+		if _, err := podQuadletFiles(pod.Name, &pod, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, pod.Labels), s.podPVCMap(pod.Namespace, pod.Spec), "", s.networkAttachments(&pod), s.config.Devices, s.workloadMount(pod.Namespace, &pod.Spec)); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
@@ -1197,7 +1197,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		// be rendered into a unit file must be rejected here, not stored and
 		// then silently left unapplied (200 OK while the running container
 		// keeps the old spec).
-		if _, err := podQuadletFiles(patched.Name, &patched, s.config.ConfigDir, s.matchingServiceAliases(patched.Namespace, patched.Labels), s.podPVCMap(patched.Namespace, patched.Spec), "", s.networkAttachments(&patched), s.workloadMount(patched.Namespace, &patched.Spec)); err != nil {
+		if _, err := podQuadletFiles(patched.Name, &patched, s.config.ConfigDir, s.matchingServiceAliases(patched.Namespace, patched.Labels), s.podPVCMap(patched.Namespace, patched.Spec), "", s.networkAttachments(&patched), s.config.Devices, s.workloadMount(patched.Namespace, &patched.Spec)); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
@@ -3731,7 +3731,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		if s.config.QuadletDir != "" {
 			if resolved, envFile, err := s.resolvedJobEnv(updated); err == nil {
-				if files, err := quadlet.JobUnits(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec)); err == nil {
+				if files, err := quadlet.JobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec)); err == nil {
 					s.deployJobFiles(updated, files, nil)
 				}
 			}
@@ -4673,6 +4673,10 @@ func (s *Server) ReconcileQuadlets() {
 				s.markPodWaitingForConfigRef(dep.Namespace, instanceName, reason, message)
 				continue
 			}
+			if device, insufficient := s.firstInsufficientDevice(&dep.Spec.Template.Spec, dep.Namespace, instanceName); insufficient && missing(f) {
+				s.markPodWaitingForDevice(dep.Namespace, instanceName, device)
+				continue
+			}
 			socketUnits, socketChanged := s.reconcilePodSockets(pod, instanceName)
 			socketUnitsToStart = append(socketUnitsToStart, socketUnits...)
 			if socketChanged {
@@ -4684,7 +4688,7 @@ func (s *Server) ReconcileQuadlets() {
 				fmt.Printf("reconcile deployment %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 				continue
 			}
-			files, err := podQuadletFiles(instanceName, resolved, s.config.ConfigDir, s.matchingServiceAliases(dep.Namespace, resolved.Labels), s.podPVCMap(dep.Namespace, dep.Spec.Template.Spec), envFile, s.networkAttachments(resolved), s.workloadMount(dep.Namespace, &resolved.Spec))
+			files, err := podQuadletFiles(instanceName, resolved, s.config.ConfigDir, s.matchingServiceAliases(dep.Namespace, resolved.Labels), s.podPVCMap(dep.Namespace, dep.Spec.Template.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(dep.Namespace, &resolved.Spec))
 			if err != nil {
 				fmt.Printf("reconcile deployment %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 				continue
@@ -4692,6 +4696,7 @@ func (s *Server) ReconcileQuadlets() {
 			writePod(dep.Namespace, instanceName, files, &resolved.Spec, wasMissing)
 			s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 			s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
+			s.clearPodWaitingForDevice(dep.Namespace, instanceName)
 		}
 	}
 
@@ -4729,6 +4734,10 @@ func (s *Server) ReconcileQuadlets() {
 			s.markPodWaitingForConfigRef(pod.Namespace, pod.Name, reason, message)
 			continue
 		}
+		if device, insufficient := s.firstInsufficientDeviceForPod(pod); insufficient && missing(f) {
+			s.markPodWaitingForDevice(pod.Namespace, pod.Name, device)
+			continue
+		}
 		// A bare pod that already ran to completion (restartPolicy Never or
 		// OnFailure) gets its file back but is not started again: a missing
 		// file (a wiped quadlet dir, or the names migration) must not rerun it.
@@ -4740,7 +4749,7 @@ func (s *Server) ReconcileQuadlets() {
 			fmt.Printf("reconcile pod %s/%s: %v\n", pod.Namespace, pod.Name, err)
 			continue
 		}
-		files, err := podQuadletFiles(pod.Name, resolved, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, resolved.Labels), s.podPVCMap(pod.Namespace, pod.Spec), envFile, s.networkAttachments(resolved), s.workloadMount(pod.Namespace, &resolved.Spec))
+		files, err := podQuadletFiles(pod.Name, resolved, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, resolved.Labels), s.podPVCMap(pod.Namespace, pod.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(pod.Namespace, &resolved.Spec))
 		if err != nil {
 			fmt.Printf("reconcile pod %s/%s: %v\n", pod.Namespace, pod.Name, err)
 			continue
@@ -4748,6 +4757,7 @@ func (s *Server) ReconcileQuadlets() {
 		writePod(pod.Namespace, pod.Name, files, &resolved.Spec, wasMissing)
 		s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
 		s.clearPodWaitingForConfigRef(pod.Namespace, pod.Name)
+		s.clearPodWaitingForDevice(pod.Namespace, pod.Name)
 	}
 
 	for _, pvc := range s.config.Store.AllPVCs() {
@@ -4813,6 +4823,10 @@ func (s *Server) ReconcileQuadlets() {
 			s.markJobWaitingForClaim(job.Namespace, job.Name, claim, message)
 			continue
 		}
+		if device, insufficient := s.firstInsufficientDevice(&job.Spec.Template.Spec, job.Namespace, ""); insufficient && missing(f) {
+			s.markJobWaitingForDevice(job.Namespace, job.Name, device)
+			continue
+		}
 		jobUnit := ""
 		// A completed Job gets the regenerated file for the record, but must
 		// never run a second time. jobFinished covers both the counts the
@@ -4826,7 +4840,7 @@ func (s *Server) ReconcileQuadlets() {
 			fmt.Printf("reconcile job %s/%s: %v\n", job.Namespace, job.Name, err)
 			continue
 		}
-		files, err := quadlet.JobUnits(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec))
+		files, err := quadlet.JobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec))
 		if err != nil {
 			fmt.Printf("reconcile job %s/%s: %v\n", job.Namespace, job.Name, err)
 			continue
@@ -4842,6 +4856,7 @@ func (s *Server) ReconcileQuadlets() {
 			needReload = true
 		}
 		s.clearJobWaitingForClaim(job.Namespace, job.Name)
+		s.clearJobWaitingForDevice(job.Namespace, job.Name)
 	}
 
 	timerDir := s.config.SystemdDir
@@ -4855,6 +4870,10 @@ func (s *Server) ReconcileQuadlets() {
 			s.markCronJobWaitingForClaim(cj.Namespace, cj.Name, claim)
 			continue
 		}
+		if device, insufficient := s.firstInsufficientDevice(&cj.Spec.JobTemplate.Spec.Template.Spec, cj.Namespace, ""); insufficient && missing(cf) {
+			s.markCronJobWaitingForDevice(cj.Namespace, cj.Name, device)
+			continue
+		}
 		// Like pods, existing CronJob units are re-rendered so a q8s upgrade
 		// reaches them; the next run uses the new unit, nothing is restarted.
 		// The timer is started only when one of its files was missing.
@@ -4865,7 +4884,7 @@ func (s *Server) ReconcileQuadlets() {
 				fmt.Printf("reconcile cronjob %s/%s container: %v\n", cj.Namespace, cj.Name, err)
 				continue
 			}
-			files, err := quadlet.CronJobUnits(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec))
+			files, err := quadlet.CronJobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec))
 			if err != nil {
 				fmt.Printf("reconcile cronjob %s/%s container: %v\n", cj.Namespace, cj.Name, err)
 				continue
@@ -4890,6 +4909,7 @@ func (s *Server) ReconcileQuadlets() {
 		}
 		cronJobsToEnsure = append(cronJobsToEnsure, cj)
 		s.clearCronJobWaitingForClaim(cj.Namespace, cj.Name)
+		s.clearCronJobWaitingForDevice(cj.Namespace, cj.Name)
 	}
 
 	if !s.hasSystemd() {
@@ -5062,13 +5082,17 @@ func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 		s.markPodWaitingForConfigRef(pod.Namespace, pod.Name, reason, message)
 		return false
 	}
+	if device, insufficient := s.firstInsufficientDeviceForPod(pod); insufficient {
+		s.markPodWaitingForDevice(pod.Namespace, pod.Name, device)
+		return false
+	}
 	pod = s.applyNodePorts(pod)
 	resolved, envFile, err := s.resolveEnvFrom(pod)
 	if err != nil {
 		s.podMaterializeFailed(pod, "resolving env references", err)
 		return false
 	}
-	files, err := podQuadletFiles(pod.Name, resolved, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, resolved.Labels), s.podPVCMap(pod.Namespace, pod.Spec), envFile, s.networkAttachments(resolved), s.workloadMount(pod.Namespace, &resolved.Spec))
+	files, err := podQuadletFiles(pod.Name, resolved, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, resolved.Labels), s.podPVCMap(pod.Namespace, pod.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(pod.Namespace, &resolved.Spec))
 	if err != nil {
 		s.podMaterializeFailed(pod, "generating quadlet", err)
 		return false
@@ -5077,6 +5101,7 @@ func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 	s.deployPodFiles(s.config.QuadletDir, pod.Namespace, pod.Name, files, podUnitNames(pod.Namespace, pod.Name, &pod.Spec), restart, restart && socketChanged)
 	s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
 	s.clearPodWaitingForConfigRef(pod.Namespace, pod.Name)
+	s.clearPodWaitingForDevice(pod.Namespace, pod.Name)
 	return true
 }
 
@@ -5516,12 +5541,16 @@ func (s *Server) generateJobQuadlet(job *batchv1.Job) bool {
 		s.markJobWaitingForConfigRef(job.Namespace, job.Name, reason, message)
 		return false
 	}
+	if device, insufficient := s.firstInsufficientDevice(&job.Spec.Template.Spec, job.Namespace, ""); insufficient {
+		s.markJobWaitingForDevice(job.Namespace, job.Name, device)
+		return false
+	}
 	resolved, envFile, err := s.resolvedJobEnv(job)
 	if err != nil {
 		fmt.Printf("job quadlet %s: %v\n", job.Name, err)
 		return false
 	}
-	files, err := quadlet.JobUnits(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec))
+	files, err := quadlet.JobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec))
 	if err != nil {
 		fmt.Printf("job quadlet %s: %v\n", job.Name, err)
 		return false
@@ -5529,6 +5558,7 @@ func (s *Server) generateJobQuadlet(job *batchv1.Job) bool {
 	s.deployJobFiles(job, files, []string{names.Host(names.KindJobService, job.Namespace, job.Name)})
 	s.clearJobWaitingForClaim(job.Namespace, job.Name)
 	s.clearJobWaitingForConfigRef(job.Namespace, job.Name)
+	s.clearJobWaitingForDevice(job.Namespace, job.Name)
 	return true
 }
 
@@ -5612,6 +5642,10 @@ func (s *Server) deployCronJobQuadlets(cj *batchv1.CronJob, start bool) bool {
 		s.markCronJobWaitingForClaim(cj.Namespace, cj.Name, claim)
 		return false
 	}
+	if device, insufficient := s.firstInsufficientDevice(&cj.Spec.JobTemplate.Spec.Template.Spec, cj.Namespace, ""); insufficient {
+		s.markCronJobWaitingForDevice(cj.Namespace, cj.Name, device)
+		return false
+	}
 	timerDir := s.config.SystemdDir
 	if timerDir == "" {
 		timerDir = quadletDir
@@ -5621,7 +5655,7 @@ func (s *Server) deployCronJobQuadlets(cj *batchv1.CronJob, start bool) bool {
 		fmt.Printf("cronjob container %s: %v\n", cj.Name, err)
 		return false
 	}
-	containerFiles, err := quadlet.CronJobUnits(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.workloadMount(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec))
+	containerFiles, err := quadlet.CronJobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec))
 	if err != nil {
 		fmt.Printf("cronjob container %s: %v\n", cj.Name, err)
 		return false
@@ -5664,6 +5698,7 @@ func (s *Server) deployCronJobQuadlets(cj *batchv1.CronJob, start bool) bool {
 		s.setCronTimerEnabled(cj)
 	}
 	s.clearCronJobWaitingForClaim(cj.Namespace, cj.Name)
+	s.clearCronJobWaitingForDevice(cj.Namespace, cj.Name)
 	return true
 }
 
@@ -6121,6 +6156,12 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		s.markPodWaitingForConfigRef(dep.Namespace, instanceName, reason, message)
 		return false
 	}
+	if device, insufficient := s.firstInsufficientDevice(&dep.Spec.Template.Spec, dep.Namespace, instanceName); insufficient {
+		// The replica is visible to kubectl while it waits for the device.
+		s.syncInstancePod(pod)
+		s.markPodWaitingForDevice(dep.Namespace, instanceName, device)
+		return false
+	}
 	// Store the instance and give it its fixed address before rendering: the
 	// Network= line must carry the address the container will be started
 	// with, not one podman picks after the unit is written.
@@ -6136,7 +6177,7 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		fmt.Printf("deployment instance quadlet %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 		return false
 	}
-	files, err := podQuadletFiles(instanceName, resolved, s.config.ConfigDir, s.matchingServiceAliases(dep.Namespace, resolved.Labels), s.podPVCMap(dep.Namespace, dep.Spec.Template.Spec), envFile, s.networkAttachments(resolved), s.workloadMount(dep.Namespace, &resolved.Spec))
+	files, err := podQuadletFiles(instanceName, resolved, s.config.ConfigDir, s.matchingServiceAliases(dep.Namespace, resolved.Labels), s.podPVCMap(dep.Namespace, dep.Spec.Template.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(dep.Namespace, &resolved.Spec))
 	if err != nil {
 		fmt.Printf("deployment instance quadlet %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 		return false
@@ -6160,11 +6201,13 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		s.reloadAndRun(units, false, removed, false, changed)
 		s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 		s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
+		s.clearPodWaitingForDevice(dep.Namespace, instanceName)
 		return true
 	}
 	if len(changed) == 0 && !removed && !socketChanged {
 		// An unchanged re-apply restarts nothing.
 		s.clearPodWaitingForClaim(dep.Namespace, instanceName)
+		s.clearPodWaitingForDevice(dep.Namespace, instanceName)
 		return true
 	}
 	// Every restart here comes from a pod template change (or from a socket
@@ -6186,6 +6229,7 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	s.config.Store.ResetPodForRestart(dep.Namespace, instanceName)
 	s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 	s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
+	s.clearPodWaitingForDevice(dep.Namespace, instanceName)
 	ns, spec := dep.Namespace, pod.Spec.DeepCopy()
 	replace := func() {
 		s.stopInstanceUnits(ns, instanceName, spec)

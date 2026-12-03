@@ -349,6 +349,20 @@ func (s *Server) jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Po
 		return pod
 	}
 
+	if device, ok := jobDeviceWaitFromStatus(job); ok {
+		// The Job is held back by an unavailable host device. The derived Pod
+		// shows the same PodScheduled=False condition a stored Pod gets.
+		pod.Status.Phase = corev1.PodPending
+		pod.Status.Conditions = []corev1.PodCondition{{
+			Type:               corev1.PodScheduled,
+			Status:             corev1.ConditionFalse,
+			Reason:             deviceWaitReason,
+			Message:            deviceWaitMessage(device),
+			LastTransitionTime: job.CreationTimestamp,
+		}}
+		return pod
+	}
+
 	if run == nil {
 		return pod
 	}

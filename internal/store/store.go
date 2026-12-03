@@ -2576,6 +2576,18 @@ func isPVCWaitCondition(c corev1.PodCondition) bool {
 		strings.HasSuffix(c.Message, `" is being deleted`)
 }
 
+// isDeviceWaitCondition reports whether c is the server-owned marker written
+// while a pod waits for a host device as an extended resource.
+func isDeviceWaitCondition(c corev1.PodCondition) bool {
+	if c.Type != corev1.PodScheduled ||
+		c.Status != corev1.ConditionFalse ||
+		c.Reason != "Unschedulable" {
+		return false
+	}
+	return strings.HasPrefix(c.Message, "0/1 nodes are available: 1 Insufficient ") &&
+		strings.HasSuffix(c.Message, ".")
+}
+
 // isConfigWaitCondition reports whether c is the server-owned marker written
 // while a pod waits for a missing Secret or ConfigMap. Like the PVC marker it
 // is not derived from container state, so status sync must preserve it (and
@@ -2635,7 +2647,7 @@ func syncPodConditions(pod *corev1.Pod) bool {
 	}
 	waitingClaim := false
 	waitCond, hasWaitCond := existing[corev1.PodScheduled]
-	if hasWaitCond && isPVCWaitCondition(waitCond) {
+	if hasWaitCond && (isPVCWaitCondition(waitCond) || isDeviceWaitCondition(waitCond)) {
 		waitingClaim = true
 	}
 	var configWaitCond corev1.PodCondition

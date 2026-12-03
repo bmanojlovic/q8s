@@ -119,6 +119,26 @@ func (s *Server) nodeDocument() map[string]interface{} {
 	heartbeat := time.Now().UTC().Truncate(nodeHeartbeatStep).Format(time.RFC3339)
 	internalIP := getInternalIP()
 
+	capacity := map[string]string{
+		"cpu":               fmt.Sprintf("%d", runtime.NumCPU()),
+		"memory":            getMemoryCapacity(),
+		"ephemeral-storage": getEphemeralStorage(),
+		"pods":              "110",
+	}
+	allocatable := map[string]string{
+		"cpu":               fmt.Sprintf("%d", runtime.NumCPU()),
+		"memory":            getMemoryCapacity(),
+		"ephemeral-storage": getEphemeralStorageAvailable(),
+		"pods":              "110",
+	}
+	// Every configured device is an extended resource with a quantity of one.
+	// The scheduler admits a single consumer per device, so both capacity and
+	// allocatable advertise the same one.
+	for name := range s.config.Devices {
+		capacity[name] = "1"
+		allocatable[name] = "1"
+	}
+
 	return map[string]interface{}{
 		"apiVersion": "v1",
 		"kind":       "Node",
@@ -178,18 +198,8 @@ func (s *Server) nodeDocument() map[string]interface{} {
 				"operatingSystem":         runtime.GOOS,
 				"architecture":            machineArch,
 			},
-			"capacity": map[string]string{
-				"cpu":               fmt.Sprintf("%d", runtime.NumCPU()),
-				"memory":            getMemoryCapacity(),
-				"ephemeral-storage": getEphemeralStorage(),
-				"pods":              "110",
-			},
-			"allocatable": map[string]string{
-				"cpu":               fmt.Sprintf("%d", runtime.NumCPU()),
-				"memory":            getMemoryCapacity(),
-				"ephemeral-storage": getEphemeralStorageAvailable(),
-				"pods":              "110",
-			},
+			"capacity":    capacity,
+			"allocatable": allocatable,
 		},
 	}
 }

@@ -339,6 +339,7 @@ func cmdDoctor() {
 		},
 		FSType:        realFSType,
 		Writable:      func(path string) bool { return unix.Access(path, unix.W_OK) == nil },
+		Access:        func(path string) bool { return unix.Access(path, unix.R_OK|unix.W_OK) == nil },
 		DiskFree:      server.DiskFree,
 		Linger:        install.LingerEnabled,
 		NetworkSubnet: podman.NetworkSubnet,
@@ -625,6 +626,7 @@ func cmdServe() {
 		CronRuns:      journal,
 		Port:          resolvePort(d),
 		HostGatewayIP: hostGatewayIP,
+		Devices:       persistent.Devices,
 		ServiceNet: svcnet.NewApplier(svcnet.ApplierConfig{
 			Rootless: mode == systemd.ModeRootless,
 			Logf: func(format string, args ...interface{}) {

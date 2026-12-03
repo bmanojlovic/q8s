@@ -86,6 +86,9 @@ type Env struct {
 	Linger   func() (bool, error) // rootless only
 	// Stat reports whether a path exists. Optional: nil uses os.Stat.
 	Stat func(path string) (os.FileInfo, error)
+	// Access reports whether the current user can open path read-write.
+	// Optional: nil means the access check is skipped.
+	Access func(path string) bool
 	// NetworkSubnet reports the first IPv4 subnet of a podman network.
 	// Optional: nil uses podman.NetworkSubnet.
 	NetworkSubnet func(name string) (string, error)
@@ -165,6 +168,13 @@ func (e Env) stat(path string) (os.FileInfo, error) {
 	return e.Stat(path)
 }
 
+func (e Env) accessible(path string) (bool, bool) {
+	if e.Access == nil {
+		return true, false
+	}
+	return e.Access(path), true
+}
+
 func (e Env) networkSubnet(name string) (string, error) {
 	if e.NetworkSubnet == nil {
 		return podman.NetworkSubnet(name)
@@ -218,6 +228,9 @@ func Run(env Env) Report {
 	r.Checks = append(r.Checks, checkOrphanedEnvFiles(env))
 	r.Checks = append(r.Checks, checkHookBinary(env))
 	r.Checks = append(r.Checks, checkLegacyNames(env))
+	if deviceCheck, ok := checkDevices(env); ok {
+		r.Checks = append(r.Checks, deviceCheck)
+	}
 
 	r.Summary = buildSummary(env, r.Checks, certInfo)
 	if r.Summary == nil {
@@ -621,6 +634,85 @@ func checkCgroups(env Env) Check {
 			"then run: systemctl daemon-reload"
 	}
 	return c
+}
+
+// checkDevices reports the configured extended resource devices. For every
+// entry it warns when the path is missing, is not a character device, or
+// cannot be opened read-write by the q8s user. Rootless podman passes a device
+// through only when the user can access it. The check is skipped entirely when
+// no device is configured.
+func checkDevices(env Env) (Check, bool) {
+	c := Check{ID: "devices", Title: "host devices"}
+	if env.Dirs.Data == "" {
+		return c, false
+	}
+	path := filepath.Join(env.Dirs.Data, "config.json")
+	data, err := env.readFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return c, false
+	}
+	if err != nil {
+		c.Status = StatusWarn
+		c.Detail = "cannot read " + path + ": " + err.Error()
+		c.Loss = "the configured host devices could not be checked"
+		c.Fix = "make " + path + " readable, then run q8s doctor again"
+		return c, true
+	}
+	var cfg struct {
+		Devices map[string]string `json:"devices"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		c.Status = StatusFail
+		c.Detail = "cannot parse " + path + ": " + err.Error()
+		c.Loss = "q8s serve refuses an unreadable or invalid config.json"
+		c.Fix = "fix the JSON in " + path + ", then restart q8s"
+		return c, true
+	}
+	if len(cfg.Devices) == 0 {
+		return c, false
+	}
+	names := make([]string, 0, len(cfg.Devices))
+	for name := range cfg.Devices {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var good, problems []string
+	for _, name := range names {
+		devicePath := cfg.Devices[name]
+		info, err := env.stat(devicePath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				problems = append(problems, name+": "+devicePath+" does not exist")
+			} else {
+				problems = append(problems, name+": cannot inspect "+devicePath+": "+err.Error())
+			}
+			continue
+		}
+		if info.Mode()&os.ModeCharDevice == 0 {
+			problems = append(problems, name+": "+devicePath+" is not a character device")
+			continue
+		}
+		if accessible, known := env.accessible(devicePath); known && !accessible {
+			problems = append(problems, name+": the q8s user cannot open "+devicePath+" read-write")
+			continue
+		}
+		good = append(good, name+": "+devicePath)
+	}
+	if len(problems) > 0 {
+		c.Status = StatusWarn
+		c.Detail = strings.Join(problems, "; ")
+		c.Loss = "a workload requesting the device gets AddDevice=, but the device is missing or unusable for the q8s user"
+		c.Fix = "make each configured device exist, be a character device, and be readable and writable by the q8s user (for example with the dialout group or a udev rule), then run q8s doctor again"
+		return c, true
+	}
+	c.Status = StatusOK
+	c.Detail = strings.Join(good, ", ") + " are character devices the q8s user can read and write"
+	if len(good) == 1 {
+		c.Detail = good[0] + " is a character device the q8s user can read and write"
+	}
+	c.Gain = "containers that request a configured device get it with AddDevice="
+	return c, true
 }
 
 // checkServiceCIDR reports whether the configured Service CIDR collides with

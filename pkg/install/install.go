@@ -45,6 +45,11 @@ type InstallConfig struct {
 	// HostGatewayIP is the address podman maps to the host in the rootless
 	// network namespace. Empty keeps the existing value, or the default.
 	HostGatewayIP string
+	// Devices maps Kubernetes extended resource names to host device paths.
+	// These are advertised in the node's capacity and allocatable status and
+	// added to a container that requests one. A nil map keeps the existing
+	// value.
+	Devices map[string]string
 	// RegenerateCerts forces certificate regeneration even if they already exist.
 	RegenerateCerts bool
 }
@@ -60,6 +65,9 @@ type PersistentConfig struct {
 	ExtraSANDNS   []string `json:"extraSANDNS,omitempty"`
 	ServiceCIDR   string   `json:"serviceCIDR,omitempty"`
 	HostGatewayIP string   `json:"hostGatewayIP,omitempty"`
+	// Devices maps extended resource names to host device paths, for example
+	// {"example.com/ttyUSB0": "/dev/ttyUSB0"}.
+	Devices map[string]string `json:"devices,omitempty"`
 }
 
 // ConfigPath returns the path to config.json for the given dataDir.
@@ -81,7 +89,29 @@ func LoadConfig(dataDir string) (PersistentConfig, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return PersistentConfig{}, fmt.Errorf("parse config.json: %w", err)
 	}
+	if err := ValidateDevices(cfg.Devices); err != nil {
+		return PersistentConfig{}, fmt.Errorf("invalid devices in %s: %w", ConfigPath(dataDir), err)
+	}
 	return cfg, nil
+}
+
+// ValidateDevices checks the devices configuration: every key must be a valid
+// Kubernetes extended resource name and every value an absolute, clean path
+// below /dev/ that is safe to write into a quadlet AddDevice= line.
+func ValidateDevices(devices map[string]string) error {
+	return quadlet.ValidateDevices(devices)
+}
+
+// ValidateDeviceName checks one extended resource name from the devices
+// configuration.
+func ValidateDeviceName(name string) error {
+	return quadlet.ValidateDeviceName(name)
+}
+
+// ValidateDevicePath checks one host device path from the devices
+// configuration.
+func ValidateDevicePath(path string) error {
+	return quadlet.ValidateDevicePath(path)
 }
 
 // SaveConfig writes the persistent config to dataDir/config.json.
@@ -374,6 +404,15 @@ func Install(cfg InstallConfig) error {
 	}
 	if pcfg.HostGatewayIP == "" {
 		pcfg.HostGatewayIP = DefaultHostGatewayIP
+	}
+	// The devices configuration is normally edited in config.json; keep it
+	// across re-installs. A value passed in the InstallConfig replaces it.
+	pcfg.Devices = existing.Devices
+	if cfg.Devices != nil {
+		pcfg.Devices = cfg.Devices
+	}
+	if err := ValidateDevices(pcfg.Devices); err != nil {
+		return fmt.Errorf("invalid devices in %s: %w", ConfigPath(dataDir), err)
 	}
 
 	// SANs: merge new flags with previously persisted ones.

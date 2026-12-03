@@ -68,7 +68,7 @@ func TestServiceAliasesOnlyForHeadlessServices(t *testing.T) {
 	if len(aliases) != 1 || aliases[0] != "headless" {
 		t.Fatalf("matchingServiceAliases = %v, want only the headless Service", aliases)
 	}
-	files, err := podQuadletFiles(pod.Name, pod, "", aliases, nil, "", nil, quadlet.WorkloadMount{})
+	files, err := podQuadletFiles(pod.Name, pod, "", aliases, nil, "", nil, nil, quadlet.WorkloadMount{})
 	if err != nil {
 		t.Fatal(err)
 	}

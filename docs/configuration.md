@@ -71,6 +71,62 @@ Rootful mode ignores the value: hostNetwork backends use the node
 `InternalIP` there. See [Services](resources.md#services) and
 [Pod IP addresses](resources.md#pod-ip-addresses).
 
+## Host devices
+
+`devices` maps a Kubernetes extended resource name to one host device path.
+A workload requests the device in `resources.limits` (or `resources.requests`)
+and q8s writes the matching `AddDevice=<path>` into its quadlet, without
+`privileged` or a `hostPath` volume:
+
+```json
+{
+  "name": "myhost",
+  "port": 6443,
+  "serverURL": "https://myhost:6443",
+  "serviceCIDR": "172.30.0.0/16",
+  "devices": {
+    "example.com/ttyUSB0": "/dev/ttyUSB0"
+  }
+}
+```
+
+The key must be a domain-prefixed Kubernetes extended resource name, for
+example `example.com/ttyUSB0` or `smarter-devices/ttyUSB0`. Names without a
+domain, names in the `kubernetes.io` namespace and names starting with
+`requests.` are refused. The path must be absolute, below `/dev/`, clean, and
+free of whitespace, `:`, newlines and control characters. An invalid entry
+makes `q8s serve` refuse to start with a clear error, like an invalid
+`serviceCIDR`.
+
+The device is advertised once in the node's `status.capacity` and
+`status.allocatable`. A request of exactly one is admitted; an unknown
+resource or a quantity greater than one leaves the pod Pending with
+`PodScheduled=False`, reason `Unschedulable`. One device has one consumer, so
+a second pod that requests a device another existing pod holds waits until
+that pod is deleted. See
+[Extended resources and host devices](resources.md#extended-resources-and-host-devices)
+for the workload view.
+
+The q8s user must be able to open each configured device read-write. Rootless
+podman passes a device through only when the user can access it. For a serial
+stick, add the user to the owning group (usually `dialout`) or install a udev
+rule that grants the group read-write access:
+
+```sh
+sudo usermod -aG dialout alice
+# log out and back in, then restart q8s
+```
+
+A udev rule can instead set the group and mode for a specific device:
+
+```ini
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1234", ATTRS{idProduct}=="5678", GROUP="dialout", MODE="0660"
+```
+
+Reload rules with `sudo udevadm control --reload-rules` (and re-plug the
+device). `q8s doctor` reports a configured device that is missing, is not a
+character device, or is not read-write for the q8s user.
+
 ## kubectl setup
 
 After `q8s install` prints the commands, run them:
@@ -163,7 +219,8 @@ q8s credential # exec credential plugin used inside pods
   "extraSANIPs": ["10.0.0.5"],
   "extraSANDNS": ["myhost"],
   "serviceCIDR": "172.30.0.0/16",
-  "hostGatewayIP": "169.254.1.2"
+  "hostGatewayIP": "169.254.1.2",
+  "devices": {"example.com/ttyUSB0": "/dev/ttyUSB0"}
 }
 ```
 
@@ -175,6 +232,8 @@ q8s credential # exec credential plugin used inside pods
 - **HostGatewayIP** is the rootless address podman maps to the host; it
   defaults to `169.254.1.2` when the key is absent, must be IPv4 and survives
   a re-install
+- **Devices** maps extended resource names to host device paths; it survives a
+  re-install and is validated when `config.json` is loaded
 - **SANs** survive cert regeneration — no need to re-pass `--san-ip`/`--san-dns`
 - Port can be overridden per-invocation with `Q8S_PORT` env var
 - **Idempotency**: re-running `q8s install` or `q8s kubeconfig` with unchanged

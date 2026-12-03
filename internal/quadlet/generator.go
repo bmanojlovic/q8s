@@ -368,6 +368,12 @@ func detectCgroupControllers() {
 // The optional workload mount is only rendered when its Enabled flag is set
 // and its Dir is non-empty; callers that omit it keep the historic output.
 func Container(name string, pod *corev1.Pod, configDir string, serviceAliases []string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, networks []NetworkAttachment, workload ...WorkloadMount) ([]byte, error) {
+	return ContainerWithDevices(name, pod, configDir, serviceAliases, pvcMap, envFile, networks, nil, workload...)
+}
+
+// ContainerWithDevices is Container with the configured host device map. The
+// map comes from the server configuration; this package never reads it.
+func ContainerWithDevices(name string, pod *corev1.Pod, configDir string, serviceAliases []string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, networks []NetworkAttachment, devices map[string]string, workload ...WorkloadMount) ([]byte, error) {
 	// Name/namespace are validated here even though the API boundary
 	// already checks them: the Podman-label import path (reconcilePodmanPods)
 	// constructs pods from container labels, which nothing else vets, and a
@@ -395,6 +401,7 @@ func Container(name string, pod *corev1.Pod, configDir string, serviceAliases []
 		envFile:        envFile,
 		standalone:     true,
 		workload:       workloadMountArg(workload),
+		devices:        devices,
 	})
 	if err != nil {
 		return nil, err
@@ -405,6 +412,11 @@ func Container(name string, pod *corev1.Pod, configDir string, serviceAliases []
 // JobContainer generates a .container quadlet for a Job's pod template.
 // The unit runs once (no Restart) and exits with the container's exit code.
 func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, workload ...WorkloadMount) ([]byte, error) {
+	return JobContainerWithDevices(name, job, configDir, pvcMap, envFile, nil, workload...)
+}
+
+// JobContainerWithDevices is JobContainer with the configured host device map.
+func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, devices map[string]string, workload ...WorkloadMount) ([]byte, error) {
 	spec := job.Spec.Template.Spec
 	ns := job.Namespace
 	userNS := podUsesUserNS(spec)
@@ -569,7 +581,9 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 	b.WriteString(fmt.Sprintf("Label=io.kubernetes.pod.namespace=%s\n", ns))
 	b.WriteString(ManagedByLabel + "\n")
 
-	writeGPUDevice(&b, spec.Containers[0].Resources.Limits)
+	if err := writeDeviceResources(&b, spec.Containers[0].Resources, devices); err != nil {
+		return nil, err
+	}
 	if err := writeUlimits(&b, job.Spec.Template.Annotations); err != nil {
 		return nil, err
 	}
@@ -606,9 +620,14 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 // container, and the app container under exactly the file, service and
 // ContainerName it has today, so the timer, run history and logs keep working.
 func JobUnits(name string, job *batchv1.Job, configDir string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, workload ...WorkloadMount) (map[string][]byte, error) {
+	return JobUnitsWithDevices(name, job, configDir, pvcMap, envFile, nil, workload...)
+}
+
+// JobUnitsWithDevices is JobUnits with the configured host device map.
+func JobUnitsWithDevices(name string, job *batchv1.Job, configDir string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, devices map[string]string, workload ...WorkloadMount) (map[string][]byte, error) {
 	spec := job.Spec.Template.Spec
 	if !IsPodShape(&spec) {
-		content, err := JobContainer(name, job, configDir, pvcMap, envFile, workload...)
+		content, err := JobContainerWithDevices(name, job, configDir, pvcMap, envFile, devices, workload...)
 		if err != nil {
 			return nil, err
 		}
@@ -651,6 +670,7 @@ func JobUnits(name string, job *batchv1.Job, configDir string, pvcMap map[string
 		envFile:        envFile,
 		standalone:     false,
 		workload:       workloadMountArg(workload),
+		devices:        devices,
 		identity:       &workloadIdentity{kind: "job", name: job.Name, podBase: podBase},
 		description:    fmt.Sprintf("Job %s/%s", ns, name),
 		volumeWorkload: JobEnvBaseName(name),
@@ -699,9 +719,14 @@ func JobUnits(name string, job *batchv1.Job, configDir string, pvcMap map[string
 // CronJobUnits is JobUnits for a CronJob's pod template. The timer and the app
 // unit keep their names, so CronTimer and the run history do not change.
 func CronJobUnits(name string, cj *batchv1.CronJob, configDir string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, workload ...WorkloadMount) (map[string][]byte, error) {
+	return CronJobUnitsWithDevices(name, cj, configDir, pvcMap, envFile, nil, workload...)
+}
+
+// CronJobUnitsWithDevices is CronJobUnits with the configured host device map.
+func CronJobUnitsWithDevices(name string, cj *batchv1.CronJob, configDir string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, devices map[string]string, workload ...WorkloadMount) (map[string][]byte, error) {
 	spec := cj.Spec.JobTemplate.Spec.Template.Spec
 	if !IsPodShape(&spec) {
-		content, err := CronContainer(name, cj, configDir, pvcMap, envFile, workload...)
+		content, err := CronContainerWithDevices(name, cj, configDir, pvcMap, envFile, devices, workload...)
 		if err != nil {
 			return nil, err
 		}
@@ -743,6 +768,7 @@ func CronJobUnits(name string, cj *batchv1.CronJob, configDir string, pvcMap map
 		envFile:        envFile,
 		standalone:     false,
 		workload:       workloadMountArg(workload),
+		devices:        devices,
 		identity:       &workloadIdentity{kind: "cronjob", name: cj.Name, podBase: podBase},
 		description:    fmt.Sprintf("CronJob %s/%s", ns, name),
 		volumeWorkload: CronJobEnvBaseName(name),
@@ -791,6 +817,11 @@ func CronJobUnits(name string, cj *batchv1.CronJob, configDir string, pvcMap map
 // CronContainer generates the .container quadlet for a CronJob's pod template.
 // It is triggered by the paired .timer unit, not installed directly.
 func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, workload ...WorkloadMount) ([]byte, error) {
+	return CronContainerWithDevices(name, cj, configDir, pvcMap, envFile, nil, workload...)
+}
+
+// CronContainerWithDevices is CronContainer with the configured host device map.
+func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, devices map[string]string, workload ...WorkloadMount) ([]byte, error) {
 	spec := cj.Spec.JobTemplate.Spec.Template.Spec
 	ns := cj.Namespace
 	userNS := podUsesUserNS(spec)
@@ -955,7 +986,9 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 	b.WriteString(fmt.Sprintf("Label=io.kubernetes.pod.namespace=%s\n", ns))
 	b.WriteString(ManagedByLabel + "\n")
 
-	writeGPUDevice(&b, spec.Containers[0].Resources.Limits)
+	if err := writeDeviceResources(&b, spec.Containers[0].Resources, devices); err != nil {
+		return nil, err
+	}
 	if err := writeUlimits(&b, cj.Spec.JobTemplate.Spec.Template.Annotations); err != nil {
 		return nil, err
 	}

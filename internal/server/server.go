@@ -15,6 +15,7 @@ import (
 
 	"q8s/internal/cronruns"
 	"q8s/internal/crstore"
+	"q8s/internal/quadlet"
 	"q8s/internal/store"
 	"q8s/internal/svcnet"
 	"q8s/internal/systemd"
@@ -80,6 +81,10 @@ type Config struct {
 	// network namespace. Rootless Services on hostNetwork pods use it as
 	// their backend address; rootful mode uses the node InternalIP instead.
 	HostGatewayIP string
+	// Devices maps Kubernetes extended resource names to host device paths.
+	// The node advertises one of each, a workload that requests one gets it in
+	// its quadlet, and a second consumer waits until the first pod is deleted.
+	Devices map[string]string
 }
 
 // Server is the k8s-compatible API server.
@@ -147,6 +152,9 @@ const maxRequestBodyBytes = 3 << 20
 func New(cfg Config) (*Server, error) {
 	if cfg.Store == nil {
 		return nil, fmt.Errorf("store is required")
+	}
+	if err := quadlet.ValidateDevices(cfg.Devices); err != nil {
+		return nil, fmt.Errorf("invalid devices: %w", err)
 	}
 	if len(cfg.CertPEM) == 0 || len(cfg.KeyPEM) == 0 {
 		return nil, fmt.Errorf("TLS certificate and key are required")

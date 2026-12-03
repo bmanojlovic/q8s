@@ -122,6 +122,9 @@ type containerRender struct {
 	envFile        string
 	standalone     bool
 	workload       WorkloadMount
+	// devices is the server's configured host device map. It is passed in by
+	// the caller; this package never reads the q8s configuration itself.
+	devices map[string]string
 	// oneshot marks a plain init container: the unit runs to completion and
 	// the next init or app container starts from its active(RemainAfterExit)
 	// state. nativeSidecar marks an init container with restartPolicy Always:
@@ -208,6 +211,11 @@ type podUnitLayout struct {
 // app container must keep using Container, whose output is byte-identical to
 // q8s before pods existed.
 func PodUnits(name string, pod *corev1.Pod, configDir string, serviceAliases []string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, networks []NetworkAttachment, workload ...WorkloadMount) (map[string][]byte, error) {
+	return PodUnitsWithDevices(name, pod, configDir, serviceAliases, pvcMap, envFile, networks, nil, workload...)
+}
+
+// PodUnitsWithDevices is PodUnits with the configured host device map.
+func PodUnitsWithDevices(name string, pod *corev1.Pod, configDir string, serviceAliases []string, pvcMap map[string]*corev1.PersistentVolumeClaim, envFile string, networks []NetworkAttachment, devices map[string]string, workload ...WorkloadMount) (map[string][]byte, error) {
 	if err := validateRefName("pod name", name); err != nil {
 		return nil, err
 	}
@@ -233,6 +241,7 @@ func PodUnits(name string, pod *corev1.Pod, configDir string, serviceAliases []s
 		envFile:        envFile,
 		standalone:     false,
 		workload:       workloadMountArg(workload),
+		devices:        devices,
 	}
 	return renderPodFiles(name, pod, base, podUnitLayout{
 		podFile:         names.Host(names.KindPodFile, pod.Namespace, name),
@@ -559,7 +568,9 @@ func renderContainer(r containerRender) ([]byte, error) {
 
 	writeResourceLimits(&b, c.Resources.Limits)
 	writePodRunFlags(&b, pod.Spec, c)
-	writeGPUDevice(&b, c.Resources.Limits)
+	if err := writeDeviceResources(&b, c.Resources, r.devices); err != nil {
+		return nil, err
+	}
 	if err := writeUlimits(&b, pod.Annotations); err != nil {
 		return nil, err
 	}
