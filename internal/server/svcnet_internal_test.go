@@ -109,7 +109,7 @@ func TestHookPostAppliesServiceNetwork(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "q8s-default"), []byte("10.89.0.1\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "q8s-default"), []byte("10.89.0.1\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 10.89.0.4  web-0.default\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	runner := &svcNetTestRunner{}

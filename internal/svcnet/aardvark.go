@@ -80,3 +80,18 @@ func isQ8SLine(line string) bool {
 	}
 	return strings.HasPrefix(fields[0], "q8ssvc")
 }
+
+// hasContainerLines reports whether aardvark file content still has a line
+// for a container (any line after the gateway that q8s does not own).
+func hasContainerLines(content []byte) bool {
+	lines := splitLines(content)
+	if len(lines) < 2 {
+		return false
+	}
+	for _, line := range lines[1:] {
+		if strings.TrimSpace(line) != "" && !isQ8SLine(line) {
+			return true
+		}
+	}
+	return false
+}

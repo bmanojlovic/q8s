@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -286,6 +287,11 @@ func (a *Applier) applyDNS(ctx context.Context, plan *Plan, scope string) error 
 	if a.aardvarkDir == "" {
 		return nil
 	}
+	unlock, err := a.lockAardvark()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if scope != "" {
 		if strings.ContainsAny(scope, `/\`) || scope == "." || scope == ".." {
 			return fmt.Errorf("invalid namespace %q", scope)
@@ -343,12 +349,25 @@ func (a *Applier) applyDNS(ctx context.Context, plan *Plan, scope string) error 
 func (a *Applier) rewriteDNSFile(path string, records []DNSRecord) (bool, error) {
 	existing, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
+		// netavark creates the file with the first container on the network
+		// and removes it with the last one; q8s never creates it.
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("read aardvark file %s: %w", path, err)
 	}
 	updated := RewriteAardvark(existing, records)
+	if !hasContainerLines(updated) {
+		// No container is on the network any more (the namespace was deleted
+		// or its last pod stopped): the file is left over, typically written
+		// back by an apply that raced netavark's removal. aardvark-dns would
+		// keep trying to serve its gateway, and a new network that reuses the
+		// subnet would get this file's records instead of its own.
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return false, fmt.Errorf("remove stale aardvark file %s: %w", path, err)
+		}
+		return true, nil
+	}
 	if bytes.Equal(existing, updated) {
 		return false, nil
 	}
@@ -360,6 +379,30 @@ func (a *Applier) rewriteDNSFile(path string, records []DNSRecord) (bool, error)
 		return false, fmt.Errorf("write aardvark file %s: %w", path, err)
 	}
 	return true, nil
+}
+
+// lockAardvark takes netavark's exclusive lock on the aardvark configuration
+// (aardvark.lock next to the aardvark-dns directory, a flock), so a q8s
+// rewrite never interleaves with netavark adding or removing a container's
+// line or the whole file. The returned function releases it.
+func (a *Applier) lockAardvark() (func(), error) {
+	path := filepath.Join(filepath.Dir(a.aardvarkDir), "aardvark.lock")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0644)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// No network directory yet: nothing to lock against.
+			return func() {}, nil
+		}
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("lock %s: %w", path, err)
+	}
+	return func() {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		f.Close()
+	}, nil
 }
 
 func (a *Applier) signalAardvark() error {

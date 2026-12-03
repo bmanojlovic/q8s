@@ -562,7 +562,8 @@ func TestApplierSkipsMissingAardvarkFile(t *testing.T) {
 func TestApplyNamespaceOnlyRewritesOneFile(t *testing.T) {
 	dir := t.TempDir()
 	for _, ns := range []string{"default", "other"} {
-		if err := os.WriteFile(filepath.Join(dir, "q8s-"+ns), []byte("10.89.0.1\n"), 0644); err != nil {
+		content := "10.89.0.1\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 10.89.0.2  app-0." + ns + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "q8s-"+ns), []byte(content), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -579,5 +580,42 @@ func TestApplyNamespaceOnlyRewritesOneFile(t *testing.T) {
 	}
 	if strings.Contains(string(otherFile), "web,web.default") {
 		t.Fatalf("namespace-scoped apply rewrote another namespace:\n%s", otherFile)
+	}
+}
+
+// TestApplierRemovesAardvarkFileWithoutContainers: a file that has only the
+// gateway and q8s lines belongs to a network without containers (an apply
+// that raced netavark's removal wrote it back). It is removed and aardvark is
+// signaled, so a new network that reuses the subnet does not inherit it.
+func TestApplierRemovesAardvarkFileWithoutContainers(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "q8s-gone")
+	q8sLine := DNSID("uid-x", "gone", "x") + " 172.30.0.9  x,x.gone,x.gone.svc,x.gone.svc.cluster.local\n"
+	for path, content := range map[string]string{
+		stale: "10.89.0.1\n" + q8sLine,
+		filepath.Join(dir, "q8s-empty"): "10.89.0.1\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "aardvark.pid"), []byte("4242\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	signaled := 0
+	applier := NewApplier(ApplierConfig{Runner: &fakeRunner{}, AardvarkDir: dir, Signal: func(int) error { signaled++; return nil }})
+	if err := applier.Apply(context.Background(), testPlan()); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"q8s-gone", "q8s-empty"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s without containers was kept: %v", name, err)
+		}
+	}
+	if signaled != 1 {
+		t.Errorf("aardvark signals = %d, want 1", signaled)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "aardvark.lock")); err != nil {
+		t.Errorf("netavark's lock file was not used: %v", err)
 	}
 }
