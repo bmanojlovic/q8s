@@ -585,6 +585,9 @@ func renderContainer(r containerRender) ([]byte, error) {
 	if err := writeWorkloadMount(&b, r.workload, c, podUsesUserNS(pod.Spec)); err != nil {
 		return nil, err
 	}
+	if err := writeHostAliases(&b, r.workload.HostAliases); err != nil {
+		return nil, err
+	}
 
 	// Published ports and network are pod-level in the pod shape; the
 	// standalone shape keeps them on the container as before.

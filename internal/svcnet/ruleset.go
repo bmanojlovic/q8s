@@ -101,9 +101,7 @@ func renderRuleset(plan *Plan, prefix string) string {
 		b.WriteString("\t}\n\n")
 	}
 
-	b.WriteString("\tchain prerouting {\n")
-	b.WriteString("\t\ttype nat hook prerouting priority dstnat - 1; policy accept;\n")
-	if len(entries) > 0 {
+	writeServiceVMAP := func() {
 		b.WriteString("\t\tip daddr . meta l4proto . th dport vmap {\n")
 		for i, entry := range entries {
 			comma := ","
@@ -113,6 +111,22 @@ func renderRuleset(plan *Plan, prefix string) string {
 			fmt.Fprintf(&b, "\t\t\t%s . %s . %d : jump %s%s\n", entry.clusterIP, entry.protocol, entry.port, entry.chain, comma)
 		}
 		b.WriteString("\t\t}\n")
+	}
+
+	b.WriteString("\tchain prerouting {\n")
+	b.WriteString("\t\ttype nat hook prerouting priority dstnat - 1; policy accept;\n")
+	if len(entries) > 0 {
+		writeServiceVMAP()
+	}
+	b.WriteString("\t}\n\n")
+
+	// Locally generated traffic (host processes and hostNetwork pods
+	// rootful, the rootless proxy helper later) never traverses
+	// prerouting, so the same ClusterIP map is needed on output.
+	b.WriteString("\tchain output {\n")
+	b.WriteString("\t\ttype nat hook output priority dstnat - 1; policy accept;\n")
+	if len(entries) > 0 {
+		writeServiceVMAP()
 	}
 	b.WriteString("\t}\n\n")
 

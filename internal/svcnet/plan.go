@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"sort"
 	"strconv"
@@ -59,11 +60,13 @@ type Backend struct {
 	Port int32
 }
 
-// Build computes the Plan from Services, Pods and the subnet of every
-// namespace network. A Service without an IPv4 ClusterIP is ignored; so is an
-// ExternalName Service. A pod is a backend when it is Ready, matches the
-// Service selector, and has an IPv4 pod IP on the namespace network.
-func Build(services []*corev1.Service, pods []*corev1.Pod, subnets map[string]string) *Plan {
+// Build computes the Plan from Services, Pods, the subnet of every namespace
+// network and the host endpoint address. A Service without an IPv4 ClusterIP
+// is ignored; so is an ExternalName Service. A pod is a backend when it is
+// Ready, matches the Service selector, and has an IPv4 pod IP on the namespace
+// network. A hostNetwork pod is a backend at hostEndpointIP instead; an empty
+// hostEndpointIP disables that path.
+func Build(services []*corev1.Service, pods []*corev1.Pod, subnets map[string]string, hostEndpointIP string) *Plan {
 	plan := &Plan{Namespaces: make(map[string]*Namespace)}
 	podsByNamespace := make(map[string][]*corev1.Pod)
 	for _, pod := range pods {
@@ -86,7 +89,7 @@ func Build(services []*corev1.Service, pods []*corev1.Pod, subnets map[string]st
 			ns = &Namespace{Name: svc.Namespace, Subnet: subnets[svc.Namespace]}
 			plan.Namespaces[svc.Namespace] = ns
 		}
-		ns.Services = append(ns.Services, buildService(svc, clusterIP, podsByNamespace[svc.Namespace], ns.Subnet))
+		ns.Services = append(ns.Services, buildService(svc, clusterIP, podsByNamespace[svc.Namespace], ns.Subnet, hostEndpointIP))
 	}
 
 	for _, ns := range plan.Namespaces {
@@ -125,6 +128,31 @@ func ClusterIPv4(clusterIP string) string {
 func HasClusterIP(clusterIP string) bool {
 	clusterIP = strings.TrimSpace(clusterIP)
 	return clusterIP != "" && clusterIP != corev1.ClusterIPNone
+}
+
+// LoopbackForClusterIP maps a ClusterIP to the host loopback address q8s uses
+// for rootless hostNetwork pods: the low two octets of an address in a service
+// CIDR of /16 or longer become 127.53.<A>.<B>. It returns false for an invalid
+// address, an address outside the service CIDR, an IPv4 CIDR with a prefix
+// shorter than /16, or invalid input.
+func LoopbackForClusterIP(clusterIP, serviceCIDR string) (string, bool) {
+	ip := net.ParseIP(strings.TrimSpace(clusterIP))
+	if ip == nil || ip.To4() == nil {
+		return "", false
+	}
+	ip4 := ip.To4()
+	_, network, err := net.ParseCIDR(strings.TrimSpace(serviceCIDR))
+	if err != nil || network.IP.To4() == nil {
+		return "", false
+	}
+	ones, bits := network.Mask.Size()
+	if bits != 32 || ones < 16 {
+		return "", false
+	}
+	if !network.Contains(ip4) {
+		return "", false
+	}
+	return fmt.Sprintf("127.53.%d.%d", ip4[2], ip4[3]), true
 }
 
 // NamespaceNames returns the namespaces in the plan in sorted order.
@@ -187,7 +215,7 @@ func DNSID(uid, namespace, name string) string {
 	return "q8ssvc" + hex.EncodeToString(sum[:])[:58]
 }
 
-func buildService(svc *corev1.Service, clusterIP string, pods []*corev1.Pod, subnet string) Service {
+func buildService(svc *corev1.Service, clusterIP string, pods []*corev1.Pod, subnet, hostEndpointIP string) Service {
 	out := Service{
 		Namespace: svc.Namespace,
 		Name:      svc.Name,
@@ -224,7 +252,14 @@ func buildService(svc *corev1.Service, clusterIP string, pods []*corev1.Pod, sub
 			if !podReady(pod) || !matchesSelector(pod.Labels, svc.Spec.Selector) {
 				continue
 			}
-			ip := podIPv4(pod, subnet)
+			var ip string
+			if pod.Spec.HostNetwork {
+				// A hostNetwork pod has no address on a namespace network.
+				// Its endpoint is the address clients use to reach the host.
+				ip = hostEndpointIP
+			} else {
+				ip = podIPv4(pod, subnet)
+			}
 			if ip == "" {
 				continue
 			}

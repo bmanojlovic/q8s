@@ -45,7 +45,7 @@ func (s *Server) serviceNetworkPlan() *svcnet.Plan {
 			subnets[svc.Namespace] = subnet
 		}
 	}
-	return svcnet.Build(services, s.config.Store.AllPods(), subnets)
+	return svcnet.Build(services, s.config.Store.AllPods(), subnets, s.hostNetworkEndpointAddress())
 }
 
 // ApplyServiceNetwork renders and applies the complete data plane now. It is

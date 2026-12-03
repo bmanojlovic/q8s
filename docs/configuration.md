@@ -48,6 +48,29 @@ Traffic to the ClusterIP is DNATed to the Service's ready pods and its name
 resolves through aardvark-dns; see the
 [Service network design](design-service-network.md).
 
+## Host gateway address
+
+Rootless containers reach the host through the address podman maps to
+`host.containers.internal`. q8s uses `hostGatewayIP` as the endpoint address
+for a `hostNetwork` pod that a Service selects, and for the loopback
+`AddHost=` names a hostNetwork pod gets from Services. It defaults to
+`169.254.1.2` and must be an IPv4 address. Set it at install time or in
+`config.json`:
+
+```sh
+q8s install --host-gateway-ip 169.254.1.2
+```
+
+```json
+{
+  "hostGatewayIP": "169.254.1.2"
+}
+```
+
+Rootful mode ignores the value: hostNetwork backends use the node
+`InternalIP` there. See [Services](resources.md#services) and
+[Pod IP addresses](resources.md#pod-ip-addresses).
+
 ## kubectl setup
 
 After `q8s install` prints the commands, run them:
@@ -107,6 +130,7 @@ q8s install    # generate certs, create dirs, install systemd units
 q8s install --server https://myhost:6443  # set server URL for kubeconfig
 q8s install --san-ip 10.0.0.5 --san-dns myhost  # add cert SANs (persisted)
 q8s install --service-cidr 192.0.2.0/24  # ClusterIP range (persisted)
+q8s install --host-gateway-ip 169.254.1.2  # rootless host address (persisted)
 q8s install --regenerate-certs  # regen certs keeping persisted SANs
 q8s uninstall  # stop units and remove generated files, keeping store.json
 q8s uninstall --yes    # no confirmation prompt
@@ -138,7 +162,8 @@ q8s credential # exec credential plugin used inside pods
   "serverURL": "https://myhost:6443",
   "extraSANIPs": ["10.0.0.5"],
   "extraSANDNS": ["myhost"],
-  "serviceCIDR": "172.30.0.0/16"
+  "serviceCIDR": "172.30.0.0/16",
+  "hostGatewayIP": "169.254.1.2"
 }
 ```
 
@@ -147,6 +172,9 @@ q8s credential # exec credential plugin used inside pods
 - **Port** and **serverURL** are used by `q8s kubeconfig` and `q8s status`
 - **ServiceCIDR** is the IPv4 range for ClusterIPs; it defaults to
   `172.30.0.0/16` when the key is absent and survives a re-install
+- **HostGatewayIP** is the rootless address podman maps to the host; it
+  defaults to `169.254.1.2` when the key is absent, must be IPv4 and survives
+  a re-install
 - **SANs** survive cert regeneration — no need to re-pass `--san-ip`/`--san-dns`
 - Port can be overridden per-invocation with `Q8S_PORT` env var
 - **Idempotency**: re-running `q8s install` or `q8s kubeconfig` with unchanged

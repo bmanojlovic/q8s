@@ -36,6 +36,9 @@ type WorkloadMount struct {
 	// Namespace selects the per-namespace kubeconfig
 	// (<mount>/ns/<namespace>/kubeconfig); empty uses the host-wide one.
 	Namespace string
+	// HostAliases are rendered as AddHost= lines. The server fills them for
+	// hostNetwork pods with dnsPolicy ClusterFirstWithHostNet.
+	HostAliases []HostAlias
 }
 
 // WorkloadMountFor returns the WorkloadMount for one pod spec and host

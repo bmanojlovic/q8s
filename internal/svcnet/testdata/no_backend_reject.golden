@@ -11,6 +11,13 @@ table inet q8s {
 		}
 	}
 
+	chain output {
+		type nat hook output priority dstnat - 1; policy accept;
+		ip daddr . meta l4proto . th dport vmap {
+			192.0.2.13 . tcp . 80 : jump svc_99428d9ba2
+		}
+	}
+
 	chain postrouting {
 		type nat hook postrouting priority srcnat - 1; policy accept;
 		ct status dnat ip daddr 10.89.0.0/24 masquerade

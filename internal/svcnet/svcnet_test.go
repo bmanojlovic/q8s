@@ -126,7 +126,7 @@ func TestRenderRulesetGolden(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			plan := Build(tc.services, tc.pods, tc.subnets)
+			plan := Build(tc.services, tc.pods, tc.subnets, "")
 			got := RenderRuleset(plan, true)
 			path := filepath.Join("testdata", strings.ReplaceAll(tc.name, " ", "_")+".golden")
 			if os.Getenv("UPDATE_GOLDEN") == "1" {
@@ -158,7 +158,7 @@ func TestBuildEndpoints(t *testing.T) {
 		corev1.ContainerPort{Name: "http", ContainerPort: 8080})
 
 	plan := Build([]*corev1.Service{svc}, []*corev1.Pod{ready, notReady, noName, otherNetwork},
-		map[string]string{"default": "10.89.0.0/24"})
+		map[string]string{"default": "10.89.0.0/24"}, "")
 	ns := plan.Namespaces["default"]
 	if ns == nil || len(ns.Services) != 1 || len(ns.Services[0].Ports) != 1 {
 		t.Fatalf("plan = %+v, want one Service with one port", plan)
@@ -166,6 +166,73 @@ func TestBuildEndpoints(t *testing.T) {
 	backends := ns.Services[0].Ports[0].Backends
 	if len(backends) != 1 || backends[0].IP != "10.89.0.4" || backends[0].Port != 8080 {
 		t.Fatalf("backends = %+v, want only the ready pod on the namespace network", backends)
+	}
+}
+
+func TestBuildHostNetworkBackend(t *testing.T) {
+	svc := testService("default", "web", "uid-web", "192.0.2.10", corev1.ServiceTypeClusterIP,
+		tcpPort(80, intstr.FromString("http")))
+	hostPod := testPod("default", "host-web", "192.0.2.50", map[string]string{"app": "web"},
+		corev1.ContainerPort{Name: "http", ContainerPort: 8080})
+	hostPod.Spec.HostNetwork = true
+	hostPod.Spec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
+
+	for _, tc := range []struct {
+		name       string
+		endpoint   string
+		wantIP     string
+		wantPort   int32
+		wantExists bool
+	}{
+		{name: "rootful node address", endpoint: "192.0.2.10", wantIP: "192.0.2.10", wantPort: 8080, wantExists: true},
+		{name: "rootless host gateway", endpoint: "169.254.1.2", wantIP: "169.254.1.2", wantPort: 8080, wantExists: true},
+		{name: "no host address", endpoint: "", wantExists: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := Build([]*corev1.Service{svc}, []*corev1.Pod{hostPod},
+				map[string]string{"default": "10.89.0.0/24"}, tc.endpoint)
+			ns := plan.Namespaces["default"]
+			if ns == nil || len(ns.Services) != 1 || len(ns.Services[0].Ports) != 1 {
+				t.Fatalf("plan = %+v, want one Service with one port", plan)
+			}
+			backends := ns.Services[0].Ports[0].Backends
+			if !tc.wantExists {
+				if len(backends) != 0 {
+					t.Fatalf("backends = %+v, want none without a host endpoint address", backends)
+				}
+				return
+			}
+			if len(backends) != 1 || backends[0].IP != tc.wantIP || backends[0].Port != tc.wantPort {
+				t.Fatalf("backends = %+v, want one at %s:%d from the named target port", backends, tc.wantIP, tc.wantPort)
+			}
+		})
+	}
+}
+
+func TestLoopbackForClusterIP(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		clusterIP   string
+		serviceCIDR string
+		want        string
+		ok          bool
+	}{
+		{name: "slash 16", clusterIP: "172.30.1.2", serviceCIDR: "172.30.0.0/16", want: "127.53.1.2", ok: true},
+		{name: "slash 20", clusterIP: "192.0.2.5", serviceCIDR: "192.0.2.0/20", want: "127.53.2.5", ok: true},
+		{name: "slash 12 refused", clusterIP: "172.30.1.2", serviceCIDR: "172.16.0.0/12", ok: false},
+		{name: "outside the service CIDR", clusterIP: "192.0.2.10", serviceCIDR: "172.30.0.0/16", ok: false},
+		{name: "invalid cluster IP", clusterIP: "not-an-ip", serviceCIDR: "172.30.0.0/16", ok: false},
+		{name: "invalid service CIDR", clusterIP: "172.30.1.2", serviceCIDR: "not-a-cidr", ok: false},
+		{name: "IPv6 cluster IP", clusterIP: "2001:db8::1", serviceCIDR: "172.30.0.0/16", ok: false},
+		{name: "empty input", serviceCIDR: "", ok: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := LoopbackForClusterIP(tc.clusterIP, tc.serviceCIDR)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("LoopbackForClusterIP(%q, %q) = %q, %v; want %q, %v",
+					tc.clusterIP, tc.serviceCIDR, got, ok, tc.want, tc.ok)
+			}
+		})
 	}
 }
 
@@ -286,6 +353,7 @@ func testPlan() *Plan {
 		[]*corev1.Pod{testPod("default", "web-0", "10.89.0.4", map[string]string{"app": "web"},
 			corev1.ContainerPort{ContainerPort: 8080})},
 		map[string]string{"default": "10.89.0.0/24"},
+		"",
 	)
 }
 

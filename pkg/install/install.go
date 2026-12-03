@@ -42,6 +42,9 @@ type InstallConfig struct {
 	// ServiceCIDR is the IPv4 range ClusterIPs are allocated from. Empty keeps
 	// the existing value, or the default.
 	ServiceCIDR string
+	// HostGatewayIP is the address podman maps to the host in the rootless
+	// network namespace. Empty keeps the existing value, or the default.
+	HostGatewayIP string
 	// RegenerateCerts forces certificate regeneration even if they already exist.
 	RegenerateCerts bool
 }
@@ -50,12 +53,13 @@ type InstallConfig struct {
 // It survives cert regeneration and is the source of truth for port, server URL,
 // and certificate SANs.
 type PersistentConfig struct {
-	Name        string   `json:"name"`
-	Port        int      `json:"port"`
-	ServerURL   string   `json:"serverURL"`
-	ExtraSANIPs []string `json:"extraSANIPs,omitempty"`
-	ExtraSANDNS []string `json:"extraSANDNS,omitempty"`
-	ServiceCIDR string   `json:"serviceCIDR,omitempty"`
+	Name          string   `json:"name"`
+	Port          int      `json:"port"`
+	ServerURL     string   `json:"serverURL"`
+	ExtraSANIPs   []string `json:"extraSANIPs,omitempty"`
+	ExtraSANDNS   []string `json:"extraSANDNS,omitempty"`
+	ServiceCIDR   string   `json:"serviceCIDR,omitempty"`
+	HostGatewayIP string   `json:"hostGatewayIP,omitempty"`
 }
 
 // ConfigPath returns the path to config.json for the given dataDir.
@@ -92,6 +96,20 @@ func SaveConfig(dataDir string, cfg PersistentConfig) error {
 
 // DefaultPort is the standard q8s API port (matches kube-apiserver's default).
 const DefaultPort = 6443
+
+// DefaultHostGatewayIP is the address podman maps to the host for rootless
+// containers (host.containers.internal). It is where a Service endpoint on a
+// hostNetwork pod is reachable from the rootless network namespace.
+const DefaultHostGatewayIP = "169.254.1.2"
+
+// ValidateHostGatewayIP checks that value is an IPv4 address.
+func ValidateHostGatewayIP(value string) error {
+	ip := net.ParseIP(value)
+	if ip == nil || ip.To4() == nil {
+		return fmt.Errorf("host gateway IP %q is not a valid IPv4 address", value)
+	}
+	return nil
+}
 
 // binInstallPath returns the canonical install location for the binary.
 func binInstallPath(rootful bool, home string) string {
@@ -342,6 +360,20 @@ func Install(cfg InstallConfig) error {
 	}
 	if pcfg.ServiceCIDR == "" {
 		pcfg.ServiceCIDR = servicecidr.Default
+	}
+
+	// The host gateway address survives re-installs too. It must be IPv4:
+	// podman maps it into the rootless netns, and q8s only supports IPv4
+	// ClusterIPs.
+	pcfg.HostGatewayIP = existing.HostGatewayIP
+	if cfg.HostGatewayIP != "" {
+		if err := ValidateHostGatewayIP(cfg.HostGatewayIP); err != nil {
+			return err
+		}
+		pcfg.HostGatewayIP = cfg.HostGatewayIP
+	}
+	if pcfg.HostGatewayIP == "" {
+		pcfg.HostGatewayIP = DefaultHostGatewayIP
 	}
 
 	// SANs: merge new flags with previously persisted ones.

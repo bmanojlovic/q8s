@@ -158,6 +158,7 @@ func cmdInstall() {
 	var serverURL string
 	var name string
 	var serviceCIDR string
+	var hostGatewayIP string
 	regenCerts := false
 
 	args := os.Args[2:]
@@ -215,6 +216,17 @@ func cmdInstall() {
 				os.Exit(1)
 			}
 			serviceCIDR = args[i]
+		case "--host-gateway-ip":
+			i++
+			if i >= len(args) {
+				fmt.Fprintln(os.Stderr, "--host-gateway-ip requires a value")
+				os.Exit(1)
+			}
+			if err := install.ValidateHostGatewayIP(args[i]); err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --host-gateway-ip %q: %v\n", args[i], err)
+				os.Exit(1)
+			}
+			hostGatewayIP = args[i]
 		case "--regenerate-certs":
 			regenCerts = true
 		default:
@@ -232,6 +244,7 @@ func cmdInstall() {
 		ExtraSANIPs:     extraIPs,
 		ExtraSANDNS:     extraDNS,
 		ServiceCIDR:     serviceCIDR,
+		HostGatewayIP:   hostGatewayIP,
 		RegenerateCerts: regenCerts,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
@@ -554,6 +567,15 @@ func cmdServe() {
 		fmt.Fprintf(os.Stderr, "set serviceCIDR in %s to an IPv4 range outside every podman subnet pool and namespace network\n", install.ConfigPath(d.dataDir))
 		os.Exit(1)
 	}
+	hostGatewayIP := persistent.HostGatewayIP
+	if hostGatewayIP == "" {
+		hostGatewayIP = install.DefaultHostGatewayIP
+	}
+	if err := install.ValidateHostGatewayIP(hostGatewayIP); err != nil {
+		fmt.Fprintf(os.Stderr, "refusing to start: %v\n", err)
+		fmt.Fprintf(os.Stderr, "set hostGatewayIP in %s to an IPv4 address (the default is %s)\n", install.ConfigPath(d.dataDir), install.DefaultHostGatewayIP)
+		os.Exit(1)
+	}
 	if migrated, err := st.MigrateServiceClusterIPs(); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: ClusterIP migration incomplete: %v\n", err)
 	} else if migrated > 0 {
@@ -594,14 +616,15 @@ func cmdServe() {
 		WorkloadKubeconfig: func(ns string) ([]byte, error) {
 			return workloadKubeconfigFor(resolvePort(d), caCert, ns)
 		},
-		TraefikDir:  d.dataDir + "/traefik",
-		DataDir:     d.dataDir,
-		CRStore:     crStore,
-		RevokedFile: install.RevokedPath(d.dataDir),
-		Mode:        mode,
-		Manager:     mgr,
-		CronRuns:    journal,
-		Port:        resolvePort(d),
+		TraefikDir:    d.dataDir + "/traefik",
+		DataDir:       d.dataDir,
+		CRStore:       crStore,
+		RevokedFile:   install.RevokedPath(d.dataDir),
+		Mode:          mode,
+		Manager:       mgr,
+		CronRuns:      journal,
+		Port:          resolvePort(d),
+		HostGatewayIP: hostGatewayIP,
 		ServiceNet: svcnet.NewApplier(svcnet.ApplierConfig{
 			Rootless: mode == systemd.ModeRootless,
 			Logf: func(format string, args ...interface{}) {

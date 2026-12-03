@@ -471,6 +471,9 @@ func JobContainer(name string, job *batchv1.Job, configDir string, pvcMap map[st
 	if err := writeWorkloadMount(&b, workloadMount, spec.Containers[0], userNS); err != nil {
 		return nil, err
 	}
+	if err := writeHostAliases(&b, workloadMount.HostAliases); err != nil {
+		return nil, err
+	}
 
 	for _, vol := range spec.Volumes {
 		for _, c := range spec.Containers {
@@ -852,6 +855,9 @@ func CronContainer(name string, cj *batchv1.CronJob, configDir string, pvcMap ma
 	}
 
 	if err := writeWorkloadMount(&b, workloadMount, spec.Containers[0], userNS); err != nil {
+		return nil, err
+	}
+	if err := writeHostAliases(&b, workloadMount.HostAliases); err != nil {
 		return nil, err
 	}
 

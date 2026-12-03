@@ -15,6 +15,7 @@ Flags:
   --san-dns <name>     Add extra DNS name to server certificate SAN
   --server <url>       Server URL for kubeconfig (default: https://localhost:{port})
   --service-cidr <cidr> IPv4 range for Service ClusterIPs (default: 172.30.0.0/16)
+  --host-gateway-ip <ip> Address rootless pods use to reach the host (default: 169.254.1.2)
   --regenerate-certs   Force certificate regeneration
   -h, --help
 `

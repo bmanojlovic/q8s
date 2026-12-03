@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"q8s/internal/cronruns"
@@ -75,6 +76,10 @@ type Config struct {
 	// data plane entirely, so tests and hosts without nft never run host
 	// commands from the API server.
 	ServiceNet *svcnet.Applier
+	// HostGatewayIP is the address podman maps to the host in the rootless
+	// network namespace. Rootless Services on hostNetwork pods use it as
+	// their backend address; rootful mode uses the node InternalIP instead.
+	HostGatewayIP string
 }
 
 // Server is the k8s-compatible API server.
@@ -128,6 +133,9 @@ type Server struct {
 	// pod status changes and hook post. The applier itself serializes the
 	// actual host work.
 	serviceNet serviceNetState
+	// hostLoopbackWarn keeps the shorter-than-/16 warning to one line per
+	// server.
+	hostLoopbackWarn sync.Once
 }
 
 // maxRequestBodyBytes caps request bodies (same order of magnitude as real

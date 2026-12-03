@@ -125,11 +125,18 @@ Service's ready pods with nftables:
   `targetPort` may be numeric or a named container port; a pod where
   a named port does not resolve is skipped for that Service port. TCP and UDP
   are supported, SCTP is ignored.
+- A ready `hostNetwork` pod selected by a Service is a backend at the node
+  address and its `targetPort`. Rootful the address is the node `InternalIP`;
+  rootless it is `hostGatewayIP`, the address podman maps to the host (see
+  [configuration](configuration.md#host-gateway-address)). Named target ports
+  resolve from the pod's container ports like any other pod.
 - nftables table `inet q8s` is replaced as a whole from `prerouting` (nat,
-  priority `dstnat - 1`) to the per-Service-port chain, then in `postrouting`
-  (nat, priority `srcnat - 1`) masquerades traffic whose destination is a
-  namespace subnet, so replies and hairpin traffic return through the correct
-  network namespace.
+  priority `dstnat - 1`) and `output` (nat, priority `dstnat - 1`) to the
+  per-Service-port chain, then in `postrouting` (nat, priority `srcnat - 1`)
+  masquerades traffic whose destination is a namespace subnet, so replies and
+  hairpin traffic return through the correct network namespace. The `output`
+  chain DNATs locally generated traffic, including traffic from host processes
+  and from hostNetwork pods rootful.
 - One backend is a direct `dnat ip to <podIP>:<targetPort>`. Several backends
   are chosen with `numgen random mod N`. A Service with no ready backend is
   rejected, as with kube-proxy.
@@ -142,8 +149,11 @@ to the ClusterIP, never directly to a pod.
 The ruleset and DNS files are re-rendered on Service create, update and delete,
 when a pod becomes ready or changes address, on q8s start after the namespace
 networks exist, from the sync loop, and best effort from the `hook post` of
-every pod unit. Applies are debounced (200 ms) and serialized. Rootless hosts
-apply with `podman unshare --rootless-netns nft -f -` after turning off
+every pod unit. Creating or deleting a Service with a ClusterIP also
+re-renders the hostNetwork `ClusterFirstWithHostNet` pods of its namespace, so
+their `AddHost=` entries follow the Service names; only a unit whose file
+content changed is restarted. Applies are debounced (200 ms) and serialized.
+Rootless hosts apply with `podman unshare --rootless-netns nft -f -` after turning off
 `net.bridge.bridge-nf-call-iptables` and `bridge-nf-call-ip6tables` in that
 network namespace; rootful hosts use `nft -f -` and leave the host sysctls
 alone. The nft table is not reapplied when its rendered text is unchanged and
@@ -165,6 +175,10 @@ Service data plane limitations:
 - The aardvark file exists only while the namespace network has a running
   container. When it is absent, applying DNS records is skipped and a later
   pod hook or sync pass retries.
+- A hostNetwork pod reaches a Service through the `AddHost=` entries described
+  in [Pod IP addresses](#pod-ip-addresses). The rootless Service proxy is not
+  implemented yet, so rootless a hostNetwork pod cannot use those entries for
+  TCP or UDP traffic until it exists.
 
 A ServiceAccount is only an identity: q8s stores no token Secret for it and
 runs no token controller. See
@@ -600,8 +614,21 @@ Deployment instance keeps its address when its pod template changes, even
 though the container is replaced.
 
 A `hostNetwork` pod reports the node's `InternalIP` in `status.podIP`, as in
-Kubernetes. It is not a Service backend address: it is not attached to a
-namespace network.
+Kubernetes. It is not attached to a namespace network. It is a Service
+backend at the node address (rootful) or `hostGatewayIP` (rootless), as
+described in [Services](#services).
+
+A hostNetwork pod with `dnsPolicy: ClusterFirstWithHostNet` also gets
+`AddHost=` entries for every Service with a ClusterIP in its namespace:
+`svc`, `svc.ns`, `svc.ns.svc` and `svc.ns.svc.cluster.local`. Rootful the
+entries point at the ClusterIP. Rootless they point at `127.53.A.B`, derived
+from the low two octets of ClusterIP `x.y.A.B`; this mapping needs a service
+CIDR of `/16` or longer, and q8s logs once and omits the entries when the
+configured range is shorter. Pods with another `dnsPolicy` and pods that are
+not hostNetwork render without these entries. The same `dnsPolicy` on a
+Deployment, Job or CronJob pod template renders the same entries. A Service
+create or delete re-renders the affected pods and Deployment instances,
+restarting only units whose file content changed.
 
 A Job gets a fixed address from the same range, kept in the server-owned
 `q8s.io/pod-ip` annotation on the Job and used by its single run pod; deleting

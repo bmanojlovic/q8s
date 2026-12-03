@@ -1629,6 +1629,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
+		s.rerenderHostNetworkPods(ns)
 		s.regenerateIngressConfigs(ns)
 		encode(w, created, http.StatusCreated)
 	case http.MethodPut:
@@ -1821,6 +1822,7 @@ func (s *Server) updateService(w http.ResponseWriter, ns, name string, previous,
 	}
 	// Clean up legacy per-port socket files (see removeLegacyServiceSockets).
 	s.removeLegacyServiceSockets(previous)
+	s.rerenderHostNetworkPods(ns)
 	s.regenerateIngressConfigs(ns)
 	s.serviceNetworkChanged(ns)
 	encode(w, stored, http.StatusOK)
@@ -4941,6 +4943,7 @@ func (s *Server) ReconcileQuadlets() {
 func (s *Server) workloadMount(ns string, spec *corev1.PodSpec) quadlet.WorkloadMount {
 	w := quadlet.WorkloadMountFor(spec, s.config.WorkloadDir, s.config.WorkloadBinDir)
 	w.Namespace = ns
+	w.HostAliases = s.hostAliasesFor(ns, spec)
 	if w.Enabled && w.Dir != "" {
 		s.ensureWorkloadKubeconfig(ns)
 	}
@@ -7481,6 +7484,7 @@ func (s *Server) deleteServiceByName(ns, name string) error {
 	if svc != nil {
 		s.removeLegacyServiceSockets(svc)
 	}
+	s.rerenderHostNetworkPods(ns)
 	s.regenerateIngressConfigs(ns)
 	s.serviceNetworkChanged(ns)
 	return nil

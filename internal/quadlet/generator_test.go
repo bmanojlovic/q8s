@@ -236,6 +236,60 @@ func TestContainerHostNetwork(t *testing.T) {
 	assertNotContains(t, out, "Network=q8s-default.network")
 }
 
+func TestContainerHostAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		address string
+	}{
+		{name: "rootful ClusterIP", address: "192.0.2.10"},
+		{name: "rootless loopback", address: "127.53.1.2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := simplePod("default", "app", "myimage")
+			pod.Spec.HostNetwork = true
+			pod.Spec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
+			out, err := quadlet.Container(pod.Name, pod, "", nil, nil, "", nil, quadlet.WorkloadMount{
+				HostAliases: []quadlet.HostAlias{{
+					IP: tc.address,
+					Names: []string{
+						"web",
+						"web.default",
+						"web.default.svc",
+						"web.default.svc.cluster.local",
+					},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("Container: %v", err)
+			}
+			got := string(out)
+			want := []string{
+				"AddHost=web:" + tc.address,
+				"AddHost=web.default:" + tc.address,
+				"AddHost=web.default.svc:" + tc.address,
+				"AddHost=web.default.svc.cluster.local:" + tc.address,
+			}
+			last := -1
+			for _, line := range want {
+				index := strings.Index(got, line+"\n")
+				if index < 0 {
+					t.Fatalf("missing %q in:\n%s", line, got)
+				}
+				if index < last {
+					t.Fatalf("AddHost lines are not sorted in:\n%s", got)
+				}
+				last = index
+			}
+		})
+	}
+}
+
+func TestContainerWithoutHostAliasesHasNoAddHost(t *testing.T) {
+	pod := simplePod("default", "app", "myimage")
+	out := mustContainer(t, pod, "")
+	assertNotContains(t, out, "AddHost=")
+}
+
 func TestContainerPropagatesPodLabels(t *testing.T) {
 	pod := simplePod("default", "app", "myimage")
 	pod.Labels = map[string]string{"app": "web", "tier": "frontend"}
@@ -1075,6 +1129,30 @@ func TestJobContainerBasic(t *testing.T) {
 	assertNotContains(t, out, "[Install]")
 }
 
+func TestJobContainerHostAliases(t *testing.T) {
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "myjob", Namespace: "default"},
+		Spec: batchv1.JobSpec{
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					HostNetwork: true,
+					DNSPolicy:   corev1.DNSClusterFirstWithHostNet,
+					Containers:  []corev1.Container{{Name: "worker", Image: "busybox:latest"}},
+				},
+			},
+		},
+	}
+	b, err := quadlet.JobContainer(job.Name, job, "", nil, "", quadlet.WorkloadMount{
+		HostAliases: []quadlet.HostAlias{{IP: "192.0.2.10", Names: []string{"web", "web.default"}}},
+	})
+	if err != nil {
+		t.Fatalf("JobContainer: %v", err)
+	}
+	out := string(b)
+	assertContains(t, out, "AddHost=web:192.0.2.10")
+	assertContains(t, out, "AddHost=web.default:192.0.2.10")
+}
+
 func TestJobContainerEnvVars(t *testing.T) {
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Name: "j", Namespace: "ns"},
@@ -1198,6 +1276,33 @@ func TestCronContainerBasic(t *testing.T) {
 	}
 	assertContains(t, out, "Description=CronJob default/mycron")
 	assertNotContains(t, out, "[Install]")
+}
+
+func TestCronContainerHostAliases(t *testing.T) {
+	cj := &batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "mycron", Namespace: "default"},
+		Spec: batchv1.CronJobSpec{
+			Schedule: "0 3 * * *",
+			JobTemplate: batchv1.JobTemplateSpec{
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							HostNetwork: true,
+							DNSPolicy:   corev1.DNSClusterFirstWithHostNet,
+							Containers:  []corev1.Container{{Name: "task", Image: "alpine"}},
+						},
+					},
+				},
+			},
+		},
+	}
+	b, err := quadlet.CronContainer(cj.Name, cj, "", nil, "", quadlet.WorkloadMount{
+		HostAliases: []quadlet.HostAlias{{IP: "127.53.1.2", Names: []string{"web"}}},
+	})
+	if err != nil {
+		t.Fatalf("CronContainer: %v", err)
+	}
+	assertContains(t, string(b), "AddHost=web:127.53.1.2")
 }
 
 func TestCronContainerReadOnlyEmptyDir(t *testing.T) {

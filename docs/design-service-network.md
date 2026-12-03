@@ -153,8 +153,9 @@ ports as for other pods.
 - rootful: the entries point at the ClusterIP; the `output` chain DNATs.
 - rootless: each Service gets a host loopback address derived from its
   ClusterIP: `172.30.A.B` -> `127.53.A.B` (the service CIDR must be a /16 or
-  longer for this mapping; q8s refuses a shorter one when a hostNetwork pod
-  needs it). The entries point at the loopback address.
+  longer for this mapping; q8s logs once and omits the entries when a
+  hostNetwork pod needs them and the range is shorter). The entries point at
+  the loopback address.
 
 ### Rootless Service proxy
 

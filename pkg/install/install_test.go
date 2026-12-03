@@ -451,6 +451,29 @@ func TestSocketUnitHasHookStreamAndRewritesOnUpgrade(t *testing.T) {
 	}
 }
 
+func TestPersistentConfigHostGatewayIP(t *testing.T) {
+	dir := t.TempDir()
+	want := PersistentConfig{Name: "demo", Port: 6443, HostGatewayIP: "169.254.1.2"}
+	if err := SaveConfig(dir, want); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	got, err := LoadConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got.HostGatewayIP != want.HostGatewayIP {
+		t.Errorf("hostGatewayIP = %q, want %q", got.HostGatewayIP, want.HostGatewayIP)
+	}
+	if err := ValidateHostGatewayIP("169.254.1.2"); err != nil {
+		t.Errorf("ValidateHostGatewayIP rejected a valid IPv4 address: %v", err)
+	}
+	for _, invalid := range []string{"", "not-an-ip", "fd00::1"} {
+		if err := ValidateHostGatewayIP(invalid); err == nil {
+			t.Errorf("ValidateHostGatewayIP(%q) accepted an invalid value", invalid)
+		}
+	}
+}
+
 func TestPersistentConfigServiceCIDRRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	want := PersistentConfig{Name: "demo", Port: 6443, ServiceCIDR: "192.0.2.0/24"}

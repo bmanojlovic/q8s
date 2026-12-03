@@ -4,6 +4,10 @@ table inet q8s {
 		type nat hook prerouting priority dstnat - 1; policy accept;
 	}
 
+	chain output {
+		type nat hook output priority dstnat - 1; policy accept;
+	}
+
 	chain postrouting {
 		type nat hook postrouting priority srcnat - 1; policy accept;
 	}
