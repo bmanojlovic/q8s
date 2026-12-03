@@ -292,8 +292,15 @@ def test_patch_and_edit():
     check("env visible in API after patch",
           f"kubectl -n {NS} get pod patchpod -o jsonpath='{{.spec.containers[0].env[0].value}}'",
           expect="hello")
-    wait_container(f"{NS}_patchpod", "running", 30)
-    out, _ = run(f"podman inspect --format '{{{{range .Config.Env}}}}{{{{.}}}} {{{{end}}}}' {NS}_patchpod")
+    # The replacement runs in the background (as a Kubernetes rollout does),
+    # so wait for the new container rather than reading the old one.
+    out = ""
+    for _ in range(30):
+        wait_container(f"{NS}_patchpod", "running", 30)
+        out, _ = run(f"podman inspect --format '{{{{range .Config.Env}}}}{{{{.}}}} {{{{end}}}}' {NS}_patchpod")
+        if "MY_VAR=hello" in out:
+            break
+        time.sleep(1)
     if "MY_VAR=hello" in out:
         ok("env var propagated to pod container in podman")
     else:
