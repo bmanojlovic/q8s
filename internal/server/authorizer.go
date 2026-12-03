@@ -40,6 +40,13 @@ func (s *Server) authorize(u userInfo, a requestAttributes) (allowed bool, reaso
 		return true, "allowed by the system:basic-user role"
 	}
 
+	if isHostNetworkPermission(a) {
+		if s.hostNetworkPermitted(u, a.Namespace) {
+			return true, "allowed by the host network permission"
+		}
+		return false, "no matching rule"
+	}
+
 	if s.resourceAllowed(u, a) {
 		return true, "allowed by a bound role"
 	}
@@ -66,6 +73,19 @@ func isRBACWrite(a requestAttributes) bool {
 // escalation path that could grant it.
 func isSubjectAccessReview(a requestAttributes) bool {
 	return a.APIGroup == "authorization.k8s.io" && a.Resource == "subjectaccessreviews" && a.Subresource == ""
+}
+
+// isHostNetworkPermission reports whether a asks for the host network
+// permission, use hostnetworks.q8s.io. The permission is virtual: q8s serves
+// no hostnetworks endpoint, it only answers access reviews about it. Both
+// self-reviews and SubjectAccessReviews reach the same rule through
+// authorize, so kubectl auth can-i matches what rejectHostAccess enforces.
+func isHostNetworkPermission(a requestAttributes) bool {
+	return a.IsResourceRequest &&
+		a.Verb == hostNetworkVerb &&
+		a.APIGroup == hostNetworkAPIGroup &&
+		a.Resource == hostNetworkResource &&
+		a.Subresource == ""
 }
 
 // isBasicUserRequest reports whether a is a self-review every authenticated

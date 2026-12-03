@@ -81,10 +81,13 @@ well, because it reviews another user's access.
 ## Host access
 
 Host access is administrator-only, independent of the RBAC verbs a user
-holds. A non-administrator who creates, updates or patches a Pod, Deployment,
-Job, CronJob, PersistentVolumeClaim or Service that uses any of these fields
-gets 403 Forbidden, even when the change itself leaves the host-access field
-untouched.
+holds, with one exception: a workload whose only host access is
+`spec.hostNetwork: true` may be delegated to a non-administrator with the
+[host network permission](#the-host-network-permission). Everything else
+stays administrator-only. A non-administrator who creates, updates or
+patches a Pod, Deployment, Job, CronJob, PersistentVolumeClaim or Service
+that uses any of these fields gets 403 Forbidden, even when the change itself
+leaves the host-access field untouched.
 Scaling is not a host-access change: a non-administrator with `patch` or
 `update` on `deployments/scale` may scale a Deployment whose pod template has
 host access, including to zero, because only `spec.replicas` changes. Deletes
@@ -128,6 +131,80 @@ host access and stay available to ordinary users. The same check applies to
 server-side apply and to dry-run requests; it runs on the resulting object, so
 a patch that only changes an image still fails while the pod template keeps
 host access. Existing objects are not changed at startup or during reconcile.
+
+### The host network permission
+
+A workload whose only host access is `spec.hostNetwork: true` is allowed for
+a caller that holds the RBAC permission `use` on the virtual resource
+`hostnetworks` in API group `q8s.io` in the object's namespace. It mirrors
+the `use` verb of the removed PodSecurityPolicy: an administrator writes a
+ClusterRole and binds it to the operator's identity.
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: q8s-hostnetwork
+rules:
+  - apiGroups: ["q8s.io"]
+    resources: ["hostnetworks"]
+    verbs: ["use"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: demo-app-hostnetwork
+  namespace: demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: q8s-hostnetwork
+subjects:
+  - kind: ServiceAccount
+    name: demo-app
+    namespace: demo
+```
+
+A ClusterRoleBinding to the same ClusterRole grants the permission in every
+namespace. The `hostnetworks` resource is virtual: q8s serves no endpoint for
+it, and the permission is reported by the access reviews `kubectl auth can-i`
+uses:
+
+```sh
+kubectl auth can-i use hostnetworks.q8s.io -n demo --as system:serviceaccount:demo:demo-app
+```
+
+The permission is deliberately narrower than ordinary RBAC rule matching.
+Only rules from a ClusterRole count, whether the ClusterRole is bound by a
+RoleBinding in the namespace or by a ClusterRoleBinding. A rule in a Role
+never counts, even when the Role is bound in the namespace, and the group,
+resource and verb must be named explicitly: a `*` in `apiGroups`, `resources`
+or `verbs` does not grant the permission. This is the escalation safety net.
+Writes to `rbac.authorization.k8s.io` objects are administrator-only today, so
+a namespace administrator can neither write a ClusterRole nor a binding to
+one. Roles and RoleBindings are the objects a namespace administrator may be
+given write access to in the future; a Role rule or a wildcard must therefore
+never hand out host network access. Aggregation through `aggregationRule` is
+resolved like every other rule, so an aggregated ClusterRole rule counts only
+when it names the group and resource explicitly. The built-in `cluster-admin`
+role names the permission explicitly, so a user bound to it keeps full
+access; the namespace-scoped `admin`, `edit` and `view` roles do not grant it.
+
+The exception applies only when `spec.hostNetwork` is the sole host access
+reason. A workload that combines `hostNetwork` with `privileged`, `hostPID`,
+a hostPath volume or any other reason stays administrator-only with the
+usual 403. The check runs on create, update, patch and server-side apply, so
+a user without the permission cannot add `hostNetwork: true` to an existing
+workload either. Without the permission the 403 names it:
+
+```text
+Pod "demo-app" uses host access (spec.hostNetwork), which needs an administrator or the permission "use hostnetworks.q8s.io" in namespace "demo"
+```
+
+A hostNetwork workload still joins the host's network namespace: it can bind
+host ports, see host traffic and reach host services. Grant the permission
+only to the ServiceAccount that needs it, for example an add-on that needs the
+real host network for mDNS.
 
 An API path with an empty, `.` or `..` segment, or an encoded `/` or `.`, is
 refused with 400 before authorization. A write whose object names a different
@@ -187,7 +264,9 @@ synthetic: they are served by get and list, carry the
 rules follow the Kubernetes defaults for the resources q8s serves. `view` can
 read workloads, logs, services, ConfigMaps, nodes and metrics but not Secrets;
 `edit` adds writes to workloads (including `deployments/scale`) plus full read of Secrets; `admin` adds read
-of Roles and RoleBindings in a namespace; `cluster-admin` is the wildcard.
+of Roles and RoleBindings in a namespace; `cluster-admin` is the wildcard,
+plus the explicit `use hostnetworks.q8s.io` rule that the
+[host network permission](#the-host-network-permission) requires.
 
 ## User kubeconfigs
 

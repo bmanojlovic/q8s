@@ -381,8 +381,11 @@ A Pod or pod template accepts these volume sources: `persistentVolumeClaim`,
 `nfs`, `projected`, `downwardAPI` or `csi` is rejected with 422.
 
 A `hostPath` volume is administrator-only host access, like a privileged
-container or `hostNetwork`: a non-administrator who creates, updates or
-patches a Pod, Deployment, Job or CronJob with one gets 403 Forbidden. It is
+container or `hostPID`: a non-administrator who creates, updates or
+patches a Pod, Deployment, Job or CronJob with one gets 403 Forbidden.
+`hostNetwork` is the one host access field an administrator can delegate to
+a non-administrator with the
+[host network permission](rbac.md#the-host-network-permission). It is
 rendered as a plain host bind mount, `Volume=<path>:<mountPath>`, plus `:ro`
 when the volume mount is read-only. q8s never adds an SELinux relabel option
 (`z` or `Z`) to a `hostPath` volume, because relabelling `/` or a system

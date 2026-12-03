@@ -47,6 +47,10 @@ func aggregationRule(label string) *rbacv1.AggregationRule {
 func clusterAdminClusterRole() *rbacv1.ClusterRole {
 	return newBuiltinClusterRole("cluster-admin", []rbacv1.PolicyRule{
 		{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}},
+		// The host network permission ignores wildcards, so cluster-admin
+		// names it explicitly to keep its full access. Only an administrator
+		// can bind this ClusterRole.
+		{APIGroups: []string{hostNetworkAPIGroup}, Resources: []string{hostNetworkResource}, Verbs: []string{hostNetworkVerb}},
 		{NonResourceURLs: []string{"*"}, Verbs: []string{"*"}},
 	})
 }

@@ -1053,7 +1053,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Pod", pod.Name, quadlet.HostAccessReasons(pod.Spec, pod.Annotations)) {
+		if s.rejectHostAccess(w, r, "Pod", ns, pod.Name, quadlet.HostAccessReasons(pod.Spec, pod.Annotations)) {
 			return
 		}
 		// Fail fast with a proper 400 instead of storing the pod and only
@@ -1190,7 +1190,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Pod", patched.Name, quadlet.HostAccessReasons(patched.Spec, patched.Annotations)) {
+		if s.rejectHostAccess(w, r, "Pod", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec, patched.Annotations)) {
 			return
 		}
 		// Same fail-fast dry-run as create: a patch whose merged spec can't
@@ -1597,7 +1597,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Service", svc.Name, serviceHostAccessReasons(&svc)) {
+		if s.rejectHostAccess(w, r, "Service", ns, svc.Name, serviceHostAccessReasons(&svc)) {
 			return
 		}
 		unlock := s.lockObject("Service", ns, svc.Name)
@@ -1661,7 +1661,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Service", updated.Name, serviceHostAccessReasons(&updated)) {
+		if s.rejectHostAccess(w, r, "Service", ns, updated.Name, serviceHostAccessReasons(&updated)) {
 			return
 		}
 		if dry {
@@ -1724,7 +1724,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Service", patched.Name, serviceHostAccessReasons(&patched)) {
+		if s.rejectHostAccess(w, r, "Service", ns, patched.Name, serviceHostAccessReasons(&patched)) {
 			return
 		}
 		if dry {
@@ -1879,7 +1879,7 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "PersistentVolumeClaim", pvc.Name, pvcHostAccessReasons(&pvc)) {
+		if s.rejectHostAccess(w, r, "PersistentVolumeClaim", ns, pvc.Name, pvcHostAccessReasons(&pvc)) {
 			return
 		}
 		unlock := s.lockObject("PersistentVolumeClaim", ns, pvc.Name)
@@ -1945,7 +1945,7 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "PersistentVolumeClaim", patched.Name, pvcHostAccessReasons(&patched)) {
+		if s.rejectHostAccess(w, r, "PersistentVolumeClaim", ns, patched.Name, pvcHostAccessReasons(&patched)) {
 			return
 		}
 		if preparePVCUpdate(pvc, &patched) {
@@ -1996,7 +1996,7 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "PersistentVolumeClaim", pvc.Name, pvcHostAccessReasons(&pvc)) {
+		if s.rejectHostAccess(w, r, "PersistentVolumeClaim", ns, pvc.Name, pvcHostAccessReasons(&pvc)) {
 			return
 		}
 		if preparePVCUpdate(existing, &pvc) {
@@ -2865,7 +2865,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Deployment", dep.Name, quadlet.HostAccessReasons(dep.Spec.Template.Spec, dep.Spec.Template.Annotations)) {
+		if s.rejectHostAccess(w, r, "Deployment", ns, dep.Name, quadlet.HostAccessReasons(dep.Spec.Template.Spec, dep.Spec.Template.Annotations)) {
 			return
 		}
 		unlock := s.lockObject("Deployment", ns, dep.Name)
@@ -2919,7 +2919,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Deployment", dep.Name, quadlet.HostAccessReasons(dep.Spec.Template.Spec, dep.Spec.Template.Annotations)) {
+		if s.rejectHostAccess(w, r, "Deployment", ns, dep.Name, quadlet.HostAccessReasons(dep.Spec.Template.Spec, dep.Spec.Template.Annotations)) {
 			return
 		}
 		existing, err := s.config.Store.GetDeployment(ns, name)
@@ -3008,7 +3008,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Deployment", patched.Name, quadlet.HostAccessReasons(patched.Spec.Template.Spec, patched.Spec.Template.Annotations)) {
+		if s.rejectHostAccess(w, r, "Deployment", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec.Template.Spec, patched.Spec.Template.Annotations)) {
 			return
 		}
 		updated, err := s.config.Store.UpdateDeployment(&patched)
@@ -3562,7 +3562,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Job", job.Name, quadlet.HostAccessReasons(job.Spec.Template.Spec, job.Spec.Template.Annotations)) {
+		if s.rejectHostAccess(w, r, "Job", ns, job.Name, quadlet.HostAccessReasons(job.Spec.Template.Spec, job.Spec.Template.Annotations)) {
 			return
 		}
 		ensureJobPodIdentity(&job)
@@ -3620,7 +3620,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Job", job.Name, quadlet.HostAccessReasons(job.Spec.Template.Spec, job.Spec.Template.Annotations)) {
+		if s.rejectHostAccess(w, r, "Job", ns, job.Name, quadlet.HostAccessReasons(job.Spec.Template.Spec, job.Spec.Template.Annotations)) {
 			return
 		}
 		existing, err := s.config.Store.GetJob(ns, name)
@@ -3719,7 +3719,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Job", patched.Name, quadlet.HostAccessReasons(patched.Spec.Template.Spec, patched.Spec.Template.Annotations)) {
+		if s.rejectHostAccess(w, r, "Job", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec.Template.Spec, patched.Spec.Template.Annotations)) {
 			return
 		}
 		ensureJobPodIdentity(&patched)
@@ -3850,7 +3850,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "CronJob", cj.Name, quadlet.HostAccessReasons(cj.Spec.JobTemplate.Spec.Template.Spec, cj.Spec.JobTemplate.Spec.Template.Annotations)) {
+		if s.rejectHostAccess(w, r, "CronJob", ns, cj.Name, quadlet.HostAccessReasons(cj.Spec.JobTemplate.Spec.Template.Spec, cj.Spec.JobTemplate.Spec.Template.Annotations)) {
 			return
 		}
 		unlock := s.lockObject("CronJob", ns, cj.Name)
@@ -3903,7 +3903,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "CronJob", cj.Name, quadlet.HostAccessReasons(cj.Spec.JobTemplate.Spec.Template.Spec, cj.Spec.JobTemplate.Spec.Template.Annotations)) {
+		if s.rejectHostAccess(w, r, "CronJob", ns, cj.Name, quadlet.HostAccessReasons(cj.Spec.JobTemplate.Spec.Template.Spec, cj.Spec.JobTemplate.Spec.Template.Annotations)) {
 			return
 		}
 		existing, err := s.config.Store.GetCronJob(ns, name)
@@ -3993,7 +3993,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "CronJob", patched.Name, quadlet.HostAccessReasons(patched.Spec.JobTemplate.Spec.Template.Spec, patched.Spec.JobTemplate.Spec.Template.Annotations)) {
+		if s.rejectHostAccess(w, r, "CronJob", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec.JobTemplate.Spec.Template.Spec, patched.Spec.JobTemplate.Spec.Template.Annotations)) {
 			return
 		}
 		updated, err := s.config.Store.UpdateCronJob(&patched)

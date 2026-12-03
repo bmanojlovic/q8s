@@ -88,7 +88,7 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Middleware", mw.Name, forwardAuthHostAccessReasons(&mw)) {
+		if s.rejectHostAccess(w, r, "Middleware", ns, mw.Name, forwardAuthHostAccessReasons(&mw)) {
 			return
 		}
 		created, err := s.config.Store.CreateMiddleware(&mw)
@@ -120,7 +120,7 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Middleware", mw.Name, forwardAuthHostAccessReasons(&mw)) {
+		if s.rejectHostAccess(w, r, "Middleware", ns, mw.Name, forwardAuthHostAccessReasons(&mw)) {
 			return
 		}
 		updated, err := s.config.Store.UpdateMiddleware(&mw)
@@ -151,7 +151,7 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Middleware", mw.Name, forwardAuthHostAccessReasons(mw)) {
+		if s.rejectHostAccess(w, r, "Middleware", ns, mw.Name, forwardAuthHostAccessReasons(mw)) {
 			return
 		}
 		updated, err := s.config.Store.UpdateMiddleware(mw)

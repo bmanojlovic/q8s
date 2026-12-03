@@ -285,7 +285,10 @@ rootful user namespace. So do namespaced sysctls outside the Kubernetes safe
 set (`net.*`, `kernel.shm*`, `kernel.msg*`, `kernel.sem`, `fs.mqueue.*`). They
 are rendered as podman flags and are available to administrators only: a
 non-administrator creating or patching such a Pod, Deployment, Job or CronJob
-gets 403 Forbidden, even when the change itself does not touch the field. See
+gets 403 Forbidden, even when the change itself does not touch the field. A
+workload whose only host access is `hostNetwork: true` is the exception: an
+administrator can delegate it with the
+[host network permission](rbac.md#the-host-network-permission). See
 [Host access](rbac.md#host-access).
 
 The safe sysctls (`kernel.shm_rmid_forced`, `net.ipv4.ip_local_port_range`,

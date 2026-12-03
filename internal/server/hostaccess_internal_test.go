@@ -314,7 +314,11 @@ func TestNonAdminCannotCreateHostAccessObjects(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "denied-" + strings.ReplaceAll(strings.ToLower(tc.name), " ", "-")
 			resp := doAs(t, alice, http.MethodPost, env.URL(tc.path), tc.body(name))
-			requireHostAccessForbidden(t, resp, name, tc.wantReason)
+			if tc.wantReason == "spec.hostNetwork" {
+				requireHostNetworkForbidden(t, resp, name, "team")
+			} else {
+				requireHostAccessForbidden(t, resp, name, tc.wantReason)
+			}
 			if tc.exists(env.st, name) {
 				t.Fatalf("%s was stored after a forbidden create", name)
 			}
@@ -465,6 +469,33 @@ func requireHostAccessForbidden(t *testing.T, resp *http.Response, name, wantRea
 	}
 	if !strings.HasSuffix(message, "which only an administrator may configure") {
 		t.Fatalf("message = %q, want administrator-only suffix", message)
+	}
+}
+
+// requireHostNetworkForbidden checks the 403 for a hostNetwork-only object
+// submitted without the host network permission: it must name the permission
+// and the namespace where it is missing.
+func requireHostNetworkForbidden(t *testing.T, resp *http.Response, name, namespace string) {
+	t.Helper()
+	if resp.StatusCode != http.StatusForbidden {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		t.Fatalf("status = %d, want 403: %s", resp.StatusCode, body)
+	}
+	body := statusBody(t, resp)
+	if body["reason"] != "Forbidden" {
+		t.Fatalf("reason = %v, want Forbidden", body["reason"])
+	}
+	message, _ := body["message"].(string)
+	if !strings.Contains(message, "uses host access (spec.hostNetwork)") {
+		t.Fatalf("message = %q, want hostNetwork host access refusal", message)
+	}
+	if !strings.Contains(message, `"`+name+`"`) {
+		t.Fatalf("message = %q, want object name %q", message, name)
+	}
+	wantSuffix := `which needs an administrator or the permission "use hostnetworks.q8s.io" in namespace "` + namespace + `"`
+	if !strings.HasSuffix(message, wantSuffix) {
+		t.Fatalf("message = %q, want suffix %q", message, wantSuffix)
 	}
 }
 
