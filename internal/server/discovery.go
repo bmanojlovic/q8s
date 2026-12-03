@@ -141,6 +141,16 @@ func (s *Server) handleAPIsRoot(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 			{
+				Name: hostNetworkAPIGroup,
+				Versions: []metav1.GroupVersionForDiscovery{
+					{GroupVersion: hostNetworkAPIGroup + "/v1", Version: "v1"},
+				},
+				PreferredVersion: metav1.GroupVersionForDiscovery{
+					GroupVersion: hostNetworkAPIGroup + "/v1",
+					Version:      "v1",
+				},
+			},
+			{
 				Name: "rbac.authorization.k8s.io",
 				Versions: []metav1.GroupVersionForDiscovery{
 					{GroupVersion: "rbac.authorization.k8s.io/v1", Version: "v1"},
@@ -768,4 +778,34 @@ func DiscoveryResources() []schema.GroupVersionResource {
 		{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterrolebindings"},
 		{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"},
 	}
+}
+
+// handleQ8sRoot and handleQ8sV1 publish the q8s.io group. Its only resource,
+// hostnetworks, is virtual: it has no endpoints and only the verb "use", the
+// host network permission (see hostNetworkPermitted). Listing it lets kubectl
+// resolve hostnetworks.q8s.io, so kubectl create clusterrole --resource and
+// kubectl auth can-i send the group instead of an unknown resource name.
+func (s *Server) handleQ8sRoot(w http.ResponseWriter, r *http.Request) {
+	data, _ := json.Marshal(metav1.APIGroup{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "APIGroup"},
+		Name:     hostNetworkAPIGroup,
+		Versions: []metav1.GroupVersionForDiscovery{
+			{GroupVersion: hostNetworkAPIGroup + "/v1", Version: "v1"},
+		},
+		PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: hostNetworkAPIGroup + "/v1", Version: "v1"},
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(data)
+}
+
+func (s *Server) handleQ8sV1(w http.ResponseWriter, r *http.Request) {
+	data, _ := json.Marshal(metav1.APIResourceList{
+		TypeMeta:     metav1.TypeMeta{APIVersion: "v1", Kind: "APIResourceList"},
+		GroupVersion: hostNetworkAPIGroup + "/v1",
+		APIResources: []metav1.APIResource{
+			{Name: hostNetworkResource, SingularName: "hostnetwork", Namespaced: true, Kind: "HostNetwork", Verbs: metav1.Verbs{hostNetworkVerb}},
+		},
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(data)
 }

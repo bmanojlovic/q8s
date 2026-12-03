@@ -401,6 +401,8 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/apis/batch/v1", s.handleBatchV1)
 	s.mux.HandleFunc("/apis/networking.k8s.io", s.handleNetworkingRoot)
 	s.mux.HandleFunc("/apis/networking.k8s.io/v1", s.handleNetworkingV1)
+	s.mux.HandleFunc("/apis/q8s.io", s.handleQ8sRoot)
+	s.mux.HandleFunc("/apis/q8s.io/v1", s.handleQ8sV1)
 	s.mux.HandleFunc("/apis/traefik.io", s.handleTraefikRoot)
 	s.mux.HandleFunc("/apis/traefik.io/v1alpha1", s.handleTraefikV1Alpha1)
 	s.mux.HandleFunc("/apis/rbac.authorization.k8s.io", s.handleRBACRoot)

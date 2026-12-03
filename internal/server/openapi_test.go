@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -83,8 +84,9 @@ func discoveredGVKs(t *testing.T, baseURL string) []discoveredGVK {
 		assertStatus(t, resp, http.StatusOK)
 		var list struct {
 			APIResources []struct {
-				Name string `json:"name"`
-				Kind string `json:"kind"`
+				Name  string   `json:"name"`
+				Kind  string   `json:"kind"`
+				Verbs []string `json:"verbs"`
 			} `json:"resources"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
@@ -103,6 +105,11 @@ func discoveredGVKs(t *testing.T, baseURL string) []discoveredGVK {
 						result = append(result, gvk)
 					}
 				}
+				continue
+			}
+			if !slices.Contains(resource.Verbs, "get") {
+				// A virtual resource such as hostnetworks.q8s.io (verb "use"
+				// only) has no object, so there is no schema to publish.
 				continue
 			}
 			gvk := discoveredGVK{Group: group, Version: version, Kind: resource.Kind}

@@ -144,6 +144,13 @@ func podStatus(p *corev1.Pod) string {
 	if reason, _, ok := configWaitFromPod(p); ok {
 		return reason
 	}
+	// A pod that cannot be placed (a missing claim, an unavailable device)
+	// shows Pending in kubectl: it has no container to report yet.
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse {
+			return "Pending"
+		}
+	}
 	// Init containers have their own STATUS prefix, as in kubectl. Once all of
 	// them finished (Initialized), the pod status falls through to the app
 	// containers below.
