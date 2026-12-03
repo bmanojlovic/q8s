@@ -119,6 +119,65 @@ One table owned by q8s, replaced atomically on every apply (`nft -f -` with
   without waiting for the sync loop.
 - One applier at a time (mutex); applies are idempotent.
 
+## hostNetwork pods (v0.18)
+
+A hostNetwork pod runs in the host network namespace, not on a namespace
+network. Two directions have to work, as in Kubernetes:
+
+| direction | rootful | rootless |
+|---|---|---|
+| pod -> hostNetwork backend | the Service chain DNATs to the node address and the container port; the bridge is in the host netns, so the packet reaches the host | the Service chain DNATs to the address podman maps to the host (`host.containers.internal`, default `169.254.1.2`, config `hostGatewayIP`); pasta forwards it to the host |
+| hostNetwork pod -> Service | an `output` nat chain with the same vmap DNATs host-originated traffic | the host netns cannot reach the rootless netns; q8s proxies (below) |
+
+Verified by prototype on a rootless host (2026-12-03): DNAT from a pod to
+`169.254.1.2:<port>` reaches a host listener (with and without masquerade);
+a listening socket created in the host netns and handed over a unix socket
+(SCM_RIGHTS) to a helper started with `podman unshare --rootless-netns`
+accepts host connections and dials pods in the rootless netns. Inherited fds
+do not survive `podman unshare`; SCM_RIGHTS does.
+
+### Endpoints
+
+A ready hostNetwork pod selected by a Service is a backend at
+`<node address>:<targetPort>` (rootful: the node InternalIP; rootless: the
+host-mapped address). Named target ports resolve from the pod's container
+ports as for other pods.
+
+### Names and addresses for hostNetwork pods
+
+- `dnsPolicy: ClusterFirstWithHostNet` (as in Kubernetes; other policies
+  keep the host's resolution only): the pod gets `AddHost=` entries for every Service with a
+  ClusterIP in its namespace (`svc`, `svc.ns`, `svc.ns.svc`,
+  `svc.ns.svc.cluster.local`). A Service added, removed or re-addressed
+  re-renders the hostNetwork pods of that namespace (a restart; documented).
+- rootful: the entries point at the ClusterIP; the `output` chain DNATs.
+- rootless: each Service gets a host loopback address derived from its
+  ClusterIP: `172.30.A.B` -> `127.53.A.B` (the service CIDR must be a /16 or
+  longer for this mapping; q8s refuses a shorter one when a hostNetwork pod
+  needs it). The entries point at the loopback address.
+
+### Rootless Service proxy
+
+- q8s (in the host netns) listens on `127.53.A.B:<port>` for every TCP port
+  of every Service in a namespace that has a hostNetwork pod, and hands the
+  listening sockets to one helper process, `q8s svc-proxy`, started with
+  `podman unshare --rootless-netns` and connected back over a unix socket in
+  q8s's runtime directory (SCM_RIGHTS, one message per listener with the
+  Service key and `ClusterIP:port`).
+- The helper accepts and dials `ClusterIP:port` inside the rootless netns,
+  where the `output` chain DNATs it like any other Service traffic, then
+  copies both directions. One helper for all Services; q8s restarts it when
+  it exits or the rootless netns is recreated, and sends added and removed
+  listeners while it runs.
+- TCP only in this step; UDP Services are not reachable from hostNetwork
+  pods rootless (documented).
+- Ports below 1024: binding in the host netns follows the host's
+  `net.ipv4.ip_unprivileged_port_start`, exactly as for a rootless
+  Kubernetes (usernetes, rootless k3s). q8s adds no rule of its own: a
+  failed bind is logged and reported as a Warning event on the Service, and
+  `q8s doctor` warns when a hostNetwork pod needs such a port. Rootful
+  binds as root and has no such limit.
+
 ## Not in this step
 
 Cross-namespace Service access (namespace networks are isolated by
