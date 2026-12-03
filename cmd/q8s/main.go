@@ -32,7 +32,9 @@ import (
 	"q8s/internal/podman"
 	"q8s/internal/quadlet"
 	"q8s/internal/server"
+	"q8s/internal/servicecidr"
 	"q8s/internal/store"
+	"q8s/internal/svcnet"
 	"q8s/internal/systemd"
 	"q8s/pkg/install"
 )
@@ -155,6 +157,7 @@ func cmdInstall() {
 	var extraDNS []string
 	var serverURL string
 	var name string
+	var serviceCIDR string
 	regenCerts := false
 
 	args := os.Args[2:]
@@ -201,6 +204,17 @@ func cmdInstall() {
 				os.Exit(1)
 			}
 			serverURL = args[i]
+		case "--service-cidr":
+			i++
+			if i >= len(args) {
+				fmt.Fprintln(os.Stderr, "--service-cidr requires a value")
+				os.Exit(1)
+			}
+			if _, err := servicecidr.Parse(args[i]); err != nil {
+				fmt.Fprintf(os.Stderr, "invalid --service-cidr %q: %v\n", args[i], err)
+				os.Exit(1)
+			}
+			serviceCIDR = args[i]
 		case "--regenerate-certs":
 			regenCerts = true
 		default:
@@ -217,6 +231,7 @@ func cmdInstall() {
 		ServerURL:       serverURL,
 		ExtraSANIPs:     extraIPs,
 		ExtraSANDNS:     extraDNS,
+		ServiceCIDR:     serviceCIDR,
 		RegenerateCerts: regenCerts,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
@@ -309,11 +324,12 @@ func cmdDoctor() {
 		Command: func(name string, args ...string) ([]byte, error) {
 			return exec.Command(name, args...).Output()
 		},
-		FSType:   realFSType,
-		Writable: func(path string) bool { return unix.Access(path, unix.W_OK) == nil },
-		DiskFree: server.DiskFree,
-		Linger:   install.LingerEnabled,
-		Now:      time.Now(),
+		FSType:        realFSType,
+		Writable:      func(path string) bool { return unix.Access(path, unix.W_OK) == nil },
+		DiskFree:      server.DiskFree,
+		Linger:        install.LingerEnabled,
+		NetworkSubnet: podman.NetworkSubnet,
+		Now:           time.Now(),
 		Dirs: hostcheck.Dirs{
 			Data:    d.dataDir,
 			Quadlet: d.quadletDir,
@@ -520,6 +536,29 @@ func cmdServe() {
 		fmt.Fprintf(os.Stderr, "failed to load store: %v\n", err)
 		os.Exit(1)
 	}
+	persistent, err := install.LoadConfig(d.dataDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to read %s: %v\n", install.ConfigPath(d.dataDir), err)
+		os.Exit(1)
+	}
+	serviceCIDR := persistent.ServiceCIDR
+	if serviceCIDR == "" {
+		serviceCIDR = servicecidr.Default
+	}
+	if err := st.SetServiceCIDR(serviceCIDR); err != nil {
+		fmt.Fprintf(os.Stderr, "refusing to start: %v\n", err)
+		os.Exit(1)
+	}
+	if err := checkServiceCIDROverlap(st, serviceCIDR); err != nil {
+		fmt.Fprintf(os.Stderr, "refusing to start: %v\n", err)
+		fmt.Fprintf(os.Stderr, "set serviceCIDR in %s to an IPv4 range outside every podman subnet pool and namespace network\n", install.ConfigPath(d.dataDir))
+		os.Exit(1)
+	}
+	if migrated, err := st.MigrateServiceClusterIPs(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: ClusterIP migration incomplete: %v\n", err)
+	} else if migrated > 0 {
+		fmt.Printf("allocated ClusterIPs for %d existing Service(s)\n", migrated)
+	}
 	crStore, err := crstore.Open(filepath.Join(d.dataDir, "crs"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to load custom resource store: %v\n", err)
@@ -563,6 +602,12 @@ func cmdServe() {
 		Manager:     mgr,
 		CronRuns:    journal,
 		Port:        resolvePort(d),
+		ServiceNet: svcnet.NewApplier(svcnet.ApplierConfig{
+			Rootless: mode == systemd.ModeRootless,
+			Logf: func(format string, args ...interface{}) {
+				fmt.Printf(format+"\n", args...)
+			},
+		}),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to create server: %v\n", err)
@@ -658,6 +703,11 @@ func cmdServe() {
 	} else {
 		reconcilePodmanPods(st, nil)
 	}
+	// The namespace networks and pod statuses (including status.podIP) exist
+	// now, so the first Service data-plane pass can run before READY.
+	svcNetCtx, stopSvcNet := context.WithTimeout(context.Background(), 30*time.Second)
+	srv.ApplyServiceNetwork(svcNetCtx)
+	stopSvcNet()
 	if namesMigrationPending {
 		// ReconcileQuadlets starts only units whose file was missing. A
 		// crash after writing the new files but before starting their units
@@ -672,7 +722,7 @@ func cmdServe() {
 	if mgr != nil {
 		syncCtx, stopSync := context.WithCancel(context.Background())
 		defer stopSync()
-		go syncLoop(syncCtx, st, mgr, journal.RunsForJob, mode, d.quadletDir, srv.RegenerateIngressConfigs, srv.StartPodsWaitingForClaims, srv.FinishTerminatingPVCs, srv.CollectGarbage)
+		go syncLoop(syncCtx, st, mgr, journal.RunsForJob, mode, d.quadletDir, srv.RegenerateIngressConfigs, srv.StartPodsWaitingForClaims, srv.FinishTerminatingPVCs, srv.SyncServiceNetwork, srv.CollectGarbage)
 	}
 
 	daemon.SdNotify(false, daemon.SdNotifyReady)
@@ -690,6 +740,30 @@ func cmdServe() {
 	st.Close()
 	daemon.SdNotify(false, daemon.SdNotifyStopping)
 	fmt.Println("q8s API server stopped")
+}
+
+// checkServiceCIDROverlap refuses a Service CIDR that collides with a podman
+// subnet pool or with the subnet of an existing q8s namespace network. A
+// namespace network that does not exist yet cannot overlap, so a failed
+// inspect is ignored.
+func checkServiceCIDROverlap(st *store.Store, cidr string) error {
+	names, err := podman.ManagedNetworks()
+	if err != nil {
+		// Fall back to the stored namespaces when podman cannot list its
+		// networks. A network that does not exist cannot overlap.
+		for _, ns := range st.Namespaces() {
+			names = append(names, "q8s-"+ns.Name)
+		}
+	}
+	networks := make(map[string]string)
+	for _, name := range names {
+		subnet, err := podman.NetworkSubnet(name)
+		if err != nil {
+			continue
+		}
+		networks[name] = subnet
+	}
+	return servicecidr.Check(cidr, podman.DefaultSubnetPools(), networks)
 }
 
 func ensureNamespaceNetworks(quadletDir string, mgr *systemd.Manager, st *store.Store) {
@@ -943,7 +1017,68 @@ func reconcilePodmanPods(st *store.Store, mgr unitManager) map[string][]podman.C
 			fmt.Printf("pruned deployment pod: %s/%s (container gone)\n", pod.Namespace, pod.Name)
 		}
 	}
+	updatePodNetworkIPs(st, byPod)
 	return byPod
+}
+
+// updatePodNetworkIPs records status.podIP for every stored pod from the live
+// Podman containers. The address is taken from network q8s-<ns>, so a pod
+// attached to several namespace networks keeps the address the Service data
+// plane DNATs to. Podman's ps listing has no address, so one inspect call
+// covers all listed containers; a Podman pod falls back to its infra
+// container, which is the only member that reliably reports NetworkSettings.
+func updatePodNetworkIPs(st *store.Store, byPod map[string][]podman.ContainerInfo) {
+	ids := make([]string, 0, len(byPod))
+	for _, infos := range byPod {
+		for _, info := range infos {
+			ids = append(ids, info.ID)
+		}
+	}
+	ips, err := podman.ContainerNetworkIPs(ids)
+	if err != nil {
+		fmt.Printf("pod IPs: %v\n", err)
+		return
+	}
+	type podBase struct {
+		key  string
+		base string
+	}
+	var bases []podBase
+	for _, pod := range st.AllPods() {
+		if pod.Spec.HostNetwork {
+			continue
+		}
+		network := "q8s-" + pod.Namespace
+		ip := ""
+		for _, info := range byPod[pod.Namespace+"/"+pod.Name] {
+			if candidate := ips[info.ID][network]; candidate != "" {
+				ip = candidate
+				break
+			}
+		}
+		if ip == "" && quadlet.IsPodShape(&pod.Spec) {
+			key := pod.Namespace + "/" + pod.Name
+			bases = append(bases, podBase{key: key, base: names.Host(names.KindPod, pod.Namespace, pod.Name)})
+		}
+		if ip != "" {
+			st.UpdatePodIP(pod.Namespace, pod.Name, ip)
+		}
+	}
+	for _, entry := range bases {
+		// One pod at a time: a stored pod shape whose Podman pod has not been
+		// created yet must not hide the addresses of the others.
+		podIPs, err := podman.PodNetworkIPs([]string{entry.base})
+		if err != nil {
+			continue
+		}
+		parts := strings.SplitN(entry.key, "/", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		if ip := podIPs[entry.base]["q8s-"+parts[0]]; ip != "" {
+			st.UpdatePodIP(parts[0], parts[1], ip)
+		}
+	}
 }
 
 // isValidObjectName matches the RFC-1123 label rule the API boundary
@@ -1327,7 +1462,7 @@ func syncUnitMatcher(quadletDir string, ids *atomic.Pointer[map[string]struct{}]
 // Unit changes arrive over a dedicated D-Bus connection to systemd: no child
 // process is started and the journal is never read, so a host with a large
 // journal costs q8s nothing extra.
-func syncLoop(ctx context.Context, st *store.Store, mgr unitManager, jobRuns jobRunsFunc, mode systemd.Mode, quadletDir string, backendsChanged func(ns string), startPodsWaitingForClaims, finishTerminatingPVCs func(), garbageCollectors ...func(context.Context)) {
+func syncLoop(ctx context.Context, st *store.Store, mgr unitManager, jobRuns jobRunsFunc, mode systemd.Mode, quadletDir string, backendsChanged func(ns string), startPodsWaitingForClaims, finishTerminatingPVCs, syncServiceNetwork func(), garbageCollectors ...func(context.Context)) {
 	var collectGarbage func(context.Context)
 	if len(garbageCollectors) > 0 {
 		collectGarbage = garbageCollectors[0]
@@ -1370,6 +1505,11 @@ func syncLoop(ctx context.Context, st *store.Store, mgr unitManager, jobRuns job
 		watchedHealth.Store(&ids)
 		for _, ns := range changedNamespaces(before, servablePods(after)) {
 			backendsChanged(ns)
+		}
+		if syncServiceNetwork != nil {
+			// Cheap: the applier compares the rendered ruleset and the
+			// aardvark files, so an unchanged pass runs no nft transaction.
+			syncServiceNetwork()
 		}
 	}
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/uuid"
 
 	"q8s/internal/quadlet"
+	"q8s/internal/servicecidr"
 	"q8s/internal/traefik"
 )
 
@@ -96,6 +98,11 @@ type Store struct {
 	clusterRoles        map[string]*rbacv1.ClusterRole
 	clusterRoleBindings map[string]*rbacv1.ClusterRoleBinding
 	resourceVer         int
+
+	// serviceCIDR is the IPv4 range ClusterIPs are allocated from. serviceNet
+	// is its parsed form and is derived lazily under mu.
+	serviceCIDR string
+	serviceNet  *net.IPNet
 
 	// runStarts remembers, in memory only, when each container's current
 	// run started (ns/pod/container). By the time a restart is recorded the
@@ -231,6 +238,7 @@ func newEmpty() *Store {
 		roleBindings:        make(map[types.NamespacedName]*rbacv1.RoleBinding),
 		clusterRoles:        make(map[string]*rbacv1.ClusterRole),
 		clusterRoleBindings: make(map[string]*rbacv1.ClusterRoleBinding),
+		serviceCIDR:         servicecidr.Default,
 		notifyCh:            make(chan struct{}),
 	}
 }
@@ -271,10 +279,66 @@ func (s *Store) DataDir() string {
 	return filepath.Dir(s.dataFile)
 }
 
+// SetServiceCIDR selects the IPv4 range ClusterIPs are allocated from. It must
+// be called before Services are created or migrated. An invalid or IPv6 range
+// is an error, so `q8s serve` can refuse to start.
+func (s *Store) SetServiceCIDR(cidr string) error {
+	network, err := servicecidr.Parse(cidr)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.serviceCIDR = cidr
+	s.serviceNet = network
+	return nil
+}
+
+// ServiceCIDR returns the configured ClusterIP range.
+func (s *Store) ServiceCIDR() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.serviceCIDR == "" {
+		return servicecidr.Default
+	}
+	return s.serviceCIDR
+}
+
 // ErrPersist marks a store mutation that could not be written to disk. The
 // in-memory state has already been rolled back to the last persisted state
 // when it is returned.
 var ErrPersist = errors.New("store: could not persist change")
+
+// ErrInvalidClusterIP marks a Service create or update refused because its
+// ClusterIP is out of range, already allocated or changed. The HTTP layer maps
+// it to 422 Invalid, as Kubernetes does.
+var ErrInvalidClusterIP = errors.New("store: invalid clusterIP")
+
+type invalidClusterIPError struct {
+	message string
+}
+
+func (e *invalidClusterIPError) Error() string { return e.message }
+
+func (e *invalidClusterIPError) Is(target error) bool {
+	return target == ErrInvalidClusterIP
+}
+
+func invalidClusterIP(format string, args ...interface{}) error {
+	return &invalidClusterIPError{message: fmt.Sprintf(format, args...)}
+}
+
+// ClusterIP annotations q8s keeps on a Service to remember how the address was
+// chosen. They are visible through the API and survive a restart.
+const (
+	// AnnotationClusterIPMigrated marks a Service whose ClusterIP was assigned
+	// by the v0.17 migration of a headless Service that older q8s versions
+	// stored with clusterIP: None.
+	AnnotationClusterIPMigrated = "q8s.io/cluster-ip-migrated"
+	// AnnotationClusterIPRequestedNone marks a Service whose user asked for
+	// clusterIP: None. It is never migrated.
+	AnnotationClusterIPRequestedNone = "q8s.io/cluster-ip-requested-none"
+)
 
 // ErrGeneratedNameConflict marks a create or update refused because one of
 // the Podman or systemd names the object would generate is already generated
@@ -1751,6 +1815,29 @@ func (s *Store) UpdatePodPhaseState(ns, name string, phase corev1.PodPhase, obs 
 	}
 }
 
+// UpdatePodIP records the pod's IPv4 address on its namespace network. It is
+// called by the sync loop from the Podman observation; an empty address is
+// ignored so a transient inspect failure does not erase a known address. The
+// resourceVersion advances only when the stored address changes.
+func (s *Store) UpdatePodIP(ns, name, ip string) {
+	if ip == "" {
+		return
+	}
+	_ = s.mutate(func() (bool, error) {
+		pod, ok := s.pods[types.NamespacedName{Namespace: ns, Name: name}]
+		if !ok {
+			return false, nil
+		}
+		if pod.Status.PodIP == ip && len(pod.Status.PodIPs) == 1 && pod.Status.PodIPs[0].IP == ip {
+			return false, nil
+		}
+		pod.Status.PodIP = ip
+		pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
+		pod.ResourceVersion = s.incRV()
+		return true, nil
+	})
+}
+
 // ContainerSyncState is the phase, Podman health and container timing
 // observed for one container of a pod by the reconcile loop.
 type ContainerSyncState struct {
@@ -2730,7 +2817,9 @@ func (s *Store) Services(ns string) []*corev1.Service {
 	return result
 }
 
-// CreateService creates a service.
+// CreateService creates a service and allocates its ClusterIP. An empty
+// clusterIP gets the lowest free address in the Service CIDR, None stays
+// headless and an ExternalName Service has no address at all.
 func (s *Store) CreateService(svc *corev1.Service) (*corev1.Service, error) {
 	var out *corev1.Service
 	err := s.mutate(func() (bool, error) {
@@ -2747,6 +2836,9 @@ func (s *Store) CreateService(svc *corev1.Service) (*corev1.Service, error) {
 			svc.CreationTimestamp = metav1.Now()
 		}
 		defaultServiceFields(svc)
+		if err := s.createServiceClusterIPLocked(svc); err != nil {
+			return false, err
+		}
 		s.services[key] = svc
 		out = svc.DeepCopy()
 		return true, nil
@@ -2760,24 +2852,11 @@ func (s *Store) CreateService(svc *corev1.Service) (*corev1.Service, error) {
 // defaultServiceFields fills in the standard fields a real Kubernetes API
 // server would populate on a Service so k8s-aware clients (kubectl's table
 // printer, age logic) render correctly. Without these, `kubectl get svc`
-// shows a blank CLUSTER-IP, AGE <unknown>, and a truncated PORT(S) column.
-// See tic-e014. All three are only defaulted when unset, so an explicit
-// value (e.g. clusterIP: None, or a chosen protocol) is preserved.
+// shows a blank AGE and a truncated PORT(S) column. All fields are only
+// defaulted when unset, so an explicit value is preserved.
 func defaultServiceFields(svc *corev1.Service) {
 	if svc.CreationTimestamp.IsZero() {
 		svc.CreationTimestamp = metav1.Now()
-	}
-	// q8s has no ClusterIP virtual-IP routing: a ClusterIP Service is a DNS
-	// alias + port map on the namespace network (see docs/configuration.md),
-	// which is exactly headless-Service semantics. Report clusterIP: None —
-	// truthful, a legal value, and enough for clients to render the column —
-	// rather than fabricating an unroutable fake IP. An explicit value from
-	// the client is left untouched.
-	if svc.Spec.ClusterIP == "" {
-		svc.Spec.ClusterIP = corev1.ClusterIPNone
-	}
-	if len(svc.Spec.ClusterIPs) == 0 {
-		svc.Spec.ClusterIPs = []string{svc.Spec.ClusterIP}
 	}
 	// Real k8s admission defaults an unset port protocol to TCP; without it
 	// kubectl can't build the "port:nodePort/proto" PORT(S) string.
@@ -2814,7 +2893,8 @@ func (s *Store) DeleteService(ns, name string) error {
 	})
 }
 
-// UpdateService replaces a service in-place, preserving UID.
+// UpdateService replaces a service in-place, preserving UID. The ClusterIP is
+// immutable, and an update that omits it keeps the stored one.
 func (s *Store) UpdateService(svc *corev1.Service) (*corev1.Service, error) {
 	var out *corev1.Service
 	err := s.mutate(func() (bool, error) {
@@ -2826,11 +2906,15 @@ func (s *Store) UpdateService(svc *corev1.Service) (*corev1.Service, error) {
 		svc.UID = existing.UID
 		// Preserve the original creation time across updates (a full-object PUT
 		// or the post-create NodePort re-store would otherwise blank it), then
-		// re-default clusterIP/protocol so an update can't strip them either.
+		// re-default protocol so an update can't strip it.
 		if svc.CreationTimestamp.IsZero() {
 			svc.CreationTimestamp = existing.CreationTimestamp
 		}
 		defaultServiceFields(svc)
+		preserveClusterIPAnnotations(existing, svc)
+		if err := s.updateServiceClusterIPLocked(existing, svc); err != nil {
+			return false, err
+		}
 		if updateUnchanged(existing, svc, true) {
 			out = existing.DeepCopy()
 			return false, nil
@@ -2844,6 +2928,308 @@ func (s *Store) UpdateService(svc *corev1.Service) (*corev1.Service, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// MigrateServiceClusterIPs assigns a ClusterIP to every stored Service that
+// older q8s versions forced to clusterIP: None. A Service whose user asked for
+// None carries AnnotationClusterIPRequestedNone and stays headless. The
+// migration is idempotent: an assigned Service is no longer None, and gets
+// AnnotationClusterIPMigrated for the record. It returns how many Services it
+// changed.
+func (s *Store) MigrateServiceClusterIPs() (int, error) {
+	migrated := 0
+	var migrateErr error
+	err := s.mutate(func() (bool, error) {
+		keys := make([]types.NamespacedName, 0, len(s.services))
+		for key := range s.services {
+			keys = append(keys, key)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].Namespace != keys[j].Namespace {
+				return keys[i].Namespace < keys[j].Namespace
+			}
+			return keys[i].Name < keys[j].Name
+		})
+		changed := false
+		for _, key := range keys {
+			svc := s.services[key]
+			if svc.Spec.Type == corev1.ServiceTypeExternalName {
+				if svc.Spec.ClusterIP != "" || len(svc.Spec.ClusterIPs) > 0 {
+					clearClusterIP(svc)
+					svc.ResourceVersion = s.incRV()
+					changed = true
+				}
+				continue
+			}
+			if svc.Spec.ClusterIP != corev1.ClusterIPNone && svc.Spec.ClusterIP != "" {
+				continue
+			}
+			if svc.Annotations[AnnotationClusterIPRequestedNone] == "true" {
+				continue
+			}
+			ip, err := s.nextFreeClusterIPLocked()
+			if err != nil {
+				migrateErr = err
+				break
+			}
+			setClusterIP(svc, ip)
+			setClusterIPAnnotation(svc, AnnotationClusterIPMigrated, "true")
+			svc.ResourceVersion = s.incRV()
+			migrated++
+			changed = true
+		}
+		return changed, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return migrated, migrateErr
+}
+
+// createServiceClusterIPLocked fills in the ClusterIP of a new Service. The
+// caller holds s.mu.
+func (s *Store) createServiceClusterIPLocked(svc *corev1.Service) error {
+	if svc.Spec.Type == corev1.ServiceTypeExternalName {
+		clearClusterIP(svc)
+		return nil
+	}
+	requested := requestedClusterIP(svc)
+	switch requested {
+	case "":
+		ip, err := s.nextFreeClusterIPLocked()
+		if err != nil {
+			return err
+		}
+		setClusterIP(svc, ip)
+		deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
+		return nil
+	case corev1.ClusterIPNone:
+		setClusterIP(svc, corev1.ClusterIPNone)
+		setClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone, "true")
+		return nil
+	default:
+		if err := s.validateRequestedClusterIPLocked(requested); err != nil {
+			return err
+		}
+		setClusterIP(svc, requested)
+		deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
+		return nil
+	}
+}
+
+// updateServiceClusterIPLocked applies Kubernetes' ClusterIP rules to an
+// update. The caller holds s.mu.
+func (s *Store) updateServiceClusterIPLocked(existing, svc *corev1.Service) error {
+	if svc.Spec.Type == corev1.ServiceTypeExternalName {
+		clearClusterIP(svc)
+		return nil
+	}
+	existingIP := existing.Spec.ClusterIP
+	requested := requestedClusterIP(svc)
+
+	// A PUT or patch that omits clusterIP keeps the stored one. Kubernetes
+	// does not treat the empty value as a change.
+	if requested == "" {
+		if existingIP == "" {
+			// Converting an ExternalName Service, or repairing a legacy object
+			// without an address: allocate one now.
+			ip, err := s.nextFreeClusterIPLocked()
+			if err != nil {
+				return err
+			}
+			setClusterIP(svc, ip)
+			deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
+			return nil
+		}
+		setClusterIP(svc, existingIP)
+		return nil
+	}
+	if existingIP == "" {
+		if requested == corev1.ClusterIPNone {
+			setClusterIP(svc, corev1.ClusterIPNone)
+			setClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone, "true")
+			return nil
+		}
+		if err := s.validateRequestedClusterIPLocked(requested); err != nil {
+			return err
+		}
+		setClusterIP(svc, requested)
+		deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
+		return nil
+	}
+	if requested == existingIP {
+		setClusterIP(svc, existingIP)
+		if existingIP != corev1.ClusterIPNone {
+			deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
+		}
+		return nil
+	}
+	return invalidClusterIP("spec.clusterIP: Invalid value: %q: field is immutable", requested)
+}
+
+// validateRequestedClusterIPLocked checks a user-requested ClusterIP against
+// the Service CIDR and the addresses already stored. The caller holds s.mu.
+func (s *Store) validateRequestedClusterIPLocked(requested string) error {
+	network := s.serviceNetworkLocked()
+	ip := net.ParseIP(requested)
+	first, last, ok := allocatableRange(network)
+	if !ok || ip == nil || ip.To4() == nil || !network.Contains(ip) {
+		return invalidClusterIP("spec.clusterIPs: Invalid value: [%q]: provided IP is not in the valid range. The range of valid IPs is %s", requested, s.serviceCIDRLocked())
+	}
+	value := ipToUint32(ip.To4())
+	if value < first || value > last {
+		return invalidClusterIP("spec.clusterIPs: Invalid value: [%q]: provided IP is not in the valid range. The range of valid IPs is %s", requested, s.serviceCIDRLocked())
+	}
+	if s.clusterIPInUseLocked(requested) {
+		return invalidClusterIP("spec.clusterIPs: Invalid value: [%q]: failed to allocate IP %s: provided IP is already allocated", requested, requested)
+	}
+	return nil
+}
+
+// nextFreeClusterIPLocked returns the lowest free address in the Service CIDR,
+// skipping the network address and the first host address. The caller holds
+// s.mu.
+func (s *Store) nextFreeClusterIPLocked() (string, error) {
+	network := s.serviceNetworkLocked()
+	first, last, ok := allocatableRange(network)
+	if !ok {
+		return "", invalidClusterIP("spec.clusterIPs: Invalid value: []: failed to allocate IP: range is full")
+	}
+	used := s.clusterIPsInUseLocked()
+	for value := first; ; value++ {
+		ip := uint32ToIP(value).String()
+		if !used[ip] {
+			return ip, nil
+		}
+		if value == last {
+			break
+		}
+	}
+	return "", invalidClusterIP("spec.clusterIPs: Invalid value: []: failed to allocate IP: range is full")
+}
+
+func (s *Store) clusterIPsInUseLocked() map[string]bool {
+	used := make(map[string]bool, len(s.services))
+	for _, svc := range s.services {
+		ip := svc.Spec.ClusterIP
+		if ip != "" && ip != corev1.ClusterIPNone {
+			used[ip] = true
+		}
+	}
+	return used
+}
+
+func (s *Store) clusterIPInUseLocked(ip string) bool {
+	for _, svc := range s.services {
+		if svc.Spec.ClusterIP == ip {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) serviceNetworkLocked() *net.IPNet {
+	if s.serviceNet == nil {
+		network, err := servicecidr.Parse(s.serviceCIDRLocked())
+		if err != nil {
+			network, _ = servicecidr.Parse(servicecidr.Default)
+		}
+		s.serviceNet = network
+	}
+	return s.serviceNet
+}
+
+func (s *Store) serviceCIDRLocked() string {
+	if s.serviceCIDR == "" {
+		return servicecidr.Default
+	}
+	return s.serviceCIDR
+}
+
+// requestedClusterIP is the address a client asked for. Kubernetes clients
+// normally set spec.clusterIP; spec.clusterIPs is accepted as a fallback so a
+// request that only fills the list is still honoured instead of silently
+// allocated.
+func requestedClusterIP(svc *corev1.Service) string {
+	if svc.Spec.ClusterIP != "" {
+		return svc.Spec.ClusterIP
+	}
+	if len(svc.Spec.ClusterIPs) > 0 {
+		return svc.Spec.ClusterIPs[0]
+	}
+	return ""
+}
+
+func setClusterIP(svc *corev1.Service, ip string) {
+	svc.Spec.ClusterIP = ip
+	svc.Spec.ClusterIPs = []string{ip}
+}
+
+func clearClusterIP(svc *corev1.Service) {
+	svc.Spec.ClusterIP = ""
+	svc.Spec.ClusterIPs = nil
+}
+
+func setClusterIPAnnotation(svc *corev1.Service, key, value string) {
+	if svc.Annotations == nil {
+		svc.Annotations = make(map[string]string)
+	}
+	svc.Annotations[key] = value
+}
+
+func deleteClusterIPAnnotation(svc *corev1.Service, key string) {
+	if svc.Annotations == nil {
+		return
+	}
+	delete(svc.Annotations, key)
+	if len(svc.Annotations) == 0 {
+		svc.Annotations = nil
+	}
+}
+
+// preserveClusterIPAnnotations carries q8s's allocation markers over an update
+// that does not repeat them. A client that PUTs an object read before the
+// migration must not silently turn a user-requested headless Service into a
+// migratable one on the next start.
+func preserveClusterIPAnnotations(existing, svc *corev1.Service) {
+	for _, key := range []string{AnnotationClusterIPMigrated, AnnotationClusterIPRequestedNone} {
+		if value, ok := existing.Annotations[key]; ok {
+			if svc.Annotations == nil {
+				svc.Annotations = make(map[string]string)
+			}
+			if _, ok := svc.Annotations[key]; !ok {
+				svc.Annotations[key] = value
+			}
+		}
+	}
+}
+
+// allocatableRange returns the first and last IPv4 address a Service may use.
+// The network address and the first host address are skipped.
+func allocatableRange(network *net.IPNet) (uint32, uint32, bool) {
+	if network == nil || network.IP.To4() == nil {
+		return 0, 0, false
+	}
+	ones, bits := network.Mask.Size()
+	if bits != 32 || ones > 31 {
+		return 0, 0, false
+	}
+	base := ipToUint32(network.IP.To4())
+	last := base + uint32(1)<<(32-ones) - 1
+	first := base + 2
+	if first > last {
+		return 0, 0, false
+	}
+	return first, last, true
+}
+
+func ipToUint32(ip net.IP) uint32 {
+	ip = ip.To4()
+	return uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3])
+}
+
+func uint32ToIP(value uint32) net.IP {
+	return net.IPv4(byte(value>>24), byte(value>>16), byte(value>>8), byte(value))
 }
 
 // --- PVCs ---

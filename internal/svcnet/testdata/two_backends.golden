@@ -1,0 +1,29 @@
+destroy table inet q8s
+table inet q8s {
+	chain ep_6ae0a8a1bc {
+		meta l4proto { tcp, udp } dnat ip to 10.89.0.5:8080
+	}
+
+	chain ep_861352ef84 {
+		meta l4proto { tcp, udp } dnat ip to 10.89.0.4:8080
+	}
+
+	chain svc_4ec86c0359 {
+		numgen random mod 2 vmap {
+			0 : jump ep_861352ef84,
+			1 : jump ep_6ae0a8a1bc
+		}
+	}
+
+	chain prerouting {
+		type nat hook prerouting priority dstnat - 1; policy accept;
+		ip daddr . meta l4proto . th dport vmap {
+			192.0.2.10 . tcp . 80 : jump svc_4ec86c0359
+		}
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat - 1; policy accept;
+		ct status dnat ip daddr 10.89.0.0/24 masquerade
+	}
+}

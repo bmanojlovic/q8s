@@ -1,0 +1,10 @@
+destroy table inet q8s
+table inet q8s {
+	chain prerouting {
+		type nat hook prerouting priority dstnat - 1; policy accept;
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat - 1; policy accept;
+	}
+}

@@ -22,6 +22,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/validation"
 	"q8s/internal/quadlet"
+	"q8s/internal/servicecidr"
 )
 
 // InstallConfig holds the configuration for installation.
@@ -38,6 +39,9 @@ type InstallConfig struct {
 	ExtraSANIPs []net.IP
 	// ExtraSANDNS are additional DNS names to include in the server certificate SAN.
 	ExtraSANDNS []string
+	// ServiceCIDR is the IPv4 range ClusterIPs are allocated from. Empty keeps
+	// the existing value, or the default.
+	ServiceCIDR string
 	// RegenerateCerts forces certificate regeneration even if they already exist.
 	RegenerateCerts bool
 }
@@ -51,6 +55,7 @@ type PersistentConfig struct {
 	ServerURL   string   `json:"serverURL"`
 	ExtraSANIPs []string `json:"extraSANIPs,omitempty"`
 	ExtraSANDNS []string `json:"extraSANDNS,omitempty"`
+	ServiceCIDR string   `json:"serviceCIDR,omitempty"`
 }
 
 // ConfigPath returns the path to config.json for the given dataDir.
@@ -323,6 +328,20 @@ func Install(cfg InstallConfig) error {
 		pcfg.ServerURL = existing.ServerURL
 	} else {
 		pcfg.ServerURL = fmt.Sprintf("https://localhost:%d", cfg.Port)
+	}
+
+	// The Service CIDR survives re-installs. A new value must be valid IPv4;
+	// the overlap check runs at serve time, where the podman networks are
+	// known.
+	pcfg.ServiceCIDR = existing.ServiceCIDR
+	if cfg.ServiceCIDR != "" {
+		if _, err := servicecidr.Parse(cfg.ServiceCIDR); err != nil {
+			return err
+		}
+		pcfg.ServiceCIDR = cfg.ServiceCIDR
+	}
+	if pcfg.ServiceCIDR == "" {
+		pcfg.ServiceCIDR = servicecidr.Default
 	}
 
 	// SANs: merge new flags with previously persisted ones.

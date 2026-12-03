@@ -75,7 +75,7 @@ File location: `~/.local/share/q8s/traefik/{namespace}_{name}.yaml`
 internet → traefik (in each q8s namespace network, :80/:443) → <pod>.<ns>:<containerPort>
 ```
 
-1. q8s renders every pod with DNS aliases on its namespace network: `<svc>`, `<svc>.<ns>`, `<svc>.<ns>.svc.cluster.local` and (always) `<pod>.<ns>`. Deployment replicas are ordinary pods (`web-0`, `web-1`, ...), so each one is individually addressable with no host publish and no port allocation.
+1. q8s renders every pod with its `<pod>.<ns>` DNS alias on its namespace network. A headless Service also adds `<svc>`, `<svc>.<ns>` and `<svc>.<ns>.svc.cluster.local` as pod aliases; a Service with a ClusterIP resolves those names to the ClusterIP instead, and Traefik uses the `Ingress` backend resolution below. Deployment replicas are ordinary pods (`web-0`, `web-1`, ...), so each one is individually addressable with no host publish and no port allocation.
 2. `kubectl create ingress` → q8s writes `{dataDir}/traefik/{ns}_{name}.yaml`
 3. Traefik's file provider detects the new file, applies the routing
 4. `kubectl delete ingress` → q8s removes the file, traefik drops the route

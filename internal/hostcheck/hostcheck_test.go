@@ -89,6 +89,8 @@ func newFake(t *testing.T, rootful bool) *fake {
 	f.setCmd("5.8.2\n", nil, "podman", "version", "--format", "{{.Client.Version}}")
 	f.setCmd("/var/lib/containers/storage\n", nil, "podman", "info", "--format", "{{.Store.GraphRoot}}")
 	f.setCmd("pasta\n", nil, "podman", "info", "--format", "{{.Host.RootlessNetworkCmd}}")
+	f.setCmd("", nil, "podman", "network", "ls", "--filter", managedByNetworkFilter, "--format", "{{.Name}}")
+	f.setCmd("nftables v1.0.9\n", nil, "nft", "--version")
 
 	f.fs = map[string]string{
 		"/var/lib/containers/storage": "ext4",
@@ -669,14 +671,14 @@ func TestFirewallReloadCheck(t *testing.T) {
 func TestCheckOrderAndRootfulSkipsLinger(t *testing.T) {
 	rootful := newFake(t, true)
 	got := checkIDs(Run(rootful.env))
-	want := []string{"podman", "kernel", "userns", "idmap", "cgroups", "network", "firewall-reload", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names"}
+	want := []string{"podman", "kernel", "userns", "idmap", "cgroups", "network", "service-cidr", "nft", "firewall-reload", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("rootful check ids = %v, want %v", got, want)
 	}
 
 	rootless := newFake(t, false)
 	got = checkIDs(Run(rootless.env))
-	want = []string{"podman", "kernel", "userns", "idmap", "linger", "cgroups", "network", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names"}
+	want = []string{"podman", "kernel", "userns", "idmap", "linger", "cgroups", "network", "service-cidr", "nft", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("rootless check ids = %v, want %v", got, want)
 	}

@@ -19,6 +19,7 @@ When you `kubectl apply` a Pod, q8s writes a Podman Quadlet `.container` file (a
 | Secret | Directory of files (mode 0600) bind-mounted into containers |
 | Job | Quadlet `.container` unit with `Restart=no` |
 | CronJob | Quadlet `.container` unit + systemd `.timer` unit |
+| Service | nftables `inet q8s` DNAT rules plus synthetic aardvark-dns records |
 | Node | Synthetic — real machine stats (hostname, CPU, RAM, disk, kernel) |
 
 ## Package layout
@@ -84,7 +85,13 @@ hack/
     activation.go Socket activation (LISTEN_FDS, API and hook streams) and default listeners
 
   podman/
-    podman.go     Thin wrapper around `podman ps --format json`
+    podman.go     Thin wrapper around `podman ps --format json`, inspect and network commands
+
+  svcnet/
+    plan.go       Service endpoints and targetPort resolution from the store objects
+    ruleset.go    Deterministic nftables ruleset rendering
+    aardvark.go   Synthetic Service records in an aardvark-dns config file
+    applier.go    Rootless/rootful nft and DNS applier behind Runner
 
 pkg/
   install/
@@ -211,6 +218,46 @@ containers: a run that started before the pod was created belongs to the pod
 it replaced and does not make the pod initialized.
 
 Deployment-owned pods are restored from container labels on startup if the deployment is missing from the store.
+
+## Service data plane
+
+A Service with an IPv4 ClusterIP gets two pieces of state outside the store:
+
+- A synthetic record in the aardvark-dns config of network `q8s-<namespace>`
+  (`$XDG_RUNTIME_DIR/containers/networks/aardvark-dns/q8s-<ns>` rootless,
+  `/run/containers/networks/aardvark-dns/q8s-<ns>` rootful). The record maps
+  the Service names to the ClusterIP. q8s keeps the gateway line and every
+  foreign line unchanged, removes old q8s lines, appends the current records
+  in sorted order, writes through a temporary file and rename, and sends
+  SIGHUP to `aardvark.pid`.
+- The nftables table `inet q8s`, which q8s owns completely. `prerouting`
+  (nat, priority `dstnat - 1`) maps destination address, protocol and port to
+  a chain per Service port. That chain either sends traffic straight to the
+  one backend, picks one of several backends with `numgen random mod N`, or
+  rejects when no backend is ready. `postrouting` (nat, priority `srcnat - 1`)
+  masquerades DNATed traffic destined for a namespace subnet. The table is
+  replaced in one `nft -f -` transaction, so a reader never sees half a
+  ruleset.
+
+The desired state is rebuilt from the store: Services, the ready pods that
+match each selector and have a `status.podIP` on `q8s-<ns>`, and the resolved
+`targetPort` per pod. The sync loop records `status.podIP` from the same
+Podman observation it already makes (`podman inspect` for the address on
+network `q8s-<ns>`; a Podman pod falls back to its infra container). Applying
+happens on Service writes, from the sync loop, on q8s start after the namespace
+networks exist, and best effort from a pod's `hook post`. One Applier runs at a
+time; a 200 ms debounce collapses bursts. The applier keeps the last rendered
+text and the last written DNS content, applies only on change, and also
+reapplies when `nft list table inet q8s` shows the table disappeared (typically
+because the rootless netns was recreated). Rootless uses
+`podman unshare --rootless-netns nft -f -` and disables the bridge netfilter
+sysctls in that netns once; rootful uses `nft -f -` and leaves the host
+sysctls untouched. No rootless netns yet means no containers are running, so
+the apply is skipped and the first post hook or sync pass retries.
+
+Headless Services (`clusterIP: None`) are not in the data plane and keep their
+pod-level `NetworkAlias`. A Service with a ClusterIP has no such alias, so its
+name cannot resolve to a single pod behind the virtual address.
 
 ## Garbage collection
 

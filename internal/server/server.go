@@ -15,6 +15,7 @@ import (
 	"q8s/internal/cronruns"
 	"q8s/internal/crstore"
 	"q8s/internal/store"
+	"q8s/internal/svcnet"
 	"q8s/internal/systemd"
 )
 
@@ -70,6 +71,10 @@ type Config struct {
 	// HookPodman runs one podman command for a hook action. Nil runs the real
 	// podman binary; tests inject a fake.
 	HookPodman func(ctx context.Context, args ...string) ([]byte, error)
+	// ServiceNet applies the rendered Service data plane. Nil disables the
+	// data plane entirely, so tests and hosts without nft never run host
+	// commands from the API server.
+	ServiceNet *svcnet.Applier
 }
 
 // Server is the k8s-compatible API server.
@@ -119,6 +124,10 @@ type Server struct {
 	objLocks objectLocks
 	// gc holds the owner-reference garbage collection state and pass lock.
 	gc gcState
+	// serviceNet coalesces Service-network applies triggered by API writes,
+	// pod status changes and hook post. The applier itself serializes the
+	// actual host work.
+	serviceNet serviceNetState
 }
 
 // maxRequestBodyBytes caps request bodies (same order of magnitude as real

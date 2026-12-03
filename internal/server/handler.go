@@ -36,6 +36,7 @@ import (
 	"q8s/internal/names"
 	"q8s/internal/quadlet"
 	"q8s/internal/store"
+	"q8s/internal/svcnet"
 )
 
 var scheme = runtime.NewScheme()
@@ -168,7 +169,8 @@ func (s *Server) respondStatus(w http.ResponseWriter, code int, reason string, f
 }
 
 // respondStoreError maps a store mutation error to an HTTP Status. A failed
-// disk write is a server-side failure and answers 500 InternalError. A
+// disk write is a server-side failure and answers 500 InternalError. An
+// invalid Service ClusterIP is always 422 Invalid, as Kubernetes answers. A
 // generated-name conflict is always 409 Conflict, even on an update whose
 // handler would otherwise report a generic 500. Any other store error keeps
 // the handler's usual create/update/delete mapping (for example 409
@@ -177,6 +179,9 @@ func (s *Server) respondStoreError(w http.ResponseWriter, err error, code int, r
 	if errors.Is(err, store.ErrPersist) {
 		s.respondStatus(w, http.StatusInternalServerError, "InternalError", "%s", err.Error())
 		return
+	}
+	if errors.Is(err, store.ErrInvalidClusterIP) {
+		code, reason = http.StatusUnprocessableEntity, "Invalid"
 	}
 	if errors.Is(err, store.ErrGeneratedNameConflict) {
 		code, reason = http.StatusConflict, "Conflict"
@@ -1097,6 +1102,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		s.generatePodQuadlet(created)
 		s.regenerateIngressConfigs(ns)
+		s.serviceNetworkChanged(ns)
 		encode(w, created, http.StatusCreated)
 	case http.MethodPatch:
 		unlock := s.lockObject("Pod", ns, name)
@@ -1493,10 +1499,12 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 
 // --- Services ---
 
-// matchingServiceAliases returns the names of every Service in ns whose
-// equality selector matches labels. Each becomes a Podman NetworkAlias on
-// the backing container (see quadlet.Container), so aardvark-dns resolves
-// the Service name straight to it — no separate Service→pod bookkeeping.
+// matchingServiceAliases returns the names of every headless Service in ns
+// whose equality selector matches labels. A headless Service has no ClusterIP,
+// so the pod keeps a Podman NetworkAlias and aardvark-dns resolves the Service
+// name to the pod. A Service with a ClusterIP resolves through q8s's synthetic
+// aardvark record instead, and the alias is dropped so the name can never
+// resolve to a pod behind the ClusterIP.
 func (s *Server) matchingServiceAliases(ns string, labels map[string]string) []string {
 	var aliases []string
 	for _, svc := range s.config.Store.Services(ns) {
@@ -1504,6 +1512,9 @@ func (s *Server) matchingServiceAliases(ns string, labels map[string]string) []s
 		// is not a selector-based alias for q8s pods, even if a selector
 		// was left on the object.
 		if svc.Spec.Type == corev1.ServiceTypeExternalName {
+			continue
+		}
+		if svcnet.HasClusterIP(svc.Spec.ClusterIP) {
 			continue
 		}
 		if matchesEqualitySelector(labels, svc.Spec.Selector) {
@@ -1794,6 +1805,7 @@ func (s *Server) updateService(w http.ResponseWriter, ns, name string, previous,
 	// Clean up legacy per-port socket files (see removeLegacyServiceSockets).
 	s.removeLegacyServiceSockets(previous)
 	s.regenerateIngressConfigs(ns)
+	s.serviceNetworkChanged(ns)
 	encode(w, stored, http.StatusOK)
 }
 
@@ -7394,6 +7406,7 @@ func (s *Server) deleteServiceByName(ns, name string) error {
 		s.removeLegacyServiceSockets(svc)
 	}
 	s.regenerateIngressConfigs(ns)
+	s.serviceNetworkChanged(ns)
 	return nil
 }
 

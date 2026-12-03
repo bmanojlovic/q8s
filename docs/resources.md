@@ -27,7 +27,7 @@ workload in any namespace already generates that name. See
 | `nodes` | get, list, watch | Synthetic single node with real machine stats and the pod network CIDR |
 | `namespaces` | get, list, create, patch, delete | Creates a `q8s-{ns}.network` Podman network; delete stops `q8s-{ns}-network.service`, removes the `.network` Quadlet and runs `podman network rm q8s-{ns}`; patch updates labels and annotations |
 | `pods` | get, list, create, patch, delete | Writes a `.container` Quadlet, or `.container` units plus a `.pod` unit for a multi-container pod; patch rewrites and restarts; also lists derived CronJob runs |
-| `services` | get, list, create, patch, delete | Selector + port map: DNS aliases (NetworkAlias) and ingress backend resolution; never binds a host port |
+| `services` | get, list, create, patch, delete | Allocates an immutable ClusterIP from the Service CIDR; ClusterIP DNAT and Service DNS; headless Services keep pod aliases; ingress backend resolution; never binds a host port except `type: NodePort` |
 | `persistentvolumeclaims` | get, list, create, update, patch, delete | Named Podman volume; storageClass selects mount mode |
 | `configmaps` | get, list, create, update, patch, delete | Files at `{configDir}/{ns}/{name}/`; `data` and `binaryData` values, 1 MiB total |
 | `secrets` | get, list, create, patch, delete | Files at `{secretDir}/{ns}/{name}/` (mode 0600); `data` and `stringData` values, 1 MiB total |
@@ -74,6 +74,95 @@ Repeated reads of an unchanged node return the same version, so a client can
 resume a watch from the version returned by its list call. The condition
 `lastHeartbeatTime` is the host boot time rather than the request time, so a
 read does not change the object by itself.
+
+### Services
+
+A Service gets a ClusterIP from the IPv4 range configured by `serviceCIDR`
+(default `172.30.0.0/16`, see [configuration](configuration.md#service-cidr)).
+Allocation uses only the Services already in the store: the lowest free
+address wins, the network address and the first host address of the range are
+never used, and deleting a Service releases its address. No separate
+allocation file exists, so a restart keeps every address exactly as stored.
+
+- `spec.clusterIP` unset or `""` on create gets the next free address, in both
+  `spec.clusterIP` and `spec.clusterIPs`.
+- A requested address inside the range is honoured when it is free. A taken
+  address is rejected with 422 `spec.clusterIPs: Invalid value: ["x"]: failed
+  to allocate IP x: provided IP is already allocated`. An address outside the
+  range is rejected with 422 `spec.clusterIPs: Invalid value: ["x"]: provided
+  IP is not in the valid range. The range of valid IPs is <cidr>`.
+- `spec.clusterIP: None` stays headless. q8s records the request in the
+  `q8s.io/cluster-ip-requested-none` annotation so the startup migration never
+  turns that Service into a ClusterIP Service.
+- `type: ExternalName` has no ClusterIP; Kubernetes and q8s clear the field.
+- The ClusterIP is immutable. A PUT or patch that changes it answers 422
+  `spec.clusterIP: Invalid value: "...": field is immutable`. An update that
+  omits `clusterIP` keeps the stored address, as Kubernetes does. Headless
+  stays headless.
+
+Existing Services created by q8s before v0.17 were stored with
+`clusterIP: None` because no allocator existed. On the first v0.17 start, a
+stored Service that is not ExternalName and has no
+`q8s.io/cluster-ip-requested-none` annotation gets an address and the
+`q8s.io/cluster-ip-migrated` annotation. A Service whose user asked for
+`clusterIP: None` is left alone. The migration runs once per Service: an
+address is no longer `None`, and the second start changes nothing.
+
+A Service with an IPv4 `spec.clusterIP` is addressed as a virtual IP on the
+namespace network. q8s writes one synthetic record per Service into the
+aardvark-dns config of network `q8s-<namespace>` and DNATs the ClusterIP to the
+Service's ready pods with nftables:
+
+- The DNS record maps `svc`, `svc.ns`, `svc.ns.svc` and
+  `svc.ns.svc.cluster.local` to the ClusterIP. The record id is
+  `q8ssvc` plus 58 hexadecimal characters derived from the Service UID, so it
+  changes only when the Service is recreated. Existing non-q8s lines and the
+  gateway line of the file are kept byte for byte.
+- Backends are the pods in the Service's namespace whose labels match
+  `spec.selector`, that are Ready and have a `status.podIP` on the namespace
+  network. `targetPort` may be numeric or a named container port; a pod where
+  a named port does not resolve is skipped for that Service port. TCP and UDP
+  are supported, SCTP is ignored.
+- nftables table `inet q8s` is replaced as a whole from `prerouting` (nat,
+  priority `dstnat - 1`) to the per-Service-port chain, then in `postrouting`
+  (nat, priority `srcnat - 1`) masquerades traffic whose destination is a
+  namespace subnet, so replies and hairpin traffic return through the correct
+  network namespace.
+- One backend is a direct `dnat ip to <podIP>:<targetPort>`. Several backends
+  are chosen with `numgen random mod N`. A Service with no ready backend is
+  rejected, as with kube-proxy.
+
+A **headless** Service (`clusterIP: None`) has no DNAT. Its name remains a
+podman `NetworkAlias` on the matching pods, so DNS resolves it to the pod
+addresses. A Service with a ClusterIP drops that alias: its name must resolve
+to the ClusterIP, never directly to a pod.
+
+The ruleset and DNS files are re-rendered on Service create, update and delete,
+when a pod becomes ready or changes address, on q8s start after the namespace
+networks exist, from the sync loop, and best effort from the `hook post` of
+every pod unit. Applies are debounced (200 ms) and serialized. Rootless hosts
+apply with `podman unshare --rootless-netns nft -f -` after turning off
+`net.bridge.bridge-nf-call-iptables` and `bridge-nf-call-ip6tables` in that
+network namespace; rootful hosts use `nft -f -` and leave the host sysctls
+alone. The nft table is not reapplied when its rendered text is unchanged and
+the table still exists, so the periodic pass is cheap. A rootless network
+namespace that does not exist yet (no container running) is skipped silently.
+
+Service data plane limitations:
+
+- Only IPv4 ClusterIPs. IPv6 ClusterIPs, `externalIPs` and `loadBalancerIP` are
+  not implemented.
+- A Service only reaches pods in its own namespace. Cross-namespace Service
+  access is not implemented because namespace networks are isolated.
+- `sessionAffinity: ClientIP` is ignored; backends are chosen randomly.
+- `type: ExternalName` is not part of the data plane. It stays Traefik-only.
+- Rootful hairpin (a pod reaching its own Service through the host netns) is
+  not supported yet; the rootful path leaves the host bridge sysctls alone and
+  does not set `hairpin on` on pod veths. Rootless hairpin works through the
+  masquerade rule.
+- The aardvark file exists only while the namespace network has a running
+  container. When it is absent, applying DNS records is skipped and a later
+  pod hook or sync pass retries.
 
 A ServiceAccount is only an identity: q8s stores no token Secret for it and
 runs no token controller. See
@@ -593,7 +682,8 @@ Traefik Middleware, TLSOption and IngressRouteTCP objects.
 - **Ulimits**: pod annotation `q8s.io/ulimits` (for example `memlock=-1:-1,nofile=65536`) → one `Ulimit=<item>` line per comma separated item. Items must match `name=soft[:hard]` and are rejected otherwise.
 - **Sysctls**: `spec.securityContext.sysctls` accepts the Kubernetes safe set for every user; other namespaced sysctls (`net.*`, `kernel.shm*`, `kernel.msg*`, `kernel.sem`, `fs.mqueue.*`) are administrator-only host access, and non-namespaced names (`vm.*`, `kernel.panic`) are rejected with 422. A single-container pod renders one `Sysctl=<name>=<value>` line per entry in `[Container]`; a multi-container pod renders `PodmanArgs=--sysctl=<name>=<value>` on the `.pod`, because the sysctl belongs to the namespaces its containers share. `net.*` with `hostNetwork: true` and IPC sysctls with `hostIPC: true` are rejected with 422.
 - **Health checks**: `livenessProbe` owns the container's single podman health check (`HealthCmd=` in JSON exec form, plus `HealthOnFailure=kill` so the unit's `Restart=` actually restarts a failed container); otherwise `readinessProbe` supplies a status-only check. Both render `HealthInterval=` (from `periodSeconds`, default 10s), `HealthTimeout=` (from `timeoutSeconds`, default 1s), `HealthRetries=` (from `failureThreshold`, default 3) and `HealthStartPeriod=` (from `initialDelaySeconds`, only when set). An httpGet probe becomes a small `sh` script that requests `<scheme>://127.0.0.1:<port><path>` with the first client the image has (curl, else wget, else python3), so it needs `/bin/sh` and one of those in the image (distroless images need an exec probe); a named port is resolved against the container's ports and an unknown name is an error. `startupProbe` maps to `HealthStartupCmd=` and its own timing keys. `tcpSocket`, `grpc`, unsupported ports/headers/hosts and a `startupProbe` without a main probe are rejected with 422. See [configuration.md](configuration.md#health-checks-probes).
-- **Port semantics**: `containerPort` is internal-only (namespace network); `hostPort` publishes to host via `PublishPort=`; a Service never binds a port, it maps selector + `targetPort` to DNS aliases and ingress backends. Ingress backends reach non-hostNetwork pods by their `<pod>.<ns>` DNS name on the namespace network; an explicit `hostPort` keeps its host publish.
+- **Port semantics**: `containerPort` is internal-only (namespace network); `hostPort` publishes to host via `PublishPort=`; a ClusterIP Service never binds a host port, its ClusterIP is DNATed to the selected pods and its name resolves through aardvark-dns (see [Services](#services)). Ingress backends still reach non-hostNetwork pods by their `<pod>.<ns>` DNS name on the namespace network; an explicit `hostPort` keeps its host publish.
+- **Hostname**: a container's hostname is `spec.hostname`, otherwise the pod name cut to 63 characters, as the kubelet sets it (`HostName=`, or `--hostname` on the Podman pod); hostNetwork pods keep the node's hostname. Job and CronJob runs keep podman's default.
 - **CrashLoopBackOff**: detected from restart count + non-zero exit, shown in pod status
 - **Crash-loop retry**: a failed Pod or Deployment unit under `restartPolicy: Always` or `OnFailure` is reset with `reset-failed` and started again after kubelet's exponential backoff (10 s, 20 s, 40 s, ... up to 5 min); the waiting status carries `CrashLoopBackOff` and the back-off message
 - **StartLimitBurst=5**: systemd gives up after 5 failures within 60s; the sync loop retries such a unit instead of leaving it failed

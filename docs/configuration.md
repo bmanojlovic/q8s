@@ -10,6 +10,44 @@ Q8S_PORT=8443 q8s install
 
 The port is baked into the installed `q8s.socket` unit. Re-running `q8s install` without `Q8S_PORT` preserves the existing port.
 
+## Service CIDR
+
+Services get a ClusterIP from `serviceCIDR`, an IPv4 range that defaults to
+`172.30.0.0/16`. Set it at install time or in `config.json`:
+
+```sh
+q8s install --service-cidr 192.0.2.0/24
+```
+
+```json
+{
+  "name": "myhost",
+  "port": 6443,
+  "serverURL": "https://myhost:6443",
+  "serviceCIDR": "192.0.2.0/24"
+}
+```
+
+The range must not overlap a podman subnet pool
+(`internal/podman` `DefaultSubnetPools`, which includes podman's built-in
+`10.89.0.0/16`, `10.90.0.0/15`, `10.92.0.0/14`, `10.96.0.0/11` and
+`10.128.0.0/9`) or the subnet of an existing `q8s-{namespace}` network.
+`q8s serve` refuses to start with a clear error when it does, and
+`q8s doctor` reports the same overlap as a failing `service-cidr` check. Only
+IPv4 is supported; an IPv6 range is rejected.
+
+Allocation skips the network address and the first host address and always
+picks the lowest free address. A requested free address inside the range is
+honoured; a taken or out-of-range address is rejected with 422 and the
+Kubernetes message. `clusterIP: None` stays headless, `type: ExternalName` has
+no address, and the address is immutable after create. See
+[Services](resources.md#services) for the exact rules and the migration of
+Services stored by older q8s versions.
+
+Traffic to the ClusterIP is DNATed to the Service's ready pods and its name
+resolves through aardvark-dns; see the
+[Service network design](design-service-network.md).
+
 ## kubectl setup
 
 After `q8s install` prints the commands, run them:
@@ -68,6 +106,7 @@ affected.
 q8s install    # generate certs, create dirs, install systemd units
 q8s install --server https://myhost:6443  # set server URL for kubeconfig
 q8s install --san-ip 10.0.0.5 --san-dns myhost  # add cert SANs (persisted)
+q8s install --service-cidr 192.0.2.0/24  # ClusterIP range (persisted)
 q8s install --regenerate-certs  # regen certs keeping persisted SANs
 q8s uninstall  # stop units and remove generated files, keeping store.json
 q8s uninstall --yes    # no confirmation prompt
@@ -98,13 +137,16 @@ q8s credential # exec credential plugin used inside pods
   "port": 6443,
   "serverURL": "https://myhost:6443",
   "extraSANIPs": ["10.0.0.5"],
-  "extraSANDNS": ["myhost"]
+  "extraSANDNS": ["myhost"],
+  "serviceCIDR": "172.30.0.0/16"
 }
 ```
 
 - **Name** is the cluster and context name used by `q8s kubeconfig`; it defaults
   to the hostname and can be overridden with `--name`
 - **Port** and **serverURL** are used by `q8s kubeconfig` and `q8s status`
+- **ServiceCIDR** is the IPv4 range for ClusterIPs; it defaults to
+  `172.30.0.0/16` when the key is absent and survives a re-install
 - **SANs** survive cert regeneration — no need to re-pass `--san-ip`/`--san-dns`
 - Port can be overridden per-invocation with `Q8S_PORT` env var
 - **Idempotency**: re-running `q8s install` or `q8s kubeconfig` with unchanged
@@ -238,7 +280,7 @@ unit, so the setting reaches the namespaces the containers share.
 | Deployment replicas | Addressed by cluster DNS name on the namespace network | None (no host publish) |
 | Service `type: NodePort` | Binds `0.0.0.0:nodePort` on the single backing pod | `PublishPort=nodePort:targetPort/proto` |
 
-A **ClusterIP** Service (the default) never binds a host port. It is a **selector + port map**: its name becomes a DNS alias on the namespace network (aardvark), and its selector + `targetPort` drive ingress backend resolution (one Traefik server per matching pod, by `<pod>.<ns>` DNS unless the pod declares a `hostPort`). For host reachability use `hostPort` or a `type: NodePort` Service.
+A **ClusterIP** Service (the default) never binds a host port. Its name resolves to the ClusterIP through a synthetic aardvark-dns record, and nftables DNATs that address to the ready pods matching its selector and `targetPort` (see [Services](resources.md#services)). Its selector + `targetPort` still drive ingress backend resolution (one Traefik server per matching pod, by `<pod>.<ns>` DNS unless the pod declares a `hostPort`). Its ClusterIP is allocated from `serviceCIDR` and is immutable; `kubectl get svc` shows it (see [Service CIDR](#service-cidr)). For host reachability use `hostPort` or a `type: NodePort` Service.
 
 A **NodePort** Service is a real host-level listener: q8s allocates a port in **30000–32767** (or honors an explicit in-range `spec.ports[].nodePort`) and publishes it on `0.0.0.0:nodePort → targetPort` on the Service's single backing pod. It is dumb L4 (protocol-blind, the same `podman -p` mechanism as `hostPort`), **not** load-balanced. Because one host socket can be bound by only one process, a NodePort has exactly one backing listener: for a Deployment only instance-0 carries it (extra replicas stay Ingress-reachable by DNS). For load-balanced multi-replica exposure use an Ingress. q8s rejects a NodePort whose number is out of range or already claimed, and rejects any Service whose port collides with a matching pod's `hostPort`, because those double-bind and can't work.
 

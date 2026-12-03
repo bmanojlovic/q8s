@@ -1,6 +1,7 @@
 package quadlet_test
 
 import (
+	"strings"
 	"testing"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -77,7 +78,7 @@ func TestPodUnitsHostNamespaceAndPrivilegedFlags(t *testing.T) {
 		t.Fatalf("PodUnits: %v", err)
 	}
 
-	podOut := string(files["default_multi.pod"])
+	podOut := strings.ReplaceAll(string(files["default_multi.pod"]), "PodmanArgs=--hostname=multi\n", "")
 	assertNotContains(t, podOut, "PodmanArgs=")
 
 	for _, name := range []string{"default_multi_web.container", "default_multi_sidecar.container"} {

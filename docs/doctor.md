@@ -6,12 +6,16 @@ the operator: what does this machine give my workloads, and what does it not?
 The command never writes a file, starts a container, runs `podman run`, or
 changes a setting. The only external commands it runs are `podman version`,
 `podman info`, `podman volume ls` (for the orphaned volumes check),
-`podman network ls` (for the orphaned networks check),
-`systemctl` (rootful only, for firewalld state), and (rootless only)
-`loginctl` through `install.LingerEnabled`. Everything else is a read of an
-existing file or directory, or a `statfs` call. The orphaned volumes, networks
-and env-file checks read `<data dir>/store.json` read-only: they take no lock
-and write nothing, so they are safe while `q8s serve` is running.
+`podman network ls` and `podman network inspect` (for the orphaned networks
+and Service CIDR checks), `nft --version`, `/usr/sbin/nft --version` and
+(rootless only) `podman unshare --rootless-netns nft --version`, `systemctl`
+(rootful only, for firewalld state), and (rootless only) `loginctl` through
+`install.LingerEnabled`. Everything else is a read of an existing file or
+directory, a `statfs` call, or the `serviceCIDR` key in
+`<data dir>/config.json`.
+The orphaned volumes, networks and env-file checks read
+`<data dir>/store.json` read-only: they take no lock and write nothing, so
+they are safe while `q8s serve` is running.
 
 ```sh
 q8s doctor          # human report
@@ -53,6 +57,10 @@ q8s doctor: rootful, podman 5.8.2, kernel 6.12.0-160100.8-default
        gain: resources.limits are enforced
 [ok]   network       published ports use kernel NAT; client IPs are preserved
        gain: published ports use kernel NAT; client IPs are preserved
+[ok]   service-cidr  172.30.0.0/16 has no overlap with podman subnet pools or namespace networks
+       gain: ClusterIPs are outside every podman network address
+[ok]   nft           nftables v1.0.9
+       gain: Service rules can be applied to the kernel
 [ok]   certificates  SANs: DNS:localhost, DNS:q8s, IP:127.0.0.1; expires 2027-08-01T12:00:00Z
        gain: the q8s API certificate is trusted until 2027-08-01
 [ok]   traefik-dir   /etc/q8s/traefik is writable
@@ -160,6 +168,30 @@ through that command in user space, which adds latency. Ingress through the
 socket-activated Traefik pod still uses the kernel path.
 
 Rootful is ok: published ports use kernel NAT and client IPs are preserved.
+
+### `service-cidr`
+
+Reads `serviceCIDR` from `<data dir>/config.json` (default `172.30.0.0/16`
+when the file or the key is absent) and checks it against podman's subnet
+pools and the subnets of the existing q8s namespace networks. An overlap is a
+fail: `q8s serve` refuses to start with the same range, because a ClusterIP
+inside a podman or namespace network range would collide with a pod address.
+The fix is to set a free IPv4 range in `config.json` and restart q8s. Only
+IPv4 is accepted; an IPv6 value is a fail. If podman cannot list its networks,
+the pool check still runs and the detail says that the namespace networks were
+not inspected.
+
+See the [Service network design](design-service-network.md) for how the
+ClusterIP is allocated and routed.
+
+### `nft`
+
+Runs `nft --version`, then `/usr/sbin/nft --version` for a shell without
+sbin on PATH. Rootless hosts also try
+`podman unshare --rootless-netns nft --version`, because the Service rules
+are applied inside the rootless network namespace. Missing is a fail: the
+Service network data plane cannot install its nftables rules without it. The command usually comes with the netavark package that podman already
+needs.
 
 ### `firewall-reload`
 

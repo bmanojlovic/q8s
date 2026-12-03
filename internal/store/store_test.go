@@ -802,10 +802,13 @@ func TestServiceCRUD(t *testing.T) {
 
 // TestServiceDefaultFields pins tic-e014: CreateService must populate the
 // standard fields a real k8s API server would, so kubectl renders CLUSTER-IP,
-// AGE, and PORT(S) instead of blanks. creationTimestamp set, clusterIP
-// defaulted to None, port protocol defaulted to TCP. Explicit values are kept.
+// AGE, and PORT(S) instead of blanks. creationTimestamp set, an allocated
+// ClusterIP, port protocol defaulted to TCP. Explicit values are kept.
 func TestServiceDefaultFields(t *testing.T) {
 	st := newStore(t)
+	if err := st.SetServiceCIDR("192.0.2.0/24"); err != nil {
+		t.Fatal(err)
+	}
 	created, err := st.CreateService(&corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "default"},
 		Spec: corev1.ServiceSpec{
@@ -819,8 +822,8 @@ func TestServiceDefaultFields(t *testing.T) {
 	if created.CreationTimestamp.IsZero() {
 		t.Error("creationTimestamp not set")
 	}
-	if created.Spec.ClusterIP != corev1.ClusterIPNone {
-		t.Errorf("clusterIP = %q, want None", created.Spec.ClusterIP)
+	if created.Spec.ClusterIP != "192.0.2.2" {
+		t.Errorf("clusterIP = %q, want 192.0.2.2", created.Spec.ClusterIP)
 	}
 	if len(created.Spec.Ports) != 1 || created.Spec.Ports[0].Protocol != corev1.ProtocolTCP {
 		t.Errorf("port protocol = %q, want TCP", created.Spec.Ports[0].Protocol)
@@ -830,14 +833,14 @@ func TestServiceDefaultFields(t *testing.T) {
 	explicit, err := st.CreateService(&corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "svc2", Namespace: "default"},
 		Spec: corev1.ServiceSpec{
-			ClusterIP: "10.0.0.5",
+			ClusterIP: "192.0.2.5",
 			Ports:     []corev1.ServicePort{{Port: 53, Protocol: corev1.ProtocolUDP}},
 		},
 	})
 	if err != nil {
 		t.Fatalf("CreateService svc2: %v", err)
 	}
-	if explicit.Spec.ClusterIP != "10.0.0.5" {
+	if explicit.Spec.ClusterIP != "192.0.2.5" {
 		t.Errorf("explicit clusterIP overwritten: %q", explicit.Spec.ClusterIP)
 	}
 	if explicit.Spec.Ports[0].Protocol != corev1.ProtocolUDP {

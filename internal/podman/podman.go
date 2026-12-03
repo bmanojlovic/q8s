@@ -216,6 +216,31 @@ func listOwned(includeEphemeral bool) ([]ContainerInfo, error) {
 	return owned, nil
 }
 
+// ManagedNetworks returns the names of the podman networks q8s created for
+// namespaces. They carry the same managed-by label as the generated quadlet
+// files.
+func ManagedNetworks() ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "podman", "network", "ls",
+		"--filter", "label=app.kubernetes.io/managed-by=q8s",
+		"--format", "{{.Name}}").Output()
+	if err != nil {
+		var stderr []byte
+		if ee, ok := err.(*exec.ExitError); ok {
+			stderr = ee.Stderr
+		}
+		return nil, fmt.Errorf("podman network ls: %w: %s", err, strings.TrimSpace(string(stderr)))
+	}
+	var names []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if name := strings.TrimSpace(line); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
 // NetworkSubnet returns the first IPv4 subnet of a podman network.
 // Callers derive a fixed address from it, so a network without an IPv4
 // subnet is an error rather than an empty string.
@@ -238,6 +263,142 @@ func NetworkSubnet(name string) (string, error) {
 		return "", fmt.Errorf("podman network inspect %s: %w", name, err)
 	}
 	return subnet, nil
+}
+
+// ContainerNetworkIPs returns the IPv4 address of every network a container
+// is attached to, keyed by container id and then by network name. Podman's
+// `ps` listing carries only network names, so the addresses come from one
+// `podman inspect` for the given containers. Ids are deduplicated, so a
+// caller can pass one entry per listed container.
+func ContainerNetworkIPs(ids []string) (map[string]map[string]string, error) {
+	if len(ids) == 0 {
+		return map[string]map[string]string{}, nil
+	}
+	seen := make(map[string]bool, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return map[string]map[string]string{}, nil
+	}
+	args := append([]string{"inspect", "--format", "json"}, unique...)
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "podman", args...).Output()
+	if err != nil {
+		var stderr []byte
+		if ee, ok := err.(*exec.ExitError); ok {
+			stderr = ee.Stderr
+		}
+		return nil, fmt.Errorf("podman inspect containers: %w: %s", err, strings.TrimSpace(string(stderr)))
+	}
+	ips, err := parseContainerNetworkIPs(out)
+	if err != nil {
+		return nil, fmt.Errorf("podman inspect containers: %w", err)
+	}
+	return ips, nil
+}
+
+func parseContainerNetworkIPs(out []byte) (map[string]map[string]string, error) {
+	var items []struct {
+		ID              string `json:"Id"`
+		NetworkSettings struct {
+			Networks map[string]struct {
+				IPAddress string `json:"IPAddress"`
+			} `json:"Networks"`
+		} `json:"NetworkSettings"`
+	}
+	if err := json.Unmarshal(out, &items); err != nil {
+		return nil, fmt.Errorf("parse container inspect: %w", err)
+	}
+	result := make(map[string]map[string]string, len(items))
+	for _, item := range items {
+		if item.ID == "" {
+			continue
+		}
+		networks := make(map[string]string, len(item.NetworkSettings.Networks))
+		for name, settings := range item.NetworkSettings.Networks {
+			ip := net.ParseIP(settings.IPAddress)
+			if ip == nil || ip.To4() == nil {
+				continue
+			}
+			networks[name] = ip.To4().String()
+		}
+		result[item.ID] = networks
+	}
+	return result, nil
+}
+
+// PodNetworkIPs returns the IPv4 addresses of every Podman pod, keyed by pod
+// name and then by network name. A pod's app containers share the infra
+// container's network namespace, and only the infra container reliably reports
+// NetworkSettings, so its address is read instead.
+func PodNetworkIPs(names []string) (map[string]map[string]string, error) {
+	if len(names) == 0 {
+		return map[string]map[string]string{}, nil
+	}
+	seen := make(map[string]bool, len(names))
+	unique := make([]string, 0, len(names))
+	for _, name := range names {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		unique = append(unique, name)
+	}
+	if len(unique) == 0 {
+		return map[string]map[string]string{}, nil
+	}
+	args := append([]string{"pod", "inspect", "--format", "json"}, unique...)
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "podman", args...).Output()
+	if err != nil {
+		var stderr []byte
+		if ee, ok := err.(*exec.ExitError); ok {
+			stderr = ee.Stderr
+		}
+		return nil, fmt.Errorf("podman pod inspect: %w: %s", err, strings.TrimSpace(string(stderr)))
+	}
+	infra, err := parsePodInfraIDs(out)
+	if err != nil {
+		return nil, fmt.Errorf("podman pod inspect: %w", err)
+	}
+	ids := make([]string, 0, len(infra))
+	for _, id := range infra {
+		ids = append(ids, id)
+	}
+	containerIPs, err := ContainerNetworkIPs(ids)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]map[string]string, len(infra))
+	for name, id := range infra {
+		result[name] = containerIPs[id]
+	}
+	return result, nil
+}
+
+func parsePodInfraIDs(out []byte) (map[string]string, error) {
+	var pods []struct {
+		Name             string `json:"Name"`
+		InfraContainerID string `json:"InfraContainerID"`
+	}
+	if err := json.Unmarshal(out, &pods); err != nil {
+		return nil, fmt.Errorf("parse pod inspect: %w", err)
+	}
+	result := make(map[string]string, len(pods))
+	for _, pod := range pods {
+		if pod.Name != "" && pod.InfraContainerID != "" {
+			result[pod.Name] = pod.InfraContainerID
+		}
+	}
+	return result, nil
 }
 
 // networkInspect is the subset of `podman network inspect --format json`

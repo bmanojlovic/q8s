@@ -82,13 +82,14 @@ func TestDeploymentReplicaWithoutEmptyDirRendersUnchanged(t *testing.T) {
 Image=nginx:1.0
 Pull=missing
 ContainerName=default_web-0
+HostName=web-0
 Network=q8s-default.network
 NetworkAlias=web-0.default
 Label=io.kubernetes.pod.name=web-0
 Label=io.kubernetes.pod.namespace=default
 Label=io.kubernetes.pod.deployment=web
 Label=app.kubernetes.io/managed-by=q8s
-Label=q8s.io/template-hash=57d007f1b222
+Label=q8s.io/template-hash=bba15b421255
 
 [Unit]
 Description=Pod web-0
@@ -200,4 +201,15 @@ func TestEmptyDirVolumeNameSetsMatchTheStoredVolumes(t *testing.T) {
 			t.Fatalf("EmptyDirVolumeNamesForDeploymentReplica = %v, want %v", fromSpec, names)
 		}
 	}
+}
+
+// TestPodHostnameLikeKubelet: spec.hostname wins, otherwise the pod name cut
+// to 63 characters; hostNetwork pods keep the node's hostname.
+func TestPodHostnameLikeKubelet(t *testing.T) {
+	pod := simplePod("default", "web-0", "img")
+	assertContains(t, string(mustContainer(t, pod, "")), "HostName=web-0\n")
+	pod.Spec.Hostname = "custom"
+	assertContains(t, string(mustContainer(t, pod, "")), "HostName=custom\n")
+	pod.Spec.HostNetwork = true
+	assertNotContains(t, string(mustContainer(t, pod, "")), "HostName=")
 }

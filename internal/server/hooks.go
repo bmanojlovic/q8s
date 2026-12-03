@@ -451,8 +451,10 @@ type hookAction struct {
 	run      func(context.Context, hookTarget) error
 }
 
-// hookActions returns the actions registered for a phase. The first release
-// only has named-volume subPath directories before a container starts.
+// hookActions returns the actions registered for a phase. Before a container
+// starts it creates named-volume subPath directories (a required action);
+// after it starts it refreshes the namespace's Service data plane (best
+// effort, because a running unit must never be failed by its post hook).
 func (s *Server) hookActions(phase string) []hookAction {
 	switch phase {
 	case hookPhasePre:
@@ -461,9 +463,23 @@ func (s *Server) hookActions(phase string) []hookAction {
 			required: true,
 			run:      s.ensureNamedVolumeSubPathDirs,
 		}}
+	case hookPhasePost:
+		return []hookAction{{
+			name:     "service-network",
+			required: false,
+			run:      s.applyServiceNetworkForHook,
+		}}
 	default:
 		return nil
 	}
+}
+
+// applyServiceNetworkForHook is the post-hook Service data-plane refresh for
+// the pod's namespace. It is best effort: a missing nft, a netns that does not
+// exist yet or an unreachable aardvark only logs through the hook dispatcher.
+func (s *Server) applyServiceNetworkForHook(ctx context.Context, target hookTarget) error {
+	s.applyServiceNetworkNamespace(ctx, target.Namespace)
+	return nil
 }
 
 func (s *Server) runHookActions(phase string, target hookTarget) error {

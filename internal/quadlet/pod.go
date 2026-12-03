@@ -3,6 +3,7 @@ package quadlet
 import (
 	"fmt"
 	"net"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -368,6 +369,11 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 	if pod.Spec.HostNetwork {
 		b.WriteString("Network=host\n")
 	} else {
+		if identity == nil {
+			if h := podHostname(pod, name); h != "" {
+				b.WriteString(fmt.Sprintf("PodmanArgs=--hostname=%s\n", h))
+			}
+		}
 		if err := writeNetworks(&b, pod.Namespace, networks); err != nil {
 			return nil, err
 		}
@@ -573,6 +579,9 @@ func renderContainer(r containerRender) ([]byte, error) {
 		if pod.Spec.HostNetwork {
 			b.WriteString("Network=host\n")
 		} else {
+			if h := podHostname(pod, r.podName); h != "" {
+				b.WriteString(fmt.Sprintf("HostName=%s\n", h))
+			}
 			if err := writeNetworks(&b, pod.Namespace, r.networks); err != nil {
 				return nil, err
 			}
@@ -1044,4 +1053,29 @@ func writeInitStartPost(b *strings.Builder, services []string) {
 		return
 	}
 	b.WriteString(fmt.Sprintf("ExecStartPost=/bin/sh -c 'exec systemctl $${MANAGERPID:+--user} start --no-block %s'\n", strings.Join(services, " ")))
+}
+
+// podHostLabelRE is a DNS-1123 label, the only shape a hostname line takes.
+var podHostLabelRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// podHostname is the container hostname the kubelet gives a pod:
+// spec.hostname, otherwise the pod name cut to 63 characters with trailing
+// '-' and '.' removed. Empty when the result is not a DNS label (podman then
+// keeps its default) or for a hostNetwork pod (the node's hostname).
+func podHostname(pod *corev1.Pod, podName string) string {
+	if pod.Spec.HostNetwork {
+		return ""
+	}
+	h := pod.Spec.Hostname
+	if h == "" {
+		h = podName
+		if len(h) > 63 {
+			h = h[:63]
+		}
+		h = strings.TrimRight(h, "-.")
+	}
+	if !podHostLabelRE.MatchString(h) {
+		return ""
+	}
+	return h
 }

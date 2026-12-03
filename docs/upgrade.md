@@ -33,6 +33,20 @@ When the whole startup sequence has finished, q8s writes a marker
 re-runs the migration and an ensure-started pass, so a crash during the
 upgrade converges on the next start instead of leaving workloads down.
 
+## Service ClusterIPs
+
+v0.17 allocates a ClusterIP for every Service. Services stored by an older q8s
+were kept with `clusterIP: None` because no allocator existed, so the first
+start assigns them an address and adds the `q8s.io/cluster-ip-migrated`
+annotation. From then on its name resolves to that address and traffic is
+DNATed to its pods; pods matching a Service with a ClusterIP drop the Service
+name as a podman alias, so their units re-render (one restart). A Service created after the upgrade with an explicit
+`clusterIP: None` carries `q8s.io/cluster-ip-requested-none` and is never
+migrated. An explicit `None` stored by an older q8s cannot be told apart from
+a forced one, so it is migrated on that first start; recreate it with
+`clusterIP: None` if it must stay headless. See
+[Services](resources.md#services).
+
 ## PersistentVolumeClaims
 
 PVC data is never copied, renamed or deleted. A claim keeps the Podman volume

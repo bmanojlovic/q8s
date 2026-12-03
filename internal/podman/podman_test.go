@@ -140,3 +140,44 @@ default_subnet_pools = [
 		t.Fatal("empty config reported a pool")
 	}
 }
+
+func TestParseContainerNetworkIPs(t *testing.T) {
+	out := []byte(`[
+		{
+			"Id": "abc",
+			"NetworkSettings": {"Networks": {
+				"q8s-default": {"IPAddress": "10.89.0.4"},
+				"podman": {"IPAddress": "10.88.0.5"},
+				"ipv6only": {"IPAddress": "2001:db8::1"}
+			}}
+		},
+		{"Id": "no-network", "NetworkSettings": {"Networks": {}}}
+	]`)
+	ips, err := parseContainerNetworkIPs(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ips["abc"]["q8s-default"] != "10.89.0.4" || ips["abc"]["podman"] != "10.88.0.5" {
+		t.Fatalf("IPv4 addresses = %+v", ips["abc"])
+	}
+	if _, ok := ips["abc"]["ipv6only"]; ok {
+		t.Fatalf("IPv6 address was accepted: %+v", ips["abc"])
+	}
+	if len(ips["no-network"]) != 0 {
+		t.Fatalf("container without networks = %+v", ips["no-network"])
+	}
+}
+
+func TestParsePodInfraIDs(t *testing.T) {
+	out := []byte(`[
+		{"Name": "default_web", "InfraContainerID": "infra-1"},
+		{"Name": "without-infra", "InfraContainerID": ""}
+	]`)
+	ids, err := parsePodInfraIDs(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids["default_web"] != "infra-1" {
+		t.Fatalf("infra ids = %+v", ids)
+	}
+}

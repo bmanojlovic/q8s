@@ -450,3 +450,31 @@ func TestSocketUnitHasHookStreamAndRewritesOnUpgrade(t *testing.T) {
 		t.Errorf("q8s-api.service does not take both sockets:\n%s", svc)
 	}
 }
+
+func TestPersistentConfigServiceCIDRRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	want := PersistentConfig{Name: "demo", Port: 6443, ServiceCIDR: "192.0.2.0/24"}
+	if err := SaveConfig(dir, want); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	got, err := LoadConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got.ServiceCIDR != want.ServiceCIDR {
+		t.Errorf("serviceCIDR = %q, want %q", got.ServiceCIDR, want.ServiceCIDR)
+	}
+
+	// A config.json written before serviceCIDR existed loads without one, so
+	// the caller falls back to the default.
+	if err := os.WriteFile(ConfigPath(dir), []byte(`{"name":"demo","port":6443}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadConfig legacy: %v", err)
+	}
+	if got.ServiceCIDR != "" {
+		t.Errorf("legacy serviceCIDR = %q, want empty", got.ServiceCIDR)
+	}
+}

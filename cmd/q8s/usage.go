@@ -14,6 +14,7 @@ Flags:
   --san-ip <ip>        Add extra IP to server certificate SAN
   --san-dns <name>     Add extra DNS name to server certificate SAN
   --server <url>       Server URL for kubeconfig (default: https://localhost:{port})
+  --service-cidr <cidr> IPv4 range for Service ClusterIPs (default: 172.30.0.0/16)
   --regenerate-certs   Force certificate regeneration
   -h, --help
 `

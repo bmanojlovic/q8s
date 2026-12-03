@@ -1,8 +1,9 @@
 // Package hostcheck inspects what the local host gives q8s workloads and
 // reports it in plain words. The checks are read-only: every host access goes
 // through Env, and the only external commands they may run are podman version,
-// podman info, podman volume ls, podman network ls, systemctl (rootful, for
-// firewalld state) and (rootless) loginctl via install.LingerEnabled.
+// podman info, podman volume ls, podman network ls, podman network inspect,
+// nft --version, systemctl (rootful, for firewalld state) and (rootless)
+// loginctl via install.LingerEnabled.
 //
 // The one writer is EnsureContainersRange, which appends the subordinate id
 // range podman's --userns=auto needs. Rootful `q8s serve` calls it before
@@ -29,7 +30,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"q8s/internal/names"
+	"q8s/internal/podman"
 	"q8s/internal/quadlet"
+	"q8s/internal/servicecidr"
 	"q8s/internal/store"
 )
 
@@ -83,8 +86,11 @@ type Env struct {
 	Linger   func() (bool, error) // rootless only
 	// Stat reports whether a path exists. Optional: nil uses os.Stat.
 	Stat func(path string) (os.FileInfo, error)
-	Now  time.Time
-	Dirs Dirs
+	// NetworkSubnet reports the first IPv4 subnet of a podman network.
+	// Optional: nil uses podman.NetworkSubnet.
+	NetworkSubnet func(name string) (string, error)
+	Now           time.Time
+	Dirs          Dirs
 }
 
 type Dirs struct{ Data, Quadlet, Config, Secret, Systemd, Traefik string }
@@ -159,6 +165,13 @@ func (e Env) stat(path string) (os.FileInfo, error) {
 	return e.Stat(path)
 }
 
+func (e Env) networkSubnet(name string) (string, error) {
+	if e.NetworkSubnet == nil {
+		return podman.NetworkSubnet(name)
+	}
+	return e.NetworkSubnet(name)
+}
+
 // Run performs every check in a fixed order and derives the five-topic summary.
 // It never mutates host state.
 func Run(env Env) Report {
@@ -189,6 +202,8 @@ func Run(env Env) Report {
 
 	r.Checks = append(r.Checks, checkCgroups(env))
 	r.Checks = append(r.Checks, checkNetwork(env))
+	r.Checks = append(r.Checks, checkServiceCIDR(env))
+	r.Checks = append(r.Checks, checkNFT(env))
 	// Rootless bridge networks live inside the rootless network namespace, so
 	// firewalld on the host cannot drop their rules; the check is rootful only.
 	if env.Rootful {
@@ -605,6 +620,103 @@ func checkCgroups(env Env) Check {
 			"[Service]\nDelegate=cpu cpuset io memory pids\n" +
 			"then run: systemctl daemon-reload"
 	}
+	return c
+}
+
+// checkServiceCIDR reports whether the configured Service CIDR collides with
+// a podman subnet pool or with the subnet of an existing q8s namespace
+// network. It reads config.json, falling back to the default when the file or
+// the key is absent.
+func checkServiceCIDR(env Env) Check {
+	c := Check{ID: "service-cidr", Title: "service CIDR"}
+	cidr := servicecidr.Default
+	if env.Dirs.Data != "" {
+		path := filepath.Join(env.Dirs.Data, "config.json")
+		data, err := env.readFile(path)
+		if err == nil {
+			var cfg struct {
+				ServiceCIDR string `json:"serviceCIDR"`
+			}
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				c.Status = StatusFail
+				c.Detail = "cannot parse " + path + ": " + err.Error()
+				c.Loss = "q8s cannot tell which ClusterIP range to use"
+				c.Fix = "fix the JSON in " + path + ", then restart q8s"
+				return c
+			}
+			if cfg.ServiceCIDR != "" {
+				cidr = cfg.ServiceCIDR
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			c.Status = StatusWarn
+			c.Detail = "cannot read " + path + ": " + err.Error()
+			c.Loss = "the Service CIDR could not be checked; q8s serve also refuses an unreadable config.json"
+			c.Fix = "make " + path + " readable, then run q8s doctor again"
+			return c
+		}
+	}
+	if _, err := servicecidr.Parse(cidr); err != nil {
+		c.Status = StatusFail
+		c.Detail = err.Error()
+		c.Loss = "q8s serve refuses this serviceCIDR, so ClusterIPs cannot be allocated"
+		c.Fix = "set an IPv4 serviceCIDR in " + filepath.Join(env.Dirs.Data, "config.json") + " (the default is " + servicecidr.Default + "), then restart q8s"
+		return c
+	}
+
+	networks := make(map[string]string)
+	networkNote := ""
+	out, err := env.command("podman", "network", "ls", "--filter", managedByNetworkFilter, "--format", "{{.Name}}")
+	if err != nil {
+		networkNote = "; podman networks were not inspected: " + err.Error()
+	} else {
+		for _, name := range parsePodmanNetworkNames(out) {
+			subnet, err := env.networkSubnet(name)
+			if err != nil {
+				continue
+			}
+			networks[name] = subnet
+		}
+	}
+	if err := servicecidr.Check(cidr, podman.DefaultSubnetPools(), networks); err != nil {
+		c.Status = StatusFail
+		c.Detail = err.Error()
+		c.Loss = "ClusterIPs would be allocated inside a range podman or a namespace network already uses"
+		c.Fix = "set serviceCIDR in " + filepath.Join(env.Dirs.Data, "config.json") + " to a free IPv4 range (the default is " + servicecidr.Default + "), then restart q8s"
+		return c
+	}
+	c.Status = StatusOK
+	c.Detail = cidr + " has no overlap with podman subnet pools or namespace networks" + networkNote
+	c.Gain = "ClusterIPs are outside every podman network address"
+	return c
+}
+
+// checkNFT reports whether the nft command the Service data plane needs is
+// available. Rootless falls back to the rootless network namespace, where the
+// rules are applied.
+func checkNFT(env Env) Check {
+	c := Check{ID: "nft", Title: "nftables"}
+	out, err := env.command("nft", "--version")
+	if err != nil {
+		// A non-login shell may not have /usr/sbin on PATH.
+		out, err = env.command("/usr/sbin/nft", "--version")
+	}
+	if err != nil && !env.Rootful {
+		out, err = env.command("podman", "unshare", "--rootless-netns", "nft", "--version")
+	}
+	if err != nil {
+		c.Status = StatusFail
+		c.Detail = "nft not found"
+		c.Loss = "Service ClusterIP traffic cannot be translated to the backing pods"
+		c.Fix = "install nftables (the nft command is usually installed with netavark)"
+		return c
+	}
+	version := strings.TrimSpace(string(out))
+	if version == "" {
+		version = "available"
+	}
+	c.Status = StatusOK
+	c.Detail = version
+	c.Gain = "Service rules can be applied to the kernel"
 	return c
 }
 
