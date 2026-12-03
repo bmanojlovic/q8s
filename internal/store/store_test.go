@@ -644,6 +644,24 @@ func TestUpdatePodPhaseStateWaitingWithoutContainer(t *testing.T) {
 	if cs.State.Waiting == nil || cs.State.Waiting.Reason != "CrashLoopBackOff" {
 		t.Fatalf("state = %+v, want Waiting CrashLoopBackOff", cs.State)
 	}
+	if cs.Ready {
+		t.Errorf("Ready = true while waiting in CrashLoopBackOff")
+	}
+
+	// The restarted container runs again: it is ready (no readiness probe),
+	// although its last run ended with an error and systemd still reports
+	// that run's exit status.
+	st.UpdatePodPhaseState("default", "app", corev1.PodRunning, store.ContainerSyncState{Phase: corev1.PodRunning, Seen: true})
+	st.UpdatePodRestartInfo("default", "app", 1, "", 137, false)
+	st.UpdatePodPhaseState("default", "app", corev1.PodRunning, store.ContainerSyncState{Phase: corev1.PodRunning, Seen: true})
+	pod, _ = st.GetPod("default", "app")
+	cs = pod.Status.ContainerStatuses[0]
+	if cs.State.Running == nil || !cs.Ready {
+		t.Fatalf("restarted running container: state = %+v ready = %v, want running and ready", cs.State, cs.Ready)
+	}
+	if !store.PodReady(pod) {
+		t.Errorf("pod not Ready after its container runs again")
+	}
 }
 
 func TestUpdatePodRestartInfo(t *testing.T) {
@@ -1815,4 +1833,26 @@ func conditionTrue(pod *corev1.Pod, kind corev1.PodConditionType) bool {
 		}
 	}
 	return false
+}
+
+// TestServiceTypeDefaultsToClusterIP: kubectl expose sends no type; like
+// Kubernetes the stored Service is ClusterIP, an explicit type is kept.
+func TestServiceTypeDefaultsToClusterIP(t *testing.T) {
+	st := newStore(t)
+	for name, typ := range map[string]corev1.ServiceType{"plain": "", "np": corev1.ServiceTypeNodePort} {
+		svc, err := st.CreateService(&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec:       corev1.ServiceSpec{Type: typ, Ports: []corev1.ServicePort{{Port: 80}}},
+		})
+		if err != nil {
+			t.Fatalf("CreateService %s: %v", name, err)
+		}
+		want := typ
+		if want == "" {
+			want = corev1.ServiceTypeClusterIP
+		}
+		if svc.Spec.Type != want {
+			t.Errorf("%s: type = %q, want %q", name, svc.Spec.Type, want)
+		}
+	}
 }

@@ -476,6 +476,10 @@ func (s *Store) installSnapshotLocked(snap *snapshot) {
 	}
 	services := make(map[types.NamespacedName]*corev1.Service, len(snap.Services))
 	for _, svc := range snap.Services {
+		// Services stored before the type was defaulted get ClusterIP.
+		if svc.Spec.Type == "" {
+			svc.Spec.Type = corev1.ServiceTypeClusterIP
+		}
 		services[types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}] = svc
 	}
 	pvcs := make(map[types.NamespacedName]*corev1.PersistentVolumeClaim, len(snap.PVCs))
@@ -1789,8 +1793,12 @@ func (s *Store) UpdatePodPhaseState(ns, name string, phase corev1.PodPhase, obs 
 			}
 			s.noteRunStart(pod, cs)
 			// A health check exists when health is non-empty: Ready then needs
-			// Podman to report it healthy, not just running.
-			ready := running && !obs.Initializing && !isCrashLooping(cs) && (obs.Health == "" || obs.Health == "healthy")
+			// Podman to report it healthy, not just running. A container that
+			// runs again after a crash is ready like any other (kubelet does
+			// the same without a readiness probe); while it is down between
+			// restarts the sync loop reports it down (containerDown, or a
+			// container phase other than Running).
+			ready := running && !obs.Initializing && !inCrashLoopBackOff(cs) && (obs.Health == "" || obs.Health == "healthy")
 			if cs.Ready != ready {
 				cs.Ready = ready
 				changed = true
@@ -1862,6 +1870,13 @@ type ContainerSyncState struct {
 	// started or ready yet because the pod's init containers have not all
 	// finished. It is waiting with reason PodInitializing, as in Kubernetes.
 	Initializing bool
+}
+
+// inCrashLoopBackOff reports whether the container is currently waiting
+// between the restarts of a crash loop. Unlike isCrashLooping it is false
+// again once the restarted container runs.
+func inCrashLoopBackOff(cs *corev1.ContainerStatus) bool {
+	return cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff"
 }
 
 // isCrashLooping reports whether the container has restarted after an error.
@@ -2073,7 +2088,7 @@ func (s *Store) UpdatePodContainerPhases(ns, name string, phase corev1.PodPhase,
 				changed = true
 			}
 			s.noteRunStart(pod, &cs)
-			ready := obs.Phase == corev1.PodRunning && !obs.Initializing && !isCrashLooping(&cs) &&
+			ready := obs.Phase == corev1.PodRunning && !obs.Initializing &&
 				(obs.Health == "" || obs.Health == "healthy")
 			if cs.Ready != ready {
 				cs.Ready = ready
@@ -2322,7 +2337,7 @@ func syncInitContainerStatuses(s *Store, pod *corev1.Pod, states map[string]Cont
 // itself (and kubectl's READY count) uses only app containers.
 func initContainerReady(c corev1.Container, cs *corev1.ContainerStatus, obs ContainerSyncState) bool {
 	if quadlet.IsNativeSidecar(c) {
-		return obs.Phase == corev1.PodRunning && !isCrashLooping(cs) &&
+		return obs.Phase == corev1.PodRunning &&
 			(obs.Health == "" || obs.Health == "healthy")
 	}
 	return cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0
@@ -2868,6 +2883,11 @@ func (s *Store) CreateService(svc *corev1.Service) (*corev1.Service, error) {
 func defaultServiceFields(svc *corev1.Service) {
 	if svc.CreationTimestamp.IsZero() {
 		svc.CreationTimestamp = metav1.Now()
+	}
+	// Kubernetes defaults an unset type to ClusterIP (kubectl expose sends
+	// none); kubectl get svc shows it in the TYPE column.
+	if svc.Spec.Type == "" {
+		svc.Spec.Type = corev1.ServiceTypeClusterIP
 	}
 	// Real k8s admission defaults an unset port protocol to TCP; without it
 	// kubectl can't build the "port:nodePort/proto" PORT(S) string.
