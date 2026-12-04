@@ -592,7 +592,7 @@ func TestApplierRemovesAardvarkFileWithoutContainers(t *testing.T) {
 	stale := filepath.Join(dir, "q8s-gone")
 	q8sLine := DNSID("uid-x", "gone", "x") + " 172.30.0.9  x,x.gone,x.gone.svc,x.gone.svc.cluster.local\n"
 	for path, content := range map[string]string{
-		stale: "10.89.0.1\n" + q8sLine,
+		stale:                           "10.89.0.1\n" + q8sLine,
 		filepath.Join(dir, "q8s-empty"): "10.89.0.1\n",
 	} {
 		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
