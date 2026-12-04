@@ -938,6 +938,7 @@ func podQuadletPaths(quadletDir, ns, name string, spec *corev1.PodSpec) []string
 
 // reloadAfterRemove deletes paths then triggers a daemon-reload.
 func (s *Server) reloadAfterRemove(paths ...string) {
+	s.waitForPreStopUnits(paths)
 	for _, p := range paths {
 		os.Remove(p)
 	}
@@ -5167,6 +5168,9 @@ func (s *Server) stopPodByName(ns, name string, spec *corev1.PodSpec) {
 	for _, c := range quadlet.AllContainers(spec) {
 		s.stopUnit(names.Host(names.KindPodContainerService, ns, name, c.Name))
 	}
+	for _, c := range quadlet.AllContainers(spec) {
+		s.waitForPreStopUnit(names.Host(names.KindPodContainerService, ns, name, c.Name))
+	}
 	s.stopAndRemovePod(ns, name)
 }
 
@@ -5181,6 +5185,7 @@ func (s *Server) stopPodByName(ns, name string, spec *corev1.PodSpec) {
 // down instances linger as stopped containers forever.
 func (s *Server) stopAndRemoveUnit(unit, containerName string) {
 	s.stopUnit(unit)
+	s.waitForPreStopUnit(unit)
 	// Bounded: this runs inside HTTP DELETE handlers, and podman rm -f on a
 	// wedged container must not hold the request (and the goroutine) forever.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -7694,4 +7699,61 @@ func podWaitingReason(pod *corev1.Pod, container string) string {
 		}
 	}
 	return "ContainerCreating"
+}
+
+// preStopStopWaitCap bounds how long a delete waits for one preStop unit when
+// its file carries no TimeoutStopSec line.
+const preStopStopWaitCap = 2 * time.Minute
+
+// waitForPreStopUnits waits for the preStop container units among paths;
+// see waitForPreStopUnit.
+func (s *Server) waitForPreStopUnits(paths []string) {
+	for _, p := range paths {
+		if strings.HasSuffix(p, ".container") {
+			s.waitForPreStopUnit(strings.TrimSuffix(filepath.Base(p), ".container") + ".service")
+		}
+	}
+}
+
+// waitForPreStopUnit waits until a container unit whose file runs a preStop
+// hook has stopped. Delete paths stop units without waiting and then force
+// remove the container or the unit file; either one cuts the stop short (a
+// daemon-reload drops the remaining ExecStop commands, "current command
+// vanished from the unit file"), so the preStop hook would never run. Units
+// without preStop return at once.
+func (s *Server) waitForPreStopUnit(unit string) {
+	mgr := s.config.Manager
+	if mgr == nil || s.config.QuadletDir == "" {
+		return
+	}
+	content, err := os.ReadFile(filepath.Join(s.config.QuadletDir, strings.TrimSuffix(unit, ".service")+".container"))
+	if err != nil || !strings.Contains(string(content), " hook prestop\n") {
+		return
+	}
+	wait := preStopStopWaitCap
+	for _, line := range strings.Split(string(content), "\n") {
+		if v, ok := strings.CutPrefix(line, "TimeoutStopSec="); ok {
+			if secs, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && secs > 0 {
+				wait = time.Duration(secs)*time.Second + 5*time.Second
+			}
+		}
+	}
+	// A stop job that was just queued may still show "active" for a moment;
+	// a unit nobody is stopping stays active, so only a short grace is given
+	// before the stop must have begun.
+	start := time.Now()
+	deadline := start.Add(wait)
+	for time.Now().Before(deadline) {
+		state, err := mgr.UnitState(unit)
+		if err != nil || state == nil {
+			return
+		}
+		if state.Active == "active" && time.Since(start) > 2*time.Second {
+			return
+		}
+		if state.Active != "active" && state.Active != "deactivating" {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
