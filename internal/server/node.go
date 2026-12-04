@@ -92,12 +92,19 @@ func (s *Server) nodeObject() *corev1.Node {
 	return &node
 }
 
+// nodeName is the name of the single synthetic node: the local hostname,
+// verbatim (no lowercasing, as the kubelet uses it).
+func nodeName() string {
+	hostname, _ := os.Hostname()
+	return hostname
+}
+
 // nodeDocument builds the JSON shape of the single synthetic node representing
 // the local machine. Hostname, OS, architecture, and kernel version are read
 // from the system at request time; kubelet version mirrors the API server
 // version.
 func (s *Server) nodeDocument() map[string]interface{} {
-	hostname, _ := os.Hostname()
+	hostname := nodeName()
 	var uts unix.Utsname
 	_ = unix.Uname(&uts)
 

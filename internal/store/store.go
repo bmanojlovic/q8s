@@ -60,6 +60,11 @@ type Store struct {
 	mu       sync.RWMutex
 	saveMu   sync.Mutex // serialises file writes
 	dataFile string
+	// nodeName and nodeIP identify the single synthetic node every scheduled
+	// pod is bound to. They are process state, derived from the host, never
+	// loaded from or written to the store file.
+	nodeName string
+	nodeIP   string
 	// lastGood is the JSON of the state that was last successfully written
 	// to dataFile (or loaded from it). A failed write restores the in-memory
 	// maps from it so memory never gets ahead of disk.
@@ -279,6 +284,20 @@ func (s *Store) DataDir() string {
 	return filepath.Dir(s.dataFile)
 }
 
+// SetNode records the single synthetic node's name and InternalIP. Every
+// stored pod that is already scheduled is bound to it immediately, and every
+// later pod write and read applies the same binding (see bindPodToNodeLocked).
+// The values are process state and are never persisted.
+func (s *Store) SetNode(name, ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nodeName = name
+	s.nodeIP = ip
+	for _, pod := range s.pods {
+		s.bindPodToNodeLocked(pod, podHasStatusIP(pod))
+	}
+}
+
 // SetServiceCIDR selects the IPv4 range ClusterIPs are allocated from. It must
 // be called before Services are created or migrated. An invalid or IPv6 range
 // is an error, so `q8s serve` can refuse to start.
@@ -472,6 +491,7 @@ func (s *Store) keepCorruptStoreFile() {
 func (s *Store) installSnapshotLocked(snap *snapshot) {
 	pods := make(map[types.NamespacedName]*corev1.Pod, len(snap.Pods))
 	for _, p := range snap.Pods {
+		s.bindPodToNodeLocked(p, podHasStatusIP(p))
 		pods[types.NamespacedName{Namespace: p.Namespace, Name: p.Name}] = p
 	}
 	services := make(map[types.NamespacedName]*corev1.Service, len(snap.Services))
@@ -1547,13 +1567,107 @@ func (s *Store) checkGeneratedNamesLocked(kind, namespace, name string, candidat
 
 // --- Pods ---
 
+// podHasStatusIP reports whether a pod already has the pod address that the
+// host address is reported together with.
+func podHasStatusIP(pod *corev1.Pod) bool {
+	return pod.Status.PodIP != "" || len(pod.Status.PodIPs) > 0
+}
+
+// podUnschedulable reports whether the pod carries the PodScheduled=False,
+// reason Unschedulable condition q8s writes for a pod that cannot be placed.
+// Such a pod has no node binding, as in Kubernetes.
+func podUnschedulable(pod *corev1.Pod) bool {
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse && cond.Reason == "Unschedulable" {
+			return true
+		}
+	}
+	return false
+}
+
+// bindPodToNodeLocked applies the single node's identity to a pod: a
+// scheduled pod gets spec.nodeName, and, when withHostIP is set, the node
+// InternalIP in status.hostIP and status.hostIPs. An unschedulable pod keeps
+// no binding. A nodeName or hostIP the caller supplied is left alone unless it
+// is exactly the value this server owns. The caller must hold s.mu (shared or
+// exclusive, when pod is not a stored object).
+func (s *Store) bindPodToNodeLocked(pod *corev1.Pod, withHostIP bool) bool {
+	if pod == nil || s.nodeName == "" {
+		return false
+	}
+	changed := false
+	if podUnschedulable(pod) {
+		if pod.Spec.NodeName == s.nodeName {
+			pod.Spec.NodeName = ""
+			changed = true
+		}
+		if s.nodeIP != "" {
+			if pod.Status.HostIP == s.nodeIP {
+				pod.Status.HostIP = ""
+				changed = true
+			}
+			kept := pod.Status.HostIPs[:0]
+			for _, hostIP := range pod.Status.HostIPs {
+				if hostIP.IP == s.nodeIP {
+					changed = true
+					continue
+				}
+				kept = append(kept, hostIP)
+			}
+			if len(kept) == 0 {
+				pod.Status.HostIPs = nil
+			} else {
+				pod.Status.HostIPs = kept
+			}
+		}
+		return changed
+	}
+	if pod.Spec.NodeName == "" {
+		pod.Spec.NodeName = s.nodeName
+		changed = true
+	}
+	if !withHostIP || s.nodeIP == "" {
+		return changed
+	}
+	if pod.Status.HostIP != s.nodeIP {
+		pod.Status.HostIP = s.nodeIP
+		changed = true
+	}
+	if len(pod.Status.HostIPs) != 1 || pod.Status.HostIPs[0].IP != s.nodeIP {
+		pod.Status.HostIPs = []corev1.HostIP{{IP: s.nodeIP}}
+		changed = true
+	}
+	return changed
+}
+
+// BindPodToNode applies the node binding to a pod that is not stored, such as
+// a Job or CronJob run pod derived from the journal. Those pods are already
+// scheduled, so they get status.hostIP even when q8s cannot know their dynamic
+// pod address.
+func (s *Store) BindPodToNode(pod *corev1.Pod) {
+	if pod == nil {
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	s.bindPodToNodeLocked(pod, true)
+}
+
+// podView returns the API shape of a stored pod with defaulting and the node
+// binding applied. The caller must hold s.mu.
+func (s *Store) podView(pod *corev1.Pod) *corev1.Pod {
+	out := podWithDefaults(pod.DeepCopy())
+	s.bindPodToNodeLocked(out, podHasStatusIP(out))
+	return out
+}
+
 // AllPods returns all pods across all namespaces.
 func (s *Store) AllPods() []*corev1.Pod {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	result := make([]*corev1.Pod, 0, len(s.pods))
 	for _, p := range s.pods {
-		result = append(result, podWithDefaults(p.DeepCopy()))
+		result = append(result, s.podView(p))
 	}
 	return result
 }
@@ -1565,7 +1679,7 @@ func (s *Store) Pods(ns string) []*corev1.Pod {
 	var result []*corev1.Pod
 	for key, p := range s.pods {
 		if key.Namespace == ns {
-			result = append(result, podWithDefaults(p.DeepCopy()))
+			result = append(result, s.podView(p))
 		}
 	}
 	return result
@@ -1593,6 +1707,7 @@ func (s *Store) CreatePod(pod *corev1.Pod) (*corev1.Pod, error) {
 		if pod.CreationTimestamp.IsZero() {
 			pod.CreationTimestamp = metav1.Now()
 		}
+		s.bindPodToNodeLocked(pod, podHasStatusIP(pod))
 		s.pods[key] = pod
 		out = pod.DeepCopy()
 		return true, nil
@@ -1614,7 +1729,7 @@ func (s *Store) GetPod(ns, name string) (*corev1.Pod, error) {
 	if !ok {
 		return nil, fmt.Errorf("pod %q not found in namespace %q", name, ns)
 	}
-	return podWithDefaults(pod.DeepCopy()), nil
+	return s.podView(pod), nil
 }
 
 // DeletePod deletes a pod.
@@ -1657,9 +1772,17 @@ func (s *Store) UpdatePod(pod *corev1.Pod) (*corev1.Pod, error) {
 			ownerKind, ownerName); err != nil {
 			return false, err
 		}
+		// spec.nodeName is set by scheduling and is immutable, as in Kubernetes.
+		// q8s has no update-validation machinery for pod spec fields yet, so a
+		// request that tries to change a node name the server already set keeps
+		// the stored value instead of being rejected.
+		if existing.Spec.NodeName != "" {
+			pod.Spec.NodeName = existing.Spec.NodeName
+		}
 		// A pod read through GetPod carries the API server defaults; compare
 		// against the same shape so a PUT of an unchanged pod is a no-op.
 		podWithDefaults(pod)
+		s.bindPodToNodeLocked(pod, podHasStatusIP(pod))
 		existingDefaulted := podWithDefaults(existing.DeepCopy())
 		if updateUnchanged(existingDefaulted, pod, false) {
 			out = existingDefaulted.DeepCopy()
@@ -1701,6 +1824,11 @@ func (s *Store) SyncPodTemplate(pod *corev1.Pod) bool {
 		// only difference.
 		incomingSpec := *pod.Spec.DeepCopy()
 		incomingSpec.EphemeralContainers = append([]corev1.EphemeralContainer(nil), existing.Spec.EphemeralContainers...)
+		// The node binding is server-owned, not part of the Deployment
+		// template: keep the stored nodeName across a template sync.
+		if existing.Spec.NodeName != "" {
+			incomingSpec.NodeName = existing.Spec.NodeName
+		}
 		if reflect.DeepEqual(existing.Spec, incomingSpec) &&
 			reflect.DeepEqual(existing.Labels, pod.Labels) &&
 			reflect.DeepEqual(existing.Annotations, pod.Annotations) &&
@@ -1712,6 +1840,7 @@ func (s *Store) SyncPodTemplate(pod *corev1.Pod) bool {
 		updated.Labels = copyStringMap(pod.Labels)
 		updated.Annotations = copyStringMap(pod.Annotations)
 		updated.OwnerReferences = append([]metav1.OwnerReference(nil), pod.OwnerReferences...)
+		s.bindPodToNodeLocked(updated, podHasStatusIP(updated))
 		updated.ResourceVersion = s.incRV()
 		s.pods[key] = updated
 		return true, nil
@@ -1841,10 +1970,11 @@ func (s *Store) UpdatePodIP(ns, name, ip string) {
 			return false, nil
 		}
 		if pod.Status.PodIP != "" {
-			return false, nil
+			return s.bindPodToNodeLocked(pod, true), nil
 		}
 		pod.Status.PodIP = ip
 		pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
+		s.bindPodToNodeLocked(pod, true)
 		pod.ResourceVersion = s.incRV()
 		return true, nil
 	})

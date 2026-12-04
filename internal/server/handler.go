@@ -1144,6 +1144,13 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		if ready {
 			s.generatePodQuadlet(created)
 		}
+		// The render path can mark the pod unschedulable (device, address or
+		// configuration wait), which also removes its node binding. Answer with
+		// the stored object so the create response reports what a following GET
+		// would return.
+		if current, err := s.config.Store.GetPod(ns, created.Name); err == nil {
+			created = current
+		}
 		s.regenerateIngressConfigs(ns)
 		s.serviceNetworkChanged(ns)
 		encode(w, created, http.StatusCreated)

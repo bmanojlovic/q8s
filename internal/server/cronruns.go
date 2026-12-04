@@ -383,6 +383,12 @@ func (s *Server) cronRunObjectFor(cj *batchv1.CronJob, run cronruns.Run, jobName
 		},
 		Spec: *podSpec,
 	}
+	if s.config.Store != nil {
+		// CronJob run Pods are scheduled on the single node even though their
+		// dynamic pod address is unknown; the deferred call runs after the
+		// status below is filled in.
+		defer s.config.Store.BindPodToNode(pod)
+	}
 	pod.Status.StartTime = &start
 	if pod.Spec.SecurityContext == nil {
 		pod.Spec.SecurityContext = &corev1.PodSecurityContext{}

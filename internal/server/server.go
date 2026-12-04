@@ -155,6 +155,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Store == nil {
 		return nil, fmt.Errorf("store is required")
 	}
+	// The store owns the pod node binding: it applies this node's name and
+	// InternalIP to every pod it writes or returns, derived pods included.
+	cfg.Store.SetNode(nodeName(), getInternalIP())
 	if err := quadlet.ValidateDevices(cfg.Devices); err != nil {
 		return nil, fmt.Errorf("invalid devices: %w", err)
 	}

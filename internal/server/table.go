@@ -86,6 +86,7 @@ var podColumns = []columnDef{
 	{Name: "Status", Type: "string", Description: "Pod phase", Priority: 0},
 	{Name: "Restarts", Type: "string", Description: "Restart count", Priority: 0},
 	{Name: "Age", Type: "string", Description: "Time since creation", Priority: 0},
+	{Name: "Node", Type: "string", Description: "Node name", Priority: 1},
 }
 
 func podsToTable(pods []*corev1.Pod, rv string) *table {
@@ -127,6 +128,7 @@ func podsToTable(pods []*corev1.Pod, rv string) *table {
 				podStatus(p),
 				restartsCell,
 				age(p.CreationTimestamp.Time),
+				p.Spec.NodeName,
 			},
 			Object: partialMeta{Kind: "Pod", APIVersion: "v1", Metadata: p.ObjectMeta},
 		})

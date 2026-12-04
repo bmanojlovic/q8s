@@ -286,6 +286,12 @@ func (s *Server) jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Po
 		},
 		Spec: *podSpec,
 	}
+	if s.config.Store != nil {
+		// The derived Pod is already scheduled on the single node. The deferred
+		// call runs after the status below is filled in, and leaves an
+		// unschedulable (device/address wait) Pod unbound.
+		defer s.config.Store.BindPodToNode(pod)
+	}
 	if pod.Spec.SecurityContext == nil {
 		pod.Spec.SecurityContext = &corev1.PodSecurityContext{}
 	}

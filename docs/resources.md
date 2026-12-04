@@ -738,6 +738,20 @@ Kubernetes. It is not attached to a namespace network. It is a Service
 backend at the node address (rootful) or `hostGatewayIP` (rootless), as
 described in [Services](#services).
 
+Every pod q8s can place carries the single node's identity. `spec.nodeName` is
+the node name (the local hostname, the same value as the node
+`metadata.name`), and once the pod has a `status.podIP` its `status.hostIP`
+and `status.hostIPs` (`[{ip: <hostIP>}]`) report the node `InternalIP`. This is
+true for Pods, Deployment replica Pods, Job run Pods and CronJob run Pods, and
+`kubectl get pods -o wide` shows the node in its NODE column. A `hostNetwork`
+pod therefore has `status.hostIP` and `status.podIP` both equal to the node
+`InternalIP`. A pod that cannot be scheduled, for example one waiting for a
+host device or for a free address in a full namespace subnet, has a
+`PodScheduled=False` condition, reason `Unschedulable`, and carries neither
+`spec.nodeName` nor `status.hostIP`; it gets both once the wait is cleared.
+`spec.nodeName` is immutable: an update or patch that tries to change a node
+name q8s already set keeps the stored value.
+
 A hostNetwork pod with `dnsPolicy: ClusterFirstWithHostNet` also gets
 `AddHost=` entries for every Service with a ClusterIP in its namespace:
 `svc`, `svc.ns`, `svc.ns.svc` and `svc.ns.svc.cluster.local`. Rootful the

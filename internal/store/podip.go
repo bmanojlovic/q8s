@@ -69,11 +69,17 @@ func (s *Store) AssignPodIP(ns, name, subnet, preferred string) (string, error) 
 			return false, err
 		}
 		assigned = ip
+		bound := s.bindPodToNodeLocked(pod, true)
 		if pod.Status.PodIP == ip && len(pod.Status.PodIPs) == 1 && pod.Status.PodIPs[0].IP == ip {
-			return false, nil
+			if !bound {
+				return false, nil
+			}
+			pod.ResourceVersion = s.incRV()
+			return true, nil
 		}
 		pod.Status.PodIP = ip
 		pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
+		s.bindPodToNodeLocked(pod, true)
 		pod.ResourceVersion = s.incRV()
 		return true, nil
 	})
@@ -149,11 +155,17 @@ func (s *Store) SetPodIP(ns, name, ip string) error {
 		if !ok {
 			return false, fmt.Errorf("pod %q not found in namespace %q", name, ns)
 		}
+		bound := s.bindPodToNodeLocked(pod, true)
 		if pod.Status.PodIP == ip && len(pod.Status.PodIPs) == 1 && pod.Status.PodIPs[0].IP == ip {
-			return false, nil
+			if !bound {
+				return false, nil
+			}
+			pod.ResourceVersion = s.incRV()
+			return true, nil
 		}
 		pod.Status.PodIP = ip
 		pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
+		s.bindPodToNodeLocked(pod, true)
 		pod.ResourceVersion = s.incRV()
 		return true, nil
 	})
