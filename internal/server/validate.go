@@ -741,15 +741,44 @@ func validateSingleContainer(kind string, spec *corev1.PodSpec, allowMultipleCon
 // outside their own namespace.
 const annAttachAllNetworks = quadlet.AnnotationAttachAllNetworks
 
+// podSpecValidation carries the object-specific parts of pod spec validation:
+// where the pod spec lives in the object (for Kubernetes-style field paths in
+// messages) and the downward API env field paths this workload kind cannot
+// resolve when its unit is rendered.
+type podSpecValidation struct {
+	fieldPath string
+	envDenied map[string]string
+}
+
+// podTemplateSpecFieldPath is the path of the pod spec inside the object named
+// by the kind string validatePodAnnotations receives. Jobs and CronJobs call
+// validatePodSpecShape directly with their full path.
+func podTemplateSpecFieldPath(kind string) string {
+	if strings.HasPrefix(kind, "deployment") {
+		return "spec.template.spec"
+	}
+	return "spec"
+}
+
 // validatePodSpecShape applies the q8s-only pod spec restrictions shared by
 // Pods, Deployments, Jobs and CronJobs. Besides the probe shapes, it rejects
 // a user volume mount at the path reserved for the ServiceAccount workload
 // directory, which would collide with the mount q8s adds for opted-in pods.
-func validatePodSpecShape(kind string, spec *corev1.PodSpec) error {
+func validatePodSpecShape(kind string, spec *corev1.PodSpec, values ...podSpecValidation) error {
+	validation := podSpecValidation{fieldPath: "spec"}
+	if len(values) > 0 {
+		validation = values[0]
+		if validation.fieldPath == "" {
+			validation.fieldPath = "spec"
+		}
+	}
 	if err := validateContainerRestartPolicies(kind, spec); err != nil {
 		return err
 	}
 	if err := validateContainerNamesUnique(kind, spec); err != nil {
+		return err
+	}
+	if err := validatePodEnvSources(validation.fieldPath, spec, validation.envDenied); err != nil {
 		return err
 	}
 	if err := validateWorkloadMountConflict(kind, spec); err != nil {
@@ -972,7 +1001,7 @@ func validatePodAnnotations(kind string, spec *corev1.PodSpec, labels, annotatio
 	if err := validateUserNSSizeAnnotation(kind, annotations); err != nil {
 		return err
 	}
-	if err := validatePodSpecShape(kind, spec); err != nil {
+	if err := validatePodSpecShape(kind, spec, podSpecValidation{fieldPath: podTemplateSpecFieldPath(kind)}); err != nil {
 		return err
 	}
 	podShape := quadlet.IsPodShape(spec)

@@ -3599,7 +3599,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
-		if err := validatePodSpecShape("job spec.template.spec", &job.Spec.Template.Spec); err != nil {
+		if err := validatePodSpecShape("job spec.template.spec", &job.Spec.Template.Spec, podSpecValidation{fieldPath: "spec.template.spec"}); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -3657,7 +3657,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
-		if err := validatePodSpecShape("job spec.template.spec", &job.Spec.Template.Spec); err != nil {
+		if err := validatePodSpecShape("job spec.template.spec", &job.Spec.Template.Spec, podSpecValidation{fieldPath: "spec.template.spec"}); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -3756,7 +3756,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
-		if err := validatePodSpecShape("job spec.template.spec", &patched.Spec.Template.Spec); err != nil {
+		if err := validatePodSpecShape("job spec.template.spec", &patched.Spec.Template.Spec, podSpecValidation{fieldPath: "spec.template.spec"}); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -3883,7 +3883,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
-		if err := validatePodSpecShape("cronjob spec.jobTemplate.spec.template.spec", &cj.Spec.JobTemplate.Spec.Template.Spec); err != nil {
+		if err := validatePodSpecShape("cronjob spec.jobTemplate.spec.template.spec", &cj.Spec.JobTemplate.Spec.Template.Spec, cronJobPodSpecValidation(&cj.Spec.JobTemplate.Spec.Template.Spec)); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -3936,7 +3936,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
-		if err := validatePodSpecShape("cronjob spec.jobTemplate.spec.template.spec", &cj.Spec.JobTemplate.Spec.Template.Spec); err != nil {
+		if err := validatePodSpecShape("cronjob spec.jobTemplate.spec.template.spec", &cj.Spec.JobTemplate.Spec.Template.Spec, cronJobPodSpecValidation(&cj.Spec.JobTemplate.Spec.Template.Spec)); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -4026,7 +4026,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
-		if err := validatePodSpecShape("cronjob spec.jobTemplate.spec.template.spec", &patched.Spec.JobTemplate.Spec.Template.Spec); err != nil {
+		if err := validatePodSpecShape("cronjob spec.jobTemplate.spec.template.spec", &patched.Spec.JobTemplate.Spec.Template.Spec, cronJobPodSpecValidation(&patched.Spec.JobTemplate.Spec.Template.Spec)); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -6851,12 +6851,13 @@ func (s *Server) removeSecretFiles(sec *corev1.Secret) {
 // value.
 func (s *Server) resolveEnvFrom(pod *corev1.Pod) (*corev1.Pod, string, error) {
 	copied := pod.DeepCopy()
+	facts := s.downwardEnvFactsForPod(copied)
 	// Init containers are rendered with the same env handling as app
 	// containers, so their references must be resolved into the pod copy too.
 	groups := [][]corev1.Container{copied.Spec.InitContainers, copied.Spec.Containers}
 	secretNames := map[string]bool{}
 	for _, group := range groups {
-		names, err := s.resolveContainerEnv(pod.Namespace, group)
+		names, err := s.resolveContainerEnv(pod.Namespace, group, &copied.Spec, facts)
 		if err != nil {
 			return nil, "", err
 		}
@@ -6875,10 +6876,11 @@ func (s *Server) resolveEnvFrom(pod *corev1.Pod) (*corev1.Pod, string, error) {
 // resolvedJobEnv is resolveEnvFrom for a Job's pod template.
 func (s *Server) resolvedJobEnv(job *batchv1.Job) (*batchv1.Job, string, error) {
 	resolved := job.DeepCopy()
+	facts := downwardEnvFactsForJob(job)
 	groups := [][]corev1.Container{resolved.Spec.Template.Spec.InitContainers, resolved.Spec.Template.Spec.Containers}
 	secretNames := map[string]bool{}
 	for _, group := range groups {
-		names, err := s.resolveContainerEnv(resolved.Namespace, group)
+		names, err := s.resolveContainerEnv(resolved.Namespace, group, &resolved.Spec.Template.Spec, facts)
 		if err != nil {
 			return nil, "", err
 		}
@@ -6897,11 +6899,12 @@ func (s *Server) resolvedJobEnv(job *batchv1.Job) (*batchv1.Job, string, error) 
 // resolvedCronJobEnv is resolveEnvFrom for a CronJob's pod template.
 func (s *Server) resolvedCronJobEnv(cj *batchv1.CronJob) (*batchv1.CronJob, string, error) {
 	resolved := cj.DeepCopy()
+	facts := downwardEnvFactsForCronJob(cj)
 	spec := &resolved.Spec.JobTemplate.Spec.Template.Spec
 	groups := [][]corev1.Container{spec.InitContainers, spec.Containers}
 	secretNames := map[string]bool{}
 	for _, group := range groups {
-		names, err := s.resolveContainerEnv(resolved.Namespace, group)
+		names, err := s.resolveContainerEnv(resolved.Namespace, group, spec, facts)
 		if err != nil {
 			return nil, "", err
 		}
@@ -6996,16 +6999,18 @@ func (s *Server) refreshCronJobsUsingEnvSource(ns, secretName, configMapName str
 	}
 }
 
-// resolveContainerEnv resolves Env[i].ValueFrom.{ConfigMapKeyRef,SecretKeyRef}
-// and EnvFrom references in place. The quadlet generator only ever emits
-// env.Value verbatim, so an unresolved ValueFrom silently renders as an
-// empty Environment= line (confirmed live 2026-08-29: APP_VIEW_TOKEN etc.
-// all came out blank, and the app exited 0 on missing config instead of
-// crash-looping visibly). Returns the set of env var names whose value came
-// from a Secret, so callers can route them to a 0600 EnvironmentFile instead
-// of the world-readable-ish quadlet .container file, and errors out if a
-// non-optional ref can't be resolved instead of leaving it silently blank.
-func (s *Server) resolveContainerEnv(ns string, containers []corev1.Container) (map[string]bool, error) {
+// resolveContainerEnv resolves Env[i].ValueFrom.{ConfigMapKeyRef,SecretKeyRef,
+// FieldRef,ResourceFieldRef} and EnvFrom references in place. The quadlet
+// generator only ever emits env.Value verbatim, so an unresolved ValueFrom
+// silently renders as an empty Environment= line (confirmed live 2026-08-29:
+// APP_VIEW_TOKEN etc. all came out blank, and the app exited 0 on missing
+// config instead of crash-looping visibly). Returns the set of env var names
+// whose value came from a Secret, so callers can route them to a 0600
+// EnvironmentFile instead of the world-readable-ish quadlet .container file,
+// and errors out if a non-optional ref can't be resolved instead of leaving it
+// silently blank. spec and facts supply the pod facts a downward API env
+// reference resolves from.
+func (s *Server) resolveContainerEnv(ns string, containers []corev1.Container, spec *corev1.PodSpec, facts downwardEnvFacts) (map[string]bool, error) {
 	secretNames := map[string]bool{}
 	for ci := range containers {
 		c := &containers[ci]
@@ -7046,6 +7051,20 @@ func (s *Server) resolveContainerEnv(ns string, containers []corev1.Container) (
 				}
 				ev.Value = v
 				secretNames[ev.Name] = true
+			}
+			if ref := ev.ValueFrom.FieldRef; ref != nil {
+				v, err := downwardFieldRefValue(facts, ref)
+				if err != nil {
+					return nil, fmt.Errorf("env %s: %w", ev.Name, err)
+				}
+				ev.Value = v
+			}
+			if ref := ev.ValueFrom.ResourceFieldRef; ref != nil {
+				v, err := downwardResourceFieldRefValue(spec, c.Name, ref)
+				if err != nil {
+					return nil, fmt.Errorf("env %s: %w", ev.Name, err)
+				}
+				ev.Value = v
 			}
 			ev.ValueFrom = nil
 		}

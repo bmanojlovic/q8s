@@ -574,6 +574,47 @@ Only `metadata.labels` values that satisfy the Kubernetes label rule are
 stored, because pod labels are copied onto the generated container as a
 whitespace-separated `Label=` list.
 
+### Downward API (env)
+
+An env `valueFrom` must set exactly one of `configMapKeyRef`, `secretKeyRef`,
+`fieldRef` or `resourceFieldRef`. Any other shape, including two sources in
+one `valueFrom` or a `valueFrom` with no source, is rejected with 422.
+
+`valueFrom.fieldRef.fieldPath` accepts the same values Kubernetes accepts for
+env:
+
+- `metadata.name`, `metadata.namespace`, `metadata.uid`
+- `metadata.labels['<key>']`, `metadata.annotations['<key>']`
+- `spec.nodeName`, `spec.serviceAccountName`
+- `status.hostIP`, `status.hostIPs`, `status.podIP`, `status.podIPs`
+
+`fieldRef.apiVersion`, if set, must be `v1`. The list forms (`status.podIPs`
+and `status.hostIPs`) are comma-separated, as the kubelet renders them. A
+Deployment replica reads its own name, UID and pod address, not the
+Deployment's. A hostNetwork pod reports the node InternalIP as its pod IP. An
+unset `spec.serviceAccountName` resolves to `default`.
+
+`valueFrom.resourceFieldRef.resource` accepts `limits.cpu`, `limits.memory`,
+`limits.ephemeral-storage`, `requests.cpu`, `requests.memory` and
+`requests.ephemeral-storage`. `divisor` defaults to `1` (cores for CPU, bytes
+for memory and ephemeral-storage), and the value is the quantity divided by
+the divisor, rounded up to an integer. `containerName` defaults to the
+container the env belongs to and otherwise must name a container of the same
+pod. A missing request defaults to the limit, and a missing limit falls back
+to the node capacity.
+
+A Job run pod is named `<job>-run` and its UID and fixed address are derived
+before the unit is rendered, so every supported field resolves for a Job. A
+CronJob run pod is only named and addressed when the timer fires, so
+`metadata.name`, `metadata.uid`, `status.podIP` and `status.podIPs` are
+rejected with 422 for a CronJob template (a hostNetwork CronJob still resolves
+its pod IP, which is the node InternalIP). Labels and annotations resolve from
+the pod or pod template at render time; a later patch of a running pod's
+labels or annotations is not propagated into env, as in Kubernetes.
+
+A `downwardAPI` volume is still rejected with 422; only env `fieldRef` and
+`resourceFieldRef` are supported by this section.
+
 ## Container lifecycle hooks
 
 `lifecycle.preStop` and `lifecycle.postStart` are supported on the app
