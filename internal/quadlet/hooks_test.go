@@ -195,3 +195,111 @@ func TestSetHookBinaryValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func lifecycleExec(command ...string) *corev1.Lifecycle {
+	return &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: command}}}
+}
+
+func TestPreStopHookLinesAndStopBudget(t *testing.T) {
+	setTestHookBinary(t)
+	pod := simplePod("default", "app", "busybox:1.36")
+	grace := int64(20)
+	pod.Spec.TerminationGracePeriodSeconds = &grace
+	pod.Spec.Containers[0].Lifecycle = lifecycleExec("sh", "-c", "touch /tmp/drained")
+	out := string(mustContainer(t, pod, ""))
+
+	// The postStart line has to come after the fixed post hook; the preStop
+	// line is written before quadlet's generated ExecStop=podman rm line,
+	// because quadlet appends its generated [Service] directives after the
+	// section q8s writes.
+	assertContains(t, out, hookLines()+
+		"ExecStop=-"+testHookBinary+" hook prestop\n"+
+		"TimeoutStopSec=35\n")
+	assertNotContains(t, out, "/tmp/drained")
+}
+
+func TestPostStartHookLine(t *testing.T) {
+	setTestHookBinary(t)
+	pod := simplePod("default", "app", "busybox:1.36")
+	pod.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{
+		PostStart: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}},
+	}
+	out := string(mustContainer(t, pod, ""))
+	assertContains(t, out, hookLines()+"ExecStartPost="+testHookBinary+" hook poststart\n")
+	assertNotContains(t, out, "ExecStop=")
+	assertNotContains(t, out, "TimeoutStopSec=")
+}
+
+func TestPreStopDefaultStopBudget(t *testing.T) {
+	setTestHookBinary(t)
+	pod := simplePod("default", "app", "busybox:1.36")
+	pod.Spec.Containers[0].Lifecycle = lifecycleExec("true")
+	out := string(mustContainer(t, pod, ""))
+	assertContains(t, out, "TimeoutStopSec=45\n")
+}
+
+func TestLifecycleOnInitContainers(t *testing.T) {
+	setTestHookBinary(t)
+	always := corev1.ContainerRestartPolicyAlways
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "multi", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: "init", Image: "busybox:1.36", Lifecycle: lifecycleExec("true")},
+			},
+			Containers: []corev1.Container{{Name: "app", Image: "busybox:1.36"}},
+		},
+	}
+	if _, err := quadlet.PodUnits("multi", pod, "", nil, nil, "", nil); err == nil || !strings.Contains(err.Error(), "lifecycle is not supported on init containers") {
+		t.Fatalf("plain init container lifecycle error = %v", err)
+	}
+
+	pod.Spec.InitContainers = []corev1.Container{{
+		Name:          "sidecar",
+		Image:         "busybox:1.36",
+		RestartPolicy: &always,
+		Lifecycle:     lifecycleExec("true"),
+	}}
+	files, err := quadlet.PodUnits("multi", pod, "", nil, nil, "", nil)
+	if err != nil {
+		t.Fatalf("PodUnits with a native sidecar lifecycle: %v", err)
+	}
+	assertContains(t, string(files["default_multi_sidecar.container"]), "ExecStop=-"+testHookBinary+" hook prestop\n")
+	assertContains(t, string(files["default_multi_app.container"]), hookLines())
+	assertNotContains(t, string(files["default_multi_app.container"]), " hook prestop")
+}
+
+func TestJobAndCronJobLifecycleHookLines(t *testing.T) {
+	setTestHookBinary(t)
+	lifecycle := lifecycleExec("true")
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "batch", Namespace: "default"},
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers:    []corev1.Container{{Name: "worker", Image: "busybox:1.36", Lifecycle: lifecycle}},
+		}}},
+	}
+	out, err := quadlet.JobContainer("batch", job, "", nil, "")
+	if err != nil {
+		t.Fatalf("JobContainer: %v", err)
+	}
+	assertContains(t, string(out), "ExecStop=-"+testHookBinary+" hook prestop\n")
+	assertContains(t, string(out), "TimeoutStopSec=45\n")
+
+	cj := &batchv1.CronJob{
+		ObjectMeta: metav1.ObjectMeta{Name: "nightly", Namespace: "default"},
+		Spec: batchv1.CronJobSpec{
+			Schedule: "* * * * *",
+			JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers:    []corev1.Container{{Name: "task", Image: "busybox:1.36", Lifecycle: lifecycle}},
+			}}}},
+		},
+	}
+	out, err = quadlet.CronContainer("nightly", cj, "", nil, "")
+	if err != nil {
+		t.Fatalf("CronContainer: %v", err)
+	}
+	assertContains(t, string(out), "ExecStop=-"+testHookBinary+" hook prestop\n")
+	assertContains(t, string(out), "TimeoutStopSec=45\n")
+}

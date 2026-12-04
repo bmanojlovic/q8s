@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"q8s/internal/quadlet"
 )
 
@@ -378,5 +379,111 @@ func TestValidatePodSpecShapeChecksSysctls(t *testing.T) {
 	hostNetwork.HostNetwork = true
 	if err := validatePodSpecShape("pod", hostNetwork); err == nil || !strings.Contains(err.Error(), "hostNetwork") {
 		t.Fatalf("net sysctl with hostNetwork: got %v", err)
+	}
+}
+
+func TestValidatePodLifecycle(t *testing.T) {
+	execHandler := func(command ...string) *corev1.LifecycleHandler {
+		return &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: command}}
+	}
+	httpHandler := func(get *corev1.HTTPGetAction) *corev1.LifecycleHandler {
+		return &corev1.LifecycleHandler{HTTPGet: get}
+	}
+	sleepHandler := func(seconds int64) *corev1.LifecycleHandler {
+		return &corev1.LifecycleHandler{Sleep: &corev1.SleepAction{Seconds: seconds}}
+	}
+	spec := func(handler *corev1.LifecycleHandler) *corev1.PodSpec {
+		return &corev1.PodSpec{Containers: []corev1.Container{{
+			Name:      "demo-app",
+			Image:     "nginx:latest",
+			Lifecycle: &corev1.Lifecycle{PostStart: handler},
+		}}}
+	}
+	tests := []struct {
+		name    string
+		handler *corev1.LifecycleHandler
+		wantErr string
+	}{
+		{"exec", execHandler("sh", "-c", "touch /tmp/ready"), ""},
+		{"sleep zero", sleepHandler(0), ""},
+		{"sleep at the grace period", sleepHandler(30), ""},
+		{"no action", &corev1.LifecycleHandler{}, "has no action"},
+		{"two actions", &corev1.LifecycleHandler{
+			Exec:  &corev1.ExecAction{Command: []string{"true"}},
+			Sleep: &corev1.SleepAction{Seconds: 0},
+		}, "more than one action"},
+		{"empty exec", execHandler(), "empty command"},
+		{"NUL in exec", execHandler("sh", "-c", "a\x00b"), "NUL"},
+		{"tcpSocket", &corev1.LifecycleHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8080)}}, "tcpSocket lifecycle hooks are not supported"},
+		{"sleep negative", sleepHandler(-1), "must not be negative"},
+		{"sleep beyond grace", sleepHandler(31), "exceeds terminationGracePeriodSeconds 30"},
+		{"httpGet bad host", httpHandler(&corev1.HTTPGetAction{Port: intstr.FromInt32(8080), Host: "example.com"}), "not an IP literal"},
+		{"httpGet bad port", httpHandler(&corev1.HTTPGetAction{Port: intstr.FromInt32(0)}), "port 0 is invalid"},
+		{"httpGet control header", httpHandler(&corev1.HTTPGetAction{
+			Port:        intstr.FromInt32(8080),
+			HTTPHeaders: []corev1.HTTPHeader{{Name: "X-Demo", Value: "a\nb"}},
+		}), "control characters"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validatePodLifecycle("pod spec", spec(tc.handler))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want one containing %q", err, tc.wantErr)
+			}
+		})
+	}
+
+	// A named httpGet port resolves against the container's own port list.
+	named := spec(httpHandler(&corev1.HTTPGetAction{Port: intstr.FromString("web")}))
+	named.Containers[0].Ports = []corev1.ContainerPort{{Name: "web", ContainerPort: 8080}}
+	if err := validatePodLifecycle("pod spec", named); err != nil {
+		t.Fatalf("named httpGet port: %v", err)
+	}
+	unknown := spec(httpHandler(&corev1.HTTPGetAction{Port: intstr.FromString("missing")}))
+	if err := validatePodLifecycle("pod spec", unknown); err == nil || !strings.Contains(err.Error(), "does not match any named container port") {
+		t.Fatalf("unknown named port error = %v", err)
+	}
+
+	// preStop is validated on the same path as postStart.
+	preStop := spec(execHandler("true"))
+	preStop.Containers[0].Lifecycle = &corev1.Lifecycle{PreStop: &corev1.LifecycleHandler{TCPSocket: &corev1.TCPSocketAction{}}}
+	if err := validatePodLifecycle("pod spec", preStop); err == nil || !strings.Contains(err.Error(), "preStop") {
+		t.Fatalf("preStop tcpSocket error = %v", err)
+	}
+
+	// The check is wired into the shape validation every kind runs.
+	if err := validatePodSpecShape("pod spec", spec(sleepHandler(31))); err == nil {
+		t.Fatal("validatePodSpecShape accepted a sleep longer than the grace period")
+	}
+}
+
+func TestValidatePodLifecycleOnInitContainers(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	lifecycle := &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+	plain := &corev1.PodSpec{
+		Containers:     []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
+		InitContainers: []corev1.Container{{Name: "demo-init", Image: "busybox:1.36", Lifecycle: lifecycle}},
+	}
+	if err := validatePodLifecycle("pod spec", plain); err == nil || !strings.Contains(err.Error(), "lifecycle is not supported on init containers") {
+		t.Fatalf("plain init container lifecycle error = %v", err)
+	}
+
+	sidecar := &corev1.PodSpec{
+		Containers: []corev1.Container{{Name: "demo-app", Image: "nginx:latest"}},
+		InitContainers: []corev1.Container{{
+			Name:          "demo-sidecar",
+			Image:         "envoy:1.31",
+			RestartPolicy: &always,
+			Lifecycle:     lifecycle,
+		}},
+	}
+	if err := validatePodLifecycle("pod spec", sidecar); err != nil {
+		t.Fatalf("native sidecar lifecycle was rejected: %v", err)
 	}
 }

@@ -140,22 +140,35 @@ func execProbeHealthCmd(kind string, exec *corev1.ExecAction) (string, error) {
 // The URL points at the container's own network namespace. HTTPS sets the
 // insecure flag because Kubernetes does not verify probe certificates.
 func httpProbeHealthCmd(c corev1.Container, kind string, get *corev1.HTTPGetAction) (string, error) {
+	args, err := HTTPGetArgv(c, kind, get)
+	if err != nil {
+		return "", err
+	}
+	return jsonExecCommand(args)
+}
+
+// HTTPGetArgv builds the argv of an httpGet probe or lifecycle hook. It is the
+// single definition shared by probes and lifecycle hooks: the command is an sh
+// script that runs inside the container, so a hook has the same client
+// requirements (curl, else wget, else python3) and the same validation as a
+// probe. kind prefixes validation errors with the field name.
+func HTTPGetArgv(c corev1.Container, kind string, get *corev1.HTTPGetAction) ([]string, error) {
 	port, err := resolveProbePort(c, get.Port)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", kind, err)
+		return nil, fmt.Errorf("%s: %w", kind, err)
 	}
 	if port < 1 || port > 65535 {
-		return "", fmt.Errorf("%s: httpGet port %d is invalid", kind, port)
+		return nil, fmt.Errorf("%s: httpGet port %d is invalid", kind, port)
 	}
 	scheme, err := probeScheme(get.Scheme)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", kind, err)
+		return nil, fmt.Errorf("%s: %w", kind, err)
 	}
 	host := "127.0.0.1"
 	if get.Host != "" {
 		ip := net.ParseIP(get.Host)
 		if ip == nil {
-			return "", fmt.Errorf("%s: httpGet host %q is not an IP literal (q8s does not resolve host names in probes)", kind, get.Host)
+			return nil, fmt.Errorf("%s: httpGet host %q is not an IP literal (q8s does not resolve host names in probes)", kind, get.Host)
 		}
 		if v4 := ip.To4(); v4 != nil {
 			host = v4.String()
@@ -168,7 +181,7 @@ func httpProbeHealthCmd(c corev1.Container, kind string, get *corev1.HTTPGetActi
 		path = "/"
 	}
 	if err := noControlChars(kind+" path", path); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	insecure := ""
@@ -181,14 +194,14 @@ func httpProbeHealthCmd(c corev1.Container, kind string, get *corev1.HTTPGetActi
 	}
 	for _, header := range get.HTTPHeaders {
 		if !httpTokenRE.MatchString(header.Name) {
-			return "", fmt.Errorf("%s: httpHeader name %q is not a valid HTTP token", kind, header.Name)
+			return nil, fmt.Errorf("%s: httpHeader name %q is not a valid HTTP token", kind, header.Name)
 		}
 		if err := noControlChars(kind+" httpHeader value", header.Value); err != nil {
-			return "", err
+			return nil, err
 		}
 		args = append(args, header.Name+": "+header.Value)
 	}
-	return jsonExecCommand(args)
+	return args, nil
 }
 
 // httpProbePythonProgram is the python3 fallback used by httpProbeScript. It

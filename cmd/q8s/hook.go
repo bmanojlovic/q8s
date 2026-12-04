@@ -16,8 +16,8 @@ func hookSocketPath(d dirs) string {
 	return filepath.Join(filepath.Dir(d.configDir), "hook.sock")
 }
 
-// cmdHook runs one unit hook. systemd invokes it through ExecStartPre and
-// ExecStartPost in every q8s container unit.
+// cmdHook runs one unit hook. systemd invokes it through ExecStartPre,
+// ExecStartPost and ExecStop in a q8s container unit.
 func cmdHook() {
 	if err := runHook(os.Args[2:], os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -28,13 +28,13 @@ func cmdHook() {
 // runHook is cmdHook without the process exit, so tests can exercise it.
 func runHook(args []string, stderr io.Writer) error {
 	if len(args) != 1 {
-		return fmt.Errorf("q8s hook: expected exactly one phase, pre or post")
+		return fmt.Errorf("q8s hook: expected exactly one phase, pre, post, prestop or poststart")
 	}
 	phase := args[0]
 	switch phase {
-	case "pre", "post":
+	case "pre", "post", "prestop", "poststart":
 	default:
-		return fmt.Errorf("q8s hook: unknown phase %q (expected pre or post)", phase)
+		return fmt.Errorf("q8s hook: unknown phase %q (expected pre, post, prestop or poststart)", phase)
 	}
 
 	rootful := os.Getuid() == 0
@@ -51,10 +51,13 @@ func runHookAt(socketPath, phase string, stderr io.Writer) error {
 	// Post actions are best effort: a unit that already started is never
 	// stopped by its post hook, whether q8s is unreachable or refuses or fails
 	// the request (an ExecStartPost failure fails the unit and pushes it toward
-	// systemd's start limit). A pre hook fails instead: its required actions
-	// are unknown, and systemd's Restart= retries the start.
-	if phase == "post" {
-		fmt.Fprintf(stderr, "warning: q8s hook post: %v\n", err)
+	// systemd's start limit). preStop matches Kubernetes: a failed preStop hook
+	// does not stop the termination. postStart does fail the start, as a failed
+	// postStart hook kills the container in Kubernetes. A pre hook fails too:
+	// its required actions are unknown, and systemd's Restart= retries.
+	switch phase {
+	case "post", "prestop":
+		fmt.Fprintf(stderr, "warning: q8s hook %s: %v\n", phase, err)
 		return nil
 	}
 	return fmt.Errorf("q8s hook %s: %w", phase, err)

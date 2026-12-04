@@ -648,8 +648,19 @@ func renderContainer(r containerRender) ([]byte, error) {
 		if c.LivenessProbe != nil || c.ReadinessProbe != nil || c.StartupProbe != nil {
 			return nil, fmt.Errorf("container %q: probes are not supported on init containers", c.Name)
 		}
-	} else if err := writeHealthCheck(&b, c); err != nil {
-		return nil, err
+		// Kubernetes does not allow lifecycle hooks on a plain init
+		// container either. A native sidecar is rendered as an app
+		// container above, so it gets them.
+		if c.Lifecycle != nil {
+			return nil, fmt.Errorf("container %q: lifecycle is not supported on init containers", c.Name)
+		}
+	} else {
+		if err := ValidateLifecycle(c, TerminationGracePeriodSeconds(&pod.Spec)); err != nil {
+			return nil, fmt.Errorf("container %q: %w", c.Name, err)
+		}
+		if err := writeHealthCheck(&b, c); err != nil {
+			return nil, err
+		}
 	}
 
 	b.WriteString("\n[Unit]\n")
@@ -749,6 +760,7 @@ func renderContainer(r containerRender) ([]byte, error) {
 	}
 
 	writeHookLines(&b)
+	writeLifecycleHookLines(&b, c, TerminationGracePeriodSeconds(&pod.Spec))
 
 	if !r.noInstall {
 		b.WriteString("\n[Install]\n")

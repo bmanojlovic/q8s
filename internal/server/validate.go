@@ -764,6 +764,9 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec) error {
 	if err := validatePodExecStrings(kind, spec); err != nil {
 		return err
 	}
+	if err := validatePodLifecycle(kind, spec); err != nil {
+		return err
+	}
 	return validatePodProbes(kind, spec)
 }
 
@@ -853,6 +856,37 @@ func validatePodProbes(kind string, spec *corev1.PodSpec) error {
 			continue
 		}
 		if err := quadlet.ValidateProbes(c); err != nil {
+			return fmt.Errorf("%s: init container %q: %w", kind, c.Name, err)
+		}
+	}
+	return nil
+}
+
+// validatePodLifecycle rejects lifecycle hooks q8s cannot translate, using the
+// same rules as the generator (quadlet.ValidateLifecycle). tcpSocket is
+// deprecated for hooks in Kubernetes and rejected here instead of being passed
+// to podman. A plain init container may not carry a lifecycle at all; a native
+// sidecar may.
+func validatePodLifecycle(kind string, spec *corev1.PodSpec) error {
+	if spec == nil {
+		return nil
+	}
+	grace := quadlet.TerminationGracePeriodSeconds(spec)
+	for i := range spec.Containers {
+		c := spec.Containers[i]
+		if err := quadlet.ValidateLifecycle(c, grace); err != nil {
+			return fmt.Errorf("%s: container %q: %w", kind, c.Name, err)
+		}
+	}
+	for i := range spec.InitContainers {
+		c := spec.InitContainers[i]
+		if !quadlet.IsNativeSidecar(c) {
+			if c.Lifecycle != nil {
+				return fmt.Errorf("%s: init container %q: lifecycle is not supported on init containers", kind, c.Name)
+			}
+			continue
+		}
+		if err := quadlet.ValidateLifecycle(c, grace); err != nil {
 			return fmt.Errorf("%s: init container %q: %w", kind, c.Name, err)
 		}
 	}

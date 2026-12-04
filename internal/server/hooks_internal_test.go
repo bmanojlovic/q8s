@@ -12,6 +12,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+
+	"q8s/internal/quadlet"
 
 	"q8s/internal/names"
 	"q8s/internal/store"
@@ -390,6 +393,243 @@ func TestRefuseSymlinkComponents(t *testing.T) {
 		err := refuseSymlinkComponents(root, tc.sub)
 		if (err == nil) != tc.ok {
 			t.Errorf("subPath %q: err = %v, want ok=%v", tc.sub, err, tc.ok)
+		}
+	}
+}
+
+func TestParseHookRequestPhases(t *testing.T) {
+	tests := []struct {
+		line string
+		want string
+		ok   bool
+	}{
+		{"HOOK pre\n", hookPhasePre, true},
+		{"HOOK post\n", hookPhasePost, true},
+		{"HOOK prestop\n", hookPhasePreStop, true},
+		{"HOOK poststart\n", hookPhasePostStart, true},
+		{"HOOK prestop", hookPhasePreStop, true},
+		{"HOOK during\n", "", false},
+		{"HOOK PRESTART\n", "", false},
+		{"HOOK pre extra\n", "", false},
+		{"pre\n", "", false},
+	}
+	for _, tc := range tests {
+		got, ok := parseHookRequest(tc.line)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("parseHookRequest(%q) = %q, %v; want %q, %v", tc.line, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// lifecycleTestTarget stores a pod with one container carrying lifecycle and
+// returns the hook target the single-container unit name resolves to.
+func lifecycleTestTarget(t *testing.T, st *store.Store, lifecycle *corev1.Lifecycle) *Server {
+	t.Helper()
+	pod := addHookPod(t, st, "default", "app")
+	pod.Spec.Containers[0].Lifecycle = lifecycle
+	if _, err := st.UpdatePod(pod); err != nil {
+		t.Fatalf("update pod: %v", err)
+	}
+	srv := hookTestServer(t, st, fakeHookPeers{cgroup: "0::/system.slice/default_app.service\n"}, nil, systemd.ModeRootful)
+	return srv
+}
+
+func hookTargetForApp(t *testing.T, srv *Server) hookTarget {
+	t.Helper()
+	target, err := srv.hookTargetForRef(names.UnitRef{Object: names.KindPod, Namespace: "default", Name: "app"})
+	if err != nil {
+		t.Fatalf("hookTargetForRef: %v", err)
+	}
+	return target
+}
+
+func TestLifecycleHookExecArgv(t *testing.T) {
+	st := store.New()
+	srv := lifecycleTestTarget(t, st, &corev1.Lifecycle{
+		PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"sh", "-c", "echo bye"}}},
+	})
+	var calls [][]string
+	srv.config.HookPodman = func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+			return []byte("true\n"), nil
+		}
+		calls = append(calls, append([]string(nil), args...))
+		return nil, nil
+	}
+	target := hookTargetForApp(t, srv)
+	if err := srv.runHookActions(hookPhasePreStop, target); err != nil {
+		t.Fatalf("run prestop: %v", err)
+	}
+	want := []string{"exec", names.Host(names.KindPodContainer, "default", "app", ""), "sh", "-c", "echo bye"}
+	if len(calls) != 1 || strings.Join(calls[0], "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("podman calls = %v, want exactly %v", calls, want)
+	}
+}
+
+func TestLifecycleHookHTTPGetArgvMatchesProbe(t *testing.T) {
+	st := store.New()
+	get := &corev1.HTTPGetAction{
+		Port:        intstr.FromInt32(8080),
+		Path:        "/healthz",
+		Host:        "192.0.2.10",
+		Scheme:      corev1.URISchemeHTTPS,
+		HTTPHeaders: []corev1.HTTPHeader{{Name: "X-Demo", Value: "yes"}},
+	}
+	srv := lifecycleTestTarget(t, st, &corev1.Lifecycle{
+		PostStart: &corev1.LifecycleHandler{HTTPGet: get},
+	})
+	var calls [][]string
+	srv.config.HookPodman = func(_ context.Context, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string(nil), args...))
+		return nil, nil
+	}
+	target := hookTargetForApp(t, srv)
+	if err := srv.runHookActions(hookPhasePostStart, target); err != nil {
+		t.Fatalf("run poststart: %v", err)
+	}
+	wantArgv, err := quadlet.HTTPGetArgv(target.Pod.Spec.Containers[0], "postStart", get)
+	if err != nil {
+		t.Fatalf("HTTPGetArgv: %v", err)
+	}
+	want := append([]string{"exec", names.Host(names.KindPodContainer, "default", "app", "")}, wantArgv...)
+	if len(calls) != 1 || strings.Join(calls[0], "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("podman calls = %v, want %v", calls, want)
+	}
+}
+
+func TestLifecycleHookSleep(t *testing.T) {
+	st := store.New()
+	srv := lifecycleTestTarget(t, st, &corev1.Lifecycle{
+		PreStop: &corev1.LifecycleHandler{Sleep: &corev1.SleepAction{Seconds: 1}},
+	})
+	srv.config.HookPodman = func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+			return []byte("true\n"), nil
+		}
+		t.Fatal("a sleep hook must not run podman beyond the running check")
+		return nil, nil
+	}
+	start := time.Now()
+	if err := srv.runHookActions(hookPhasePreStop, hookTargetForApp(t, srv)); err != nil {
+		t.Fatalf("run prestop sleep: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 900*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("one-second sleep took %v", elapsed)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := sleepHook(ctx, 5); err == nil {
+		t.Fatal("sleep did not stop when the phase context ended")
+	}
+	if err := sleepHook(context.Background(), 0); err != nil {
+		t.Fatalf("zero sleep: %v", err)
+	}
+}
+
+func TestLifecycleHookMissingAnswersOK(t *testing.T) {
+	st := store.New()
+	srv := lifecycleTestTarget(t, st, nil)
+	srv.config.HookPodman = func(context.Context, ...string) ([]byte, error) {
+		t.Fatal("a container without the hook must not run podman")
+		return nil, nil
+	}
+	for _, phase := range []string{hookPhasePreStop, hookPhasePostStart} {
+		if err := srv.runHookActions(phase, hookTargetForApp(t, srv)); err != nil {
+			t.Fatalf("%s without a hook: %v", phase, err)
+		}
+	}
+}
+
+func TestFailingPostStartAnswersFailAndRecordsEvent(t *testing.T) {
+	st := store.New()
+	srv := lifecycleTestTarget(t, st, &corev1.Lifecycle{
+		PostStart: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"false"}}},
+	})
+	srv.config.HookPodman = func(_ context.Context, args ...string) ([]byte, error) {
+		return nil, errors.New("podman exec failed: boom")
+	}
+	srv.config.HookPeers = fakeHookPeers{cgroup: "0::/system.slice/default_app.service\n"}
+
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go srv.ServeHookSocket(ctx, dir)
+	socketPath := filepath.Join(dir, hookSocketName)
+	waitForSocket(t, socketPath)
+
+	err := FetchHook(socketPath, hookPhasePostStart)
+	var failure *HookFailure
+	if !errors.As(err, &failure) {
+		t.Fatalf("FetchHook(poststart) = %v, want a FAIL answer", err)
+	}
+	if !strings.Contains(failure.Reason, "boom") {
+		t.Fatalf("FAIL reason = %q, want the podman error", failure.Reason)
+	}
+	assertLifecycleEvent(t, st, "FailedPostStartHook", "PostStartHookError: ")
+}
+
+func TestFailingPreStopRecordsEvent(t *testing.T) {
+	st := store.New()
+	srv := lifecycleTestTarget(t, st, &corev1.Lifecycle{
+		PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"false"}}},
+	})
+	srv.config.HookPodman = func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+			return []byte("true\n"), nil
+		}
+		return nil, errors.New("podman exec failed: boom")
+	}
+	err := srv.runHookActions(hookPhasePreStop, hookTargetForApp(t, srv))
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("run prestop = %v, want the podman failure", err)
+	}
+	assertLifecycleEvent(t, st, "FailedPreStopHook", "PreStopHookError: ")
+}
+
+func assertLifecycleEvent(t *testing.T, st *store.Store, reason, messagePrefix string) {
+	t.Helper()
+	var found bool
+	for _, ev := range st.AllEvents() {
+		if ev.Reason != reason {
+			continue
+		}
+		found = true
+		if ev.Type != corev1.EventTypeWarning {
+			t.Errorf("%s event type = %q, want Warning", reason, ev.Type)
+		}
+		if !strings.HasPrefix(ev.Message, messagePrefix) {
+			t.Errorf("%s message = %q, want prefix %q", reason, ev.Message, messagePrefix)
+		}
+		if ev.InvolvedObject.Kind != "Pod" || ev.InvolvedObject.Name != "app" {
+			t.Errorf("%s involved object = %s %s, want Pod app", reason, ev.InvolvedObject.Kind, ev.InvolvedObject.Name)
+		}
+	}
+	if !found {
+		t.Fatalf("no %s event was recorded: %v", reason, st.AllEvents())
+	}
+}
+
+// systemd runs ExecStop also after a container exited on its own; preStop
+// then must neither run nor record an event, as in Kubernetes.
+func TestLifecycleHookPreStopSkipsStoppedContainer(t *testing.T) {
+	st := store.New()
+	srv := lifecycleTestTarget(t, st, &corev1.Lifecycle{
+		PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"false"}}},
+	})
+	srv.config.HookPodman = func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) > 1 && args[0] == "container" && args[1] == "inspect" {
+			return []byte("false\n"), nil
+		}
+		t.Fatalf("preStop ran podman %v for a stopped container", args)
+		return nil, nil
+	}
+	if err := srv.runHookActions(hookPhasePreStop, hookTargetForApp(t, srv)); err != nil {
+		t.Fatalf("prestop on a stopped container: %v", err)
+	}
+	for _, ev := range st.Events("default") {
+		if ev.Reason == "FailedPreStopHook" {
+			t.Fatalf("unexpected event %+v", ev)
 		}
 	}
 }

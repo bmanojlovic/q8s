@@ -574,6 +574,49 @@ Only `metadata.labels` values that satisfy the Kubernetes label rule are
 stored, because pod labels are copied onto the generated container as a
 whitespace-separated `Label=` list.
 
+## Container lifecycle hooks
+
+`lifecycle.preStop` and `lifecycle.postStart` are supported on the app
+containers and native sidecars of Pods, Deployment replica pods, Jobs and
+CronJobs. A plain init container cannot carry a lifecycle, as in Kubernetes
+(422). Each hook must set exactly one action: `exec`, `httpGet` or `sleep`.
+`tcpSocket` is deprecated for lifecycle hooks in Kubernetes and rejected with
+422 instead of being ignored, and a lifecycle with no action or more than one
+action is rejected too.
+
+The hook lines contain no value from the manifest. A container with
+`lifecycle.preStop` gets
+
+```ini
+ExecStop=-/path/to/q8s hook prestop
+TimeoutStopSec=<terminationGracePeriodSeconds + 15>
+```
+
+in its `[Service]` section, and a container with `lifecycle.postStart` gets
+`ExecStartPost=/path/to/q8s hook poststart` after the fixed `hook post` line.
+Quadlet appends its generated `ExecStop=podman rm ...` line after the section
+q8s writes, so systemd runs the preStop hook while the container is still
+running and only then stops and removes it. `TimeoutStopSec` is set only for a
+container with a preStop hook; every other unit keeps its previous stop timeout.
+The extra 15 seconds cover podman's stop and remove work after the hook.
+
+`exec` runs `podman exec <container> <command...>` with the command as an argv
+and no shell in between. `httpGet` uses the same in-container `sh` script as an
+httpGet probe: it needs `/bin/sh` and curl, wget or python3 in the image, sends
+the request to the container's own network namespace and treats an HTTP error
+status as a failure. `sleep` runs on the q8s server and is limited to
+`terminationGracePeriodSeconds`; it is useful for graceful drain without an
+extra binary in the image.
+
+A failed postStart answers FAIL, so the unit start fails and systemd stops the
+unit; the normal `Restart=` policy and crash-loop backoff then apply, matching
+Kubernetes killing a container whose postStart failed. A failed preStop only
+warns and the termination continues, as in Kubernetes. Both record a Warning
+event on the workload (`FailedPostStartHook` with a `PostStartHookError:`
+message, or `FailedPreStopHook` with `PreStopHookError:`). A container whose
+spec no longer sets the hook answers OK at once, so an old rendered unit line
+is harmless.
+
 ## Ephemeral containers (kubectl debug)
 
 `kubectl debug -it POD --image=IMAGE --target=CONTAINER` works. q8s serves

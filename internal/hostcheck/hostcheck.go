@@ -1709,7 +1709,7 @@ func checkHookBinary(env Env) Check {
 			return c
 		}
 		c.Detail = fmt.Sprintf("%d hook reference(s) in q8s container units resolve", units)
-		c.Gain = "ExecStartPre/Post hooks can reach the q8s binary"
+		c.Gain = "the pre, post, preStop and postStart hooks can reach the q8s binary"
 		return c
 	}
 	binaries := make([]string, 0, len(missing))
@@ -1726,20 +1726,22 @@ func checkHookBinary(env Env) Check {
 	}
 	c.Status = StatusWarn
 	c.Detail = "q8s container units reference a missing hook binary: " + strings.Join(found, "; ")
-	c.Loss = "those units fail at ExecStartPre/Post because the q8s binary is gone"
+	c.Loss = "those units fail at ExecStartPre/Post/Stop because the q8s binary is gone"
 	c.Fix = strings.Join(fix, "\n")
 	return c
 }
 
 // hookBinaryFromUnitLine extracts the binary path from the fixed hook lines
-// q8s renders into a container unit's [Service] section.
+// q8s renders into a container unit's [Service] section. The ExecStop line is
+// written with a leading '-' so a failed preStop does not stop the
+// termination, exactly like the ExecStop= lines systemd documents.
 func hookBinaryFromUnitLine(line string) (string, bool) {
-	for _, prefix := range []string{"ExecStartPre=", "ExecStartPost="} {
+	for _, prefix := range []string{"ExecStartPre=", "ExecStartPost=", "ExecStop=-"} {
 		value, ok := strings.CutPrefix(line, prefix)
 		if !ok {
 			continue
 		}
-		for _, suffix := range []string{" hook pre", " hook post"} {
+		for _, suffix := range []string{" hook pre", " hook post", " hook prestop", " hook poststart"} {
 			if binary, ok := strings.CutSuffix(value, suffix); ok && binary != "" {
 				return binary, true
 			}

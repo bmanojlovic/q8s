@@ -1,4 +1,4 @@
-# Design: unit hooks (`q8s hook pre|post`)
+# Design: unit hooks (`q8s hook pre|post|prestop|poststart`)
 
 Status: **accepted, being implemented (v0.16).**
 
@@ -54,11 +54,14 @@ the rendered unit bytes stay the same, so later upgrades do not restart pods.
 
 One request per connection, line based, like the workload socket:
 
-    -> HOOK pre\n          (or post)
+    -> HOOK pre\n          (or post, prestop, poststart)
     <- OK\n                 action done, exit 0
     <- FAIL <reason>\n      exit 1, reason on stderr (journal)
 
-The helper waits at most 30 s for the answer.
+The helper waits at most 30 s for `pre` and `post`, two minutes for
+`poststart`, and for `prestop` it sets no fixed client deadline: the server
+bounds the hook by the pod's `terminationGracePeriodSeconds` and systemd's
+`TimeoutStopSec` (grace plus 15 seconds) ends the helper.
 
 ## Failure semantics
 
@@ -74,6 +77,13 @@ The helper waits at most 30 s for the answer.
 - `hook post` never fails the unit: any error (unreachable, refused, failed
   action) is a journal warning and exit 0. An `ExecStartPost=` failure would
   fail an already running unit and push it toward systemd's start limit.
+- `hook prestop` also warns and exits 0: a failed preStop hook does not stop
+  the termination in Kubernetes either.
+- `hook poststart` exits 1 on FAIL. Its `ExecStartPost=` failure fails the
+  start, systemd stops the unit and the normal restart policy and crash-loop
+  backoff apply, which matches Kubernetes killing a container whose postStart
+  hook failed. A failing postStart records a `FailedPostStartHook` Warning
+  event; a failing preStop records `FailedPreStopHook`.
 - `ExecStartPre=`/`ExecStartPost=` of a unit with `Delegate=yes` (podman's
   quadlet units) run in the `<unit>/.control` sub-cgroup; the unit is the
   element above it.
@@ -96,6 +106,13 @@ The helper waits at most 30 s for the answer.
   container Pods and Deployment instances, pod-shape member containers,
   init containers and native sidecars, Jobs and CronJob runs. The `.pod`
   units do not need them in this step.
+- A container with `lifecycle.preStop` additionally gets
+  `ExecStop=-<q8s> hook prestop` and `TimeoutStopSec=` (the pod's grace period
+  plus 15 seconds) in `[Service]`. Quadlet appends its generated
+  `ExecStop=podman rm` after the section q8s writes, and systemd runs ExecStop
+  lines in order, so the hook sees a running container. A container with
+  `lifecycle.postStart` gets `ExecStartPost=<q8s> hook poststart` after the
+  fixed post hook. Containers without lifecycle render exactly as before.
 - The first release with hooks changes every unit once (one restart of every
   pod on upgrade, accepted).
 

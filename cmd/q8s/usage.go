@@ -99,15 +99,16 @@ Flags:
   --revoked              List revoked users and serials
 `
 
-const hookUsage = `Usage: q8s hook pre|post
+const hookUsage = `Usage: q8s hook pre|post|prestop|poststart
 
-Runs the pre or post hook of the q8s unit this command runs in. systemd calls
-it from ExecStartPre and ExecStartPost; running it by hand outside a q8s unit
-fails because the server cannot identify the caller.
+Runs one hook of the q8s unit this command runs in. systemd calls it from
+ExecStartPre, ExecStartPost and ExecStop; running it by hand outside a q8s
+unit fails because the server cannot identify the caller.
 
 The socket is $XDG_RUNTIME_DIR/q8s/hook.sock (rootless) or
-/run/q8s/hook.sock (rootful). pre exits 1 when q8s cannot be reached; post
-warns and exits 0 in that case.
+/run/q8s/hook.sock (rootful). pre exits 1 when q8s cannot be reached. post and
+prestop warn and exit 0 on any failure. poststart exits 1 when the hook fails,
+which fails the unit start as a failed postStart hook does in Kubernetes.
 `
 
 const svcProxyUsage = `Usage: q8s svc-proxy --socket <path>
@@ -151,7 +152,7 @@ var commands = []command{
 	{name: "disable", summary: "Disable q8s socket (stop and remove from boot)", usage: disableUsage, run: cmdDisable},
 	{name: "kubeconfig", summary: "Print a kubeconfig file for this q8s instance", usage: kubeconfigUsage, run: cmdKubeconfig},
 	{name: "credential", summary: "Print the service account ExecCredential for this pod", usage: credentialUsage, run: cmdCredential},
-	{name: "hook", summary: "Run the pre or post hook of this q8s unit (used by systemd)", usage: hookUsage, run: cmdHook},
+	{name: "hook", summary: "Run a pre, post, prestop or poststart hook of this q8s unit (used by systemd)", usage: hookUsage, run: cmdHook},
 	{name: "svc-proxy", summary: "Run the rootless Service proxy helper (used by q8s serve)", usage: svcProxyUsage, run: cmdSvcProxy, hidden: true},
 }
 

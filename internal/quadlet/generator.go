@@ -587,6 +587,9 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 	if err := writeUlimits(&b, job.Spec.Template.Annotations); err != nil {
 		return nil, err
 	}
+	if err := ValidateLifecycle(spec.Containers[0], TerminationGracePeriodSeconds(&spec)); err != nil {
+		return nil, fmt.Errorf("container %q: %w", spec.Containers[0].Name, err)
+	}
 	if err := writeHealthCheck(&b, spec.Containers[0]); err != nil {
 		return nil, err
 	}
@@ -608,6 +611,7 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 	// unit stays loaded anyway). The unit goes away when the Job is deleted.
 	b.WriteString("RemainAfterExit=yes\n")
 	writeHookLines(&b)
+	writeLifecycleHookLines(&b, spec.Containers[0], TerminationGracePeriodSeconds(&spec))
 
 	// No [Install] — the job is started on demand, not by a target.
 
@@ -992,6 +996,9 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 	if err := writeUlimits(&b, cj.Spec.JobTemplate.Spec.Template.Annotations); err != nil {
 		return nil, err
 	}
+	if err := ValidateLifecycle(spec.Containers[0], TerminationGracePeriodSeconds(&spec)); err != nil {
+		return nil, fmt.Errorf("container %q: %w", spec.Containers[0].Name, err)
+	}
 	if err := writeHealthCheck(&b, spec.Containers[0]); err != nil {
 		return nil, err
 	}
@@ -1007,6 +1014,7 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 	b.WriteString("\n[Service]\n")
 	b.WriteString("Restart=no\n")
 	writeHookLines(&b)
+	writeLifecycleHookLines(&b, spec.Containers[0], TerminationGracePeriodSeconds(&spec))
 
 	// No [Install] — activated by the timer.
 

@@ -1063,3 +1063,25 @@ func TestHostNetworkProxyPortCheck(t *testing.T) {
 		}
 	})
 }
+
+func TestHookBinaryFromLifecycleUnitLines(t *testing.T) {
+	tests := []struct {
+		line   string
+		binary string
+		ok     bool
+	}{
+		{"ExecStartPre=/usr/local/bin/q8s hook pre", "/usr/local/bin/q8s", true},
+		{"ExecStartPost=/usr/local/bin/q8s hook post", "/usr/local/bin/q8s", true},
+		{"ExecStartPost=/usr/local/bin/q8s hook poststart", "/usr/local/bin/q8s", true},
+		{"ExecStop=-/usr/local/bin/q8s hook prestop", "/usr/local/bin/q8s", true},
+		{"ExecStop=/usr/local/bin/q8s hook prestop", "", false},
+		{"ExecStop=-/bin/false", "", false},
+		{"Restart=always", "", false},
+	}
+	for _, tc := range tests {
+		binary, ok := hookBinaryFromUnitLine(tc.line)
+		if binary != tc.binary || ok != tc.ok {
+			t.Errorf("hookBinaryFromUnitLine(%q) = %q, %v; want %q, %v", tc.line, binary, ok, tc.binary, tc.ok)
+		}
+	}
+}

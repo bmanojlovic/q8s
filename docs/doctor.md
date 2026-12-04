@@ -302,13 +302,15 @@ real podman.
 ### `hook-binary`
 
 Every q8s container unit calls back into the q8s binary for
-`ExecStartPre=<binary> hook pre` and `ExecStartPost=<binary> hook post`. This
-check reads the `.container` files in the quadlet directory that carry the q8s
-managed-by label, extracts that binary path and reports the units whose path no
-longer exists, for example after the binary was moved or deleted. A missing
-binary fails every start of those units, so the check warns with the path and
-the unit file names; the fix is `q8s install`. It only reads local files and
-runs no command.
+`ExecStartPre=<binary> hook pre` and `ExecStartPost=<binary> hook post`. A
+container with a lifecycle hook adds `ExecStartPost=<binary> hook poststart`
+and, for preStop, `ExecStop=-<binary> hook prestop`. This check reads the
+`.container` files in the quadlet directory that carry the q8s managed-by
+label, extracts that binary path from all of those lines and reports the units
+whose path no longer exists, for example after the binary was moved or deleted.
+A missing binary fails every start of those units, so the check warns with the
+path and the unit file names; the fix is `q8s install`. It only reads local
+files and runs no command.
 
 ### `legacy-names`
 

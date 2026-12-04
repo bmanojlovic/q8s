@@ -77,7 +77,7 @@ hack/
 
   quadlet/
     generator.go  Quadlet file generators (Container, JobContainer, CronContainer, CronTimer, Volume, Network)
-    hooks.go      ExecStartPre/Post hook lines rendered into container units
+    hooks.go      ExecStartPre/Post/Stop hook lines and lifecycle validation
     validate.go   Input sanitization for generated unit files
 
   systemd/
@@ -495,16 +495,19 @@ directories, leaving those pods with empty volumes.
 ## Unit hooks
 
 Every `[Service]` section q8s writes for a container carries
-`ExecStartPre=<q8s> hook pre` and `ExecStartPost=<q8s> hook post`. The helper
-carries no manifest argument: it connects to the hook socket and the server
-identifies the unit from the peer pid's cgroup, refuses a `libpod-` scope (a
-process inside a container) and maps the unit name back to a stored Pod, Job or
-CronJob. `q8s.socket` activates the hook socket as a third stream next to the
-TCP and Unix API streams, so connecting starts q8s when needed; a hand-started
-server creates the socket itself. The first action is creating named-volume
-subPath directories, which used to be per-unit shell text. Adding another
-pre/post action is a server change only, so the rendered unit bytes stay
-stable. See [the unit hooks design](design-unit-hooks.md).
+`ExecStartPre=<q8s> hook pre` and `ExecStartPost=<q8s> hook post`. A container
+with `lifecycle.preStop` also carries `ExecStop=-<q8s> hook prestop`, and one
+with `lifecycle.postStart` carries `ExecStartPost=<q8s> hook poststart`. The
+helper carries no manifest argument: it connects to the hook socket and the
+server identifies the unit from the peer pid's cgroup, refuses a `libpod-`
+scope (a process inside a container) and maps the unit name back to a stored
+Pod, Job or CronJob. `q8s.socket` activates the hook socket as a third stream
+next to the TCP and Unix API streams, so connecting starts q8s when needed; a
+hand-started server creates the socket itself. The pre and post actions are
+creating named-volume subPath directories and refreshing the Service data
+plane; the lifecycle phases run the container's exec, httpGet or sleep hook.
+Adding another pre/post action is a server change only, so the rendered unit
+bytes stay stable. See [the unit hooks design](design-unit-hooks.md).
 
 ## Design boundary: translate, don't operate
 
