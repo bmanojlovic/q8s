@@ -2194,6 +2194,7 @@ func TestCronContainerRejectsUnsafeName(t *testing.T) {
 func labelValue(out, key string) string {
 	prefix := "Label=" + key + "="
 	for _, line := range strings.Split(out, "\n") {
+		line = quadlet.LabelLine(line)
 		if strings.HasPrefix(line, prefix) {
 			return strings.TrimPrefix(line, prefix)
 		}

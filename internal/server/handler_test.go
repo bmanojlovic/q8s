@@ -4866,7 +4866,7 @@ func TestPodWithTwoContainersWritesPodFiles(t *testing.T) {
 	resp.Body.Close()
 
 	podOut := readTestFile(t, filepath.Join(quadletDir, "default_multi.pod"))
-	for _, want := range []string{"[Pod]", "PodName=default_multi", "Network=q8s-default.network", "PublishPort=8080:80/tcp", "Label=io.kubernetes.pod.name=multi", "Label=app=multi"} {
+	for _, want := range []string{"[Pod]", "PodName=default_multi", "Network=q8s-default.network", "PublishPort=8080:80/tcp", "PodmanArgs=--label=io.kubernetes.pod.name=multi", "PodmanArgs=--label=app=multi"} {
 		if !strings.Contains(podOut, want) {
 			t.Fatalf("pod file missing %q:\n%s", want, podOut)
 		}
@@ -4923,7 +4923,7 @@ func TestDeploymentWithTwoContainersWritesPodFiles(t *testing.T) {
 	resp.Body.Close()
 
 	podOut := readTestFile(t, filepath.Join(quadletDir, "default_multi-dep-0.pod"))
-	for _, want := range []string{"PodName=default_multi-dep-0", "Network=q8s-default.network", "Label=io.kubernetes.pod.deployment=multi-dep"} {
+	for _, want := range []string{"PodName=default_multi-dep-0", "Network=q8s-default.network", "PodmanArgs=--label=io.kubernetes.pod.deployment=multi-dep"} {
 		if !strings.Contains(podOut, want) {
 			t.Fatalf("deployment pod file missing %q:\n%s", want, podOut)
 		}

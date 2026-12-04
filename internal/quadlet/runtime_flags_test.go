@@ -78,8 +78,14 @@ func TestPodUnitsHostNamespaceAndPrivilegedFlags(t *testing.T) {
 		t.Fatalf("PodUnits: %v", err)
 	}
 
-	podOut := strings.ReplaceAll(string(files["default_multi.pod"]), "PodmanArgs=--hostname=multi\n", "")
-	assertNotContains(t, podOut, "PodmanArgs=")
+	var kept []string
+	for _, line := range strings.Split(string(files["default_multi.pod"]), "\n") {
+		if line == "PodmanArgs=--hostname=multi" || strings.HasPrefix(line, "PodmanArgs=--label=") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	assertNotContains(t, strings.Join(kept, "\n"), "PodmanArgs=")
 
 	for _, name := range []string{"default_multi_web.container", "default_multi_sidecar.container"} {
 		out := string(files[name])

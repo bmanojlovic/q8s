@@ -730,6 +730,7 @@ func writeQuadletFilesTracked(dir string, files map[string][]byte) (map[string]b
 func templateHashFromContent(content []byte) string {
 	prefix := "Label=" + quadlet.TemplateHashLabel + "="
 	for _, line := range strings.Split(string(content), "\n") {
+		line = quadlet.LabelLine(line)
 		if strings.HasPrefix(line, prefix) {
 			return strings.TrimPrefix(line, prefix)
 		}
@@ -886,7 +887,7 @@ func ownedByExactLabels(content []byte, ns, ownerLabel string) bool {
 // match pod.name=duo-0.
 func hasExactLine(content []byte, want string) bool {
 	for _, line := range strings.Split(string(content), "\n") {
-		if line == want {
+		if quadlet.LabelLine(line) == want {
 			return true
 		}
 	}

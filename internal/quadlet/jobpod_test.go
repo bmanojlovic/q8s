@@ -51,10 +51,10 @@ func TestJobUnitsPlainInit(t *testing.T) {
 	podOut := string(files["demo_batch__jobpod.pod"])
 	for _, want := range []string{
 		"PodName=demo_batch__jobpod",
-		"ExitPolicy=continue",
+		"PodmanArgs=--exit-policy=continue",
 		"Network=q8s-demo.network",
-		"Label=io.kubernetes.job.name=batch",
-		"Label=io.kubernetes.pod.namespace=demo",
+		"PodmanArgs=--label=io.kubernetes.job.name=batch",
+		"PodmanArgs=--label=io.kubernetes.pod.namespace=demo",
 	} {
 		assertContains(t, podOut, want)
 	}

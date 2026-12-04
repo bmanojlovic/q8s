@@ -79,9 +79,9 @@ func TestPodUnitsTwoContainers(t *testing.T) {
 		"NetworkAlias=myservice",
 		"PublishPort=8080:80/tcp",
 		"ShmSize=67108864",
-		"Label=io.kubernetes.pod.name=multi",
-		"Label=io.kubernetes.pod.namespace=default",
-		"Label=app=multi",
+		"PodmanArgs=--label=io.kubernetes.pod.name=multi",
+		"PodmanArgs=--label=io.kubernetes.pod.namespace=default",
+		"PodmanArgs=--label=app=multi",
 	} {
 		assertContains(t, podOut, want)
 	}
@@ -359,8 +359,8 @@ func TestPodUnitsOwnershipAndHashLabels(t *testing.T) {
 	}
 
 	podOut := string(files["default_multi.pod"])
-	assertContains(t, podOut, quadlet.ManagedByLabel)
-	assertContains(t, podOut, "Label=q8s.io/containers=web,sidecar")
+	assertContains(t, podOut, "PodmanArgs=--label=app.kubernetes.io/managed-by=q8s")
+	assertContains(t, podOut, "PodmanArgs=--label=q8s.io/containers=web,sidecar")
 	hash := labelValue(podOut, quadlet.TemplateHashLabel)
 	if len(hash) != 12 {
 		t.Fatalf("pod template hash = %q, want 12 hex chars", hash)
@@ -371,7 +371,7 @@ func TestPodUnitsOwnershipAndHashLabels(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PodUnits second render: %v", err)
 	}
-	assertContains(t, string(again["default_multi.pod"]), "Label="+quadlet.TemplateHashLabel+"="+hash)
+	assertContains(t, string(again["default_multi.pod"]), "PodmanArgs=--label="+quadlet.TemplateHashLabel+"="+hash)
 
 	for name, content := range files {
 		if !strings.HasSuffix(name, ".container") {
@@ -442,7 +442,7 @@ func TestPodUnitsInitContainersChained(t *testing.T) {
 	}
 	first := string(files["default_demo_first.container"])
 	assertNotContains(t, first, "Requires=")
-	assertContains(t, string(files["default_demo.pod"]), "ExitPolicy=continue")
+	assertContains(t, string(files["default_demo.pod"]), "PodmanArgs=--exit-policy=continue")
 	// A completed init container starts every member after it, so a retry
 	// that succeeds after a failure still brings the pod up.
 	assertContains(t, first, "start --no-block default_demo_second.service default_demo_demo-app.service'")

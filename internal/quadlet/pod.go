@@ -383,8 +383,11 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 	// is the only container of the pod until it finishes, so with the
 	// default a failed init stopped the pod before systemd could retry it,
 	// and a successful one could stop it before the app container started.
+	// The quadlet ExitPolicy= key only exists since podman 5.5 and older
+	// generators refuse the whole .pod file, so the flag goes through
+	// PodmanArgs, which `podman pod create` has accepted since 4.2.
 	if len(pod.Spec.InitContainers) > 0 {
-		b.WriteString("ExitPolicy=continue\n")
+		b.WriteString("PodmanArgs=--exit-policy=continue\n")
 	}
 
 	// The pod owns the user namespace, not its member containers: podman
@@ -439,16 +442,32 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 		return nil, err
 	}
 
-	if err := writePodLabels(&b, pod, "", identity); err != nil {
+	var labels strings.Builder
+	if err := writePodLabels(&labels, pod, "", identity); err != nil {
 		return nil, err
 	}
 	names := make([]string, 0, len(pod.Spec.Containers))
 	for _, c := range pod.Spec.Containers {
 		names = append(names, c.Name)
 	}
-	b.WriteString(fmt.Sprintf("Label=q8s.io/containers=%s\n", strings.Join(names, ",")))
+	labels.WriteString(fmt.Sprintf("Label=q8s.io/containers=%s\n", strings.Join(names, ",")))
+	writePodLabelArgs(&b, labels.String())
 
 	return []byte(b.String()), nil
+}
+
+// writePodLabelArgs writes each Label= line of labels as a PodmanArgs=--label
+// line. The [Pod] group only has a Label= key since podman 5.5, and an older
+// quadlet generator refuses the whole file, while `podman pod create --label`
+// works on every supported version.
+func writePodLabelArgs(b *strings.Builder, labels string) {
+	for _, line := range strings.Split(strings.TrimSuffix(labels, "\n"), "\n") {
+		value, ok := strings.CutPrefix(line, "Label=")
+		if !ok {
+			continue
+		}
+		b.WriteString("PodmanArgs=" + podmanArgsWord("--label="+value) + "\n")
+	}
 }
 
 // networkAliases expands a pod's matching Service names into the DNS names

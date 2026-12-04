@@ -43,10 +43,27 @@ func withTemplateHash(content []byte) []byte {
 	sum := sha256.Sum256(content)
 	label := fmt.Sprintf("Label=%s=%x\n", TemplateHashLabel, sum[:6])
 	s := string(content)
+	if strings.HasPrefix(s, "[Pod]\n") {
+		label = "PodmanArgs=--label=" + strings.TrimPrefix(label, "Label=")
+	}
 	if i := strings.Index(s, "\n\n["); i >= 0 {
 		return []byte(s[:i+1] + label + s[i+1:])
 	}
 	return []byte(s + label)
+}
+
+// podLabelArgPrefix starts a pod label written through PodmanArgs (see
+// writePodLabelArgs).
+const podLabelArgPrefix = "PodmanArgs=--label="
+
+// LabelLine returns a quadlet line in its Label= form: a pod label written as
+// PodmanArgs=--label=k=v reads as Label=k=v, so ownership and template-hash
+// checks match .pod files of either format. Other lines are returned as is.
+func LabelLine(line string) string {
+	if rest, ok := strings.CutPrefix(line, podLabelArgPrefix); ok {
+		return "Label=" + rest
+	}
+	return line
 }
 
 // writeImageAndPull emits the Image= line plus a Pull= line derived from the
