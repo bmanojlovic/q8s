@@ -399,6 +399,7 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 	// podman applies the aliases on every attached network.
 	if pod.Spec.HostNetwork {
 		b.WriteString("Network=host\n")
+		b.WriteString(hostNetworkUTSArg)
 	} else {
 		if identity == nil {
 			if h := podHostname(pod, name); h != "" {
@@ -614,6 +615,7 @@ func renderContainer(r containerRender) ([]byte, error) {
 	if r.standalone {
 		if pod.Spec.HostNetwork {
 			b.WriteString("Network=host\n")
+			b.WriteString(hostNetworkUTSArg)
 		} else {
 			if h := podHostname(pod, r.podName); h != "" {
 				b.WriteString(fmt.Sprintf("HostName=%s\n", h))
@@ -1093,6 +1095,12 @@ func writeInitStartPost(b *strings.Builder, services []string) {
 
 // podHostLabelRE is a DNS-1123 label, the only shape a hostname line takes.
 var podHostLabelRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// hostNetworkUTSArg shares the host's UTS namespace with a hostNetwork pod,
+// as the kubelet does, so the pod's hostname is the node's. podman's
+// Network=host alone keeps a private UTS namespace named after the container
+// (ns_pod), which is not even a DNS name.
+const hostNetworkUTSArg = "PodmanArgs=--uts=host\n"
 
 // podHostname is the container hostname the kubelet gives a pod:
 // spec.hostname, otherwise the pod name cut to 63 characters with trailing

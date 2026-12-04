@@ -2401,3 +2401,32 @@ func TestContainerHostPathRejectsUnsafePath(t *testing.T) {
 		})
 	}
 }
+
+// A hostNetwork pod shares the host's UTS namespace like the kubelet does, so
+// its hostname is the node's, in both the single-container and the pod shape.
+func TestHostNetworkSharesHostUTS(t *testing.T) {
+	pod := simplePod("default", "app", "myimage")
+	pod.Spec.HostNetwork = true
+	assertContains(t, mustContainer(t, pod, ""), "PodmanArgs=--uts=host")
+
+	shaped := simplePod("default", "app", "myimage")
+	shaped.Spec.HostNetwork = true
+	shaped.Spec.Containers = append(shaped.Spec.Containers, corev1.Container{Name: "side", Image: "myimage"})
+	files, err := quadlet.PodUnits(shaped.Name, shaped, "", nil, nil, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for name, content := range files {
+		if strings.HasSuffix(name, ".pod") {
+			assertContains(t, string(content), "PodmanArgs=--uts=host")
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no .pod file in %v", files)
+	}
+
+	plain := simplePod("default", "app", "myimage")
+	assertNotContains(t, mustContainer(t, plain, ""), "--uts=host")
+}
