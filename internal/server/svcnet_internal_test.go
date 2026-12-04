@@ -145,8 +145,12 @@ func TestHookPostAppliesServiceNetwork(t *testing.T) {
 	if n := runner.count(); n != 0 {
 		t.Fatalf("post hook applied synchronously (%d nft transactions)", n)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for runner.count() == 0 && time.Now().Before(deadline) {
+	// The DNS records are written after the nft transaction; wait for them.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, _ := os.ReadFile(filepath.Join(dir, "q8s-default")); strings.Contains(string(b), "web,web.default") {
+			break
+		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	if n := runner.count(); n != 1 {

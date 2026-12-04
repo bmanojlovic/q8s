@@ -626,6 +626,23 @@ func (s *Server) deployPodFiles(dir, ns, podName string, files map[string][]byte
 
 // reloadAndRun daemon-reloads and then starts (or restarts) units. skipReload
 // is set when removeStaleOwnedUnits already reloaded after removing files.
+// removeUnitContainer force-removes the container a q8s container unit runs
+// (its ContainerName is the unit name without .service). A unit without such
+// a container (a .pod service) is left alone. Tests replace it.
+var removeUnitContainer = func(name string) error {
+	if strings.HasSuffix(name, "-pod") {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// -t 0: the container is replaced anyway; do not wait for SIGTERM.
+	out, err := exec.CommandContext(ctx, "podman", "rm", "-f", "-t", "0", "--ignore", name).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("podman rm %s: %w: %s", name, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func (s *Server) reloadAndRun(units []string, restart, skipReload, force bool, changed map[string]bool) {
 	mgr := s.config.Manager
 	if mgr == nil && s.startUnitHook == nil && s.restartUnitHook == nil {
@@ -662,6 +679,16 @@ func (s *Server) reloadAndRun(units []string, restart, skipReload, force bool, c
 			}
 			if s.startUnitHook != nil {
 				s.startUnitHook(unit)
+			}
+			if state, err := mgr.UnitState(unit); err == nil && state != nil && state.Active == "activating" {
+				// A restart of a unit that is still starting (ExecStartPre or
+				// ExecStartPost running, e.g. a pod patched right after it was
+				// created) skips ExecStop: systemd only sends SIGTERM and waits
+				// out the stop timeout for a container that ignores it. Remove
+				// the container first so the restart is immediate.
+				if err := removeUnitContainer(base); err != nil {
+					fmt.Printf("restart %s: remove the starting container: %v\n", unit, err)
+				}
 			}
 			if err := mgr.RestartUnit(unit); err != nil {
 				fmt.Printf("restart %s: %v\n", unit, err)
