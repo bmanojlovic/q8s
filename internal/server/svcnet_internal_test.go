@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,17 +20,28 @@ import (
 )
 
 type svcNetTestRunner struct {
+	mu      sync.Mutex
 	applies int
+}
+
+func (r *svcNetTestRunner) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.applies
 }
 
 func (r *svcNetTestRunner) Run(_ context.Context, command svcnet.Command) ([]byte, error) {
 	for i, arg := range command.Args {
 		if filepath.Base(arg) == "nft" && i+1 < len(command.Args) && command.Args[i+1] == "-f" {
+			r.mu.Lock()
 			r.applies++
+			r.mu.Unlock()
 		}
 	}
 	if filepath.Base(command.Name) == "nft" && len(command.Args) > 0 && command.Args[0] == "-f" {
+		r.mu.Lock()
 		r.applies++
+		r.mu.Unlock()
 	}
 	return nil, nil
 }
@@ -127,8 +140,17 @@ func TestHookPostAppliesServiceNetwork(t *testing.T) {
 	if err := s.runHookActions(hookPhasePost, hookTarget{Namespace: "default", Name: "app", Pod: pod}); err != nil {
 		t.Fatalf("post hook service-network action failed: %v", err)
 	}
-	if runner.applies != 1 {
-		t.Fatalf("post hook ran %d nft transactions, want 1", runner.applies)
+	// The hook only schedules the apply, so a slow apply never keeps the
+	// unit in ExecStartPost; the debounced apply follows shortly.
+	if n := runner.count(); n != 0 {
+		t.Fatalf("post hook applied synchronously (%d nft transactions)", n)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for runner.count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := runner.count(); n != 1 {
+		t.Fatalf("post hook ran %d nft transactions, want 1", n)
 	}
 	content, err := os.ReadFile(filepath.Join(dir, "q8s-default"))
 	if err != nil {

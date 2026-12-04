@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"q8s/internal/fsutil"
 )
@@ -381,6 +382,9 @@ func (a *Applier) rewriteDNSFile(path string, records []DNSRecord) (bool, error)
 	return true, nil
 }
 
+// aardvarkLockWait bounds how long an apply waits for netavark's lock.
+const aardvarkLockWait = 5 * time.Second
+
 // lockAardvark takes netavark's exclusive lock on the aardvark configuration
 // (aardvark.lock next to the aardvark-dns directory, a flock), so a q8s
 // rewrite never interleaves with netavark adding or removing a container's
@@ -395,9 +399,20 @@ func (a *Applier) lockAardvark() (func(), error) {
 		}
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
-		f.Close()
-		return nil, fmt.Errorf("lock %s: %w", path, err)
+	// netavark holds the lock only while it edits the files; never wait
+	// for it indefinitely. A busy lock fails this pass, and the next apply
+	// (the periodic sync pass at the latest) tries again.
+	deadline := time.Now().Add(aardvarkLockWait)
+	for {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if err != unix.EWOULDBLOCK || time.Now().After(deadline) {
+			f.Close()
+			return nil, fmt.Errorf("lock %s: %w", path, err)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	return func() {
 		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)

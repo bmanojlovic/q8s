@@ -475,10 +475,14 @@ func (s *Server) hookActions(phase string) []hookAction {
 }
 
 // applyServiceNetworkForHook is the post-hook Service data-plane refresh for
-// the pod's namespace. It is best effort: a missing nft, a netns that does not
-// exist yet or an unreachable aardvark only logs through the hook dispatcher.
+// the pod's namespace. It only schedules the apply (debounced, in the
+// background) and returns at once: ExecStartPost keeps the unit in
+// "activating", and a unit stopped or restarted in that state skips ExecStop
+// (podman stop) and waits for the container to die from SIGTERM, up to the
+// stop timeout. A slow apply there made a pod patched right after it was
+// created restart only after that timeout.
 func (s *Server) applyServiceNetworkForHook(ctx context.Context, target hookTarget) error {
-	s.applyServiceNetworkNamespace(ctx, target.Namespace)
+	s.serviceNetworkChanged(target.Namespace)
 	return nil
 }
 

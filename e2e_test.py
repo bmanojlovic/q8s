@@ -304,7 +304,7 @@ def test_patch_and_edit():
     if "MY_VAR=hello" in out:
         ok("env var propagated to pod container in podman")
     else:
-        unit, _ = run(f"cat {QUADLETS}/{NS}_patchpod.container | tr '\\n' ';'")
+        unit, _ = run(f"cat {QUADLETS}/{NS}_patchpod.container")
         podstatus, _ = run(f"kubectl -n {NS} get pod patchpod -o jsonpath='{{.status.phase}} {{.status.conditions}} {{.metadata.annotations}}'")
         unit = unit + " | pod: " + podstatus
         state, _ = run(f"systemctl --user show -p ActiveState,SubState,NRestarts,ExecMainStartTimestamp {NS}_patchpod.service")
