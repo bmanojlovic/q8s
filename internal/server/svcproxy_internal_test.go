@@ -228,3 +228,38 @@ func TestSvcProxyBindEACCESRecordsEventOnce(t *testing.T) {
 		}
 	}
 }
+
+// A workload's hostPort listens on all addresses; a proxy listener on the
+// same port would keep that pod from starting, so the port is not proxied.
+func TestSvcProxyDesiredSkipsHostPortClaims(t *testing.T) {
+	st := store.New()
+	if err := st.SetServiceCIDR("172.30.0.0/16"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreatePod(hostNetworkServiceTestPod("host-web", corev1.DNSClusterFirstWithHostNet)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreatePod(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "app", Image: "example.com/demo-app:1",
+			Ports: []corev1.ContainerPort{{ContainerPort: 8123, HostPort: 8123}},
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateService(svcProxyTestService("default", "app", "172.30.1.20",
+		corev1.ServicePort{Name: "http", Port: 8123, TargetPort: intstr.FromInt(8123), Protocol: corev1.ProtocolTCP},
+		corev1.ServicePort{Name: "alt", Port: 8080, TargetPort: intstr.FromInt(8123), Protocol: corev1.ProtocolTCP},
+	)); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{config: Config{Store: st, Mode: systemd.ModeRootless}}
+	desired := s.svcProxyDesired()
+	if _, ok := desired["default/app/8123"]; ok {
+		t.Fatalf("desired set proxies hostPort 8123: %+v", desired)
+	}
+	if _, ok := desired["default/app/8080"]; !ok {
+		t.Fatalf("desired set is missing default/app/8080: %+v", desired)
+	}
+}

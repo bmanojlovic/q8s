@@ -228,6 +228,20 @@ func (s *Server) svcProxyDesired() map[string]svcProxyTarget {
 		return desired
 	}
 	serviceCIDR := s.config.Store.ServiceCIDR()
+	// A hostPort, nodePort or socket listens on all addresses, and Linux
+	// refuses that bind while a listener holds the same port on one address.
+	// The workload's listener wins: proxying its port would keep the pod from
+	// starting, and its wildcard listener already answers on 127.53.x.y.
+	claims := s.existingHostPortClaims("", "", "", "")
+	claimed := func(listenIP string, port int32) bool {
+		candidate := hostPortClaim{Port: port, Addr: listenIP, Proto: "TCP"}
+		for _, claim := range claims {
+			if hostPortClaimsOverlap(candidate, claim) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, svc := range s.config.Store.AllServices() {
 		if svc == nil || !namespaces[svc.Namespace] || svc.Spec.Type == corev1.ServiceTypeExternalName {
 			continue
@@ -246,7 +260,7 @@ func (s *Server) svcProxyDesired() map[string]svcProxyTarget {
 			if protocol == "" {
 				protocol = "tcp"
 			}
-			if protocol != "tcp" || port.Port < 1 || port.Port > 65535 || seen[port.Port] {
+			if protocol != "tcp" || port.Port < 1 || port.Port > 65535 || seen[port.Port] || claimed(listenIP, port.Port) {
 				continue
 			}
 			seen[port.Port] = true
