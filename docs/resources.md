@@ -20,6 +20,49 @@ updating one so that it adds a name, is refused with 409 Conflict when another
 workload in any namespace already generates that name. See
 [RBAC and user identities](rbac.md) for the cross-namespace rule.
 
+## Container capabilities
+
+A container's `securityContext.capabilities.add` and
+`securityContext.capabilities.drop` are rendered in its `.container` unit as
+`AddCapability=` and `DropCapability=` lines. This applies to app containers,
+init containers, native sidecars, single-container Pods, Podman pod members,
+Deployment pod templates and Job and CronJob pod templates. A container
+without capabilities renders no capability lines, so its unit and template
+hash stay unchanged.
+
+```yaml
+securityContext:
+  capabilities:
+    drop: [ALL]
+    add: [NET_BIND_SERVICE]
+```
+
+renders
+
+```ini
+DropCapability=ALL
+AddCapability=NET_BIND_SERVICE
+```
+
+Drop lines come first, then add lines. Podman applies `--cap-drop` before
+`--cap-add` in that order, so the example leaves the container with only
+`NET_BIND_SERVICE`. Dropping `ALL` without an add leaves no capabilities.
+
+Each name must be `ALL` or a known Linux capability in the Kubernetes
+spelling: upper case, with or without the `CAP_` prefix (`NET_ADMIN` and
+`CAP_NET_ADMIN` are both accepted, `net_admin` is not). `ALL` may be dropped
+or added. An unknown name, a lower-case name, or a value containing whitespace,
+`=`, a newline or another control character is rejected with 422. The same
+validation runs when the unit is rendered, so an object that bypassed the API
+cannot put an unsafe value into a quadlet line.
+
+Adding a capability outside the Kubernetes Pod Security Standards baseline set
+is administrator-only host access. The baseline set is exactly `AUDIT_WRITE`,
+`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `MKNOD`,
+`NET_BIND_SERVICE`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID` and `SYS_CHROOT`.
+`add: [ALL]` is host access too. Dropping a capability is never host access.
+See [Host access](rbac.md#host-access).
+
 ## core/v1
 
 | Resource | kubectl verbs | Notes |

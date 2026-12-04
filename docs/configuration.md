@@ -362,7 +362,9 @@ Host path storage is available to administrators only: a non-administrator creat
 The pod fields `securityContext.privileged: true`, `hostPID`, `hostIPC`,
 `hostNetwork` and `hostUsers: true` reach host namespaces or switch off the
 rootful user namespace. So do namespaced sysctls outside the Kubernetes safe
-set (`net.*`, `kernel.shm*`, `kernel.msg*`, `kernel.sem`, `fs.mqueue.*`). They
+set (`net.*`, `kernel.shm*`, `kernel.msg*`, `kernel.sem`, `fs.mqueue.*`) and
+added capabilities outside the Kubernetes Pod Security Standards baseline set
+(see [Container capabilities](resources.md#container-capabilities)). They
 are rendered as podman flags and are available to administrators only: a
 non-administrator creating or patching such a Pod, Deployment, Job or CronJob
 gets 403 Forbidden, even when the change itself does not touch the field. A

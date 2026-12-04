@@ -781,6 +781,9 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec, values ...podSpecVa
 	if err := validatePodEnvSources(validation.fieldPath, spec, validation.envDenied); err != nil {
 		return err
 	}
+	if err := validatePodCapabilities(validation.fieldPath, spec); err != nil {
+		return err
+	}
 	if err := validateWorkloadMountConflict(kind, spec); err != nil {
 		return err
 	}
@@ -834,6 +837,33 @@ func validateContainerNamesUnique(kind string, spec *corev1.PodSpec) error {
 			return fmt.Errorf("%s has duplicate container name %q", kind, c.Name)
 		}
 		seen[c.Name] = true
+	}
+	return nil
+}
+
+// validatePodCapabilities rejects a capability name q8s cannot render or
+// cannot verify as a known Linux capability. It reuses the generator's rule,
+// so a Pod, Deployment, Job or CronJob with an unknown, lower-case or
+// whitespace-containing capability fails with 422 at the API instead of being
+// stored and then failing to render.
+func validatePodCapabilities(fieldPath string, spec *corev1.PodSpec) error {
+	if spec == nil {
+		return nil
+	}
+	targets := []struct {
+		field string
+		list  []corev1.Container
+	}{
+		{fieldPath + ".initContainers", spec.InitContainers},
+		{fieldPath + ".containers", spec.Containers},
+	}
+	for _, target := range targets {
+		for i := range target.list {
+			field := fmt.Sprintf("%s[%d]", target.field, i)
+			if err := quadlet.ValidateContainerCapabilities(field, target.list[i]); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

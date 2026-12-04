@@ -588,6 +588,9 @@ func renderContainer(r containerRender) ([]byte, error) {
 
 	writeResourceLimits(&b, c.Resources.Limits)
 	writePodRunFlags(&b, pod.Spec, c)
+	if err := writeCapabilities(&b, c); err != nil {
+		return nil, fmt.Errorf("container %q: %w", c.Name, err)
+	}
 	if err := writeDeviceResources(&b, c.Resources, r.devices); err != nil {
 		return nil, err
 	}

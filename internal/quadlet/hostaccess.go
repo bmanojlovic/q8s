@@ -29,12 +29,16 @@ func HostAccessReasons(spec corev1.PodSpec, annotations map[string]string) []str
 			reasons = append(reasons,
 				fmt.Sprintf("spec.containers[%d].securityContext.privileged", i))
 		}
+		reasons = append(reasons, addedCapabilityReasons(container,
+			fmt.Sprintf("spec.containers[%d]", i))...)
 	}
 	for i, container := range spec.InitContainers {
 		if containerPrivileged(container) {
 			reasons = append(reasons,
 				fmt.Sprintf("spec.initContainers[%d].securityContext.privileged", i))
 		}
+		reasons = append(reasons, addedCapabilityReasons(container,
+			fmt.Sprintf("spec.initContainers[%d]", i))...)
 	}
 	for i, vol := range spec.Volumes {
 		if vol.HostPath != nil {

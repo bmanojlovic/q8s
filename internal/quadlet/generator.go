@@ -476,6 +476,9 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 
 	writeResourceLimits(&b, spec.Containers[0].Resources.Limits)
 	writePodRunFlags(&b, spec, spec.Containers[0])
+	if err := writeCapabilities(&b, spec.Containers[0]); err != nil {
+		return nil, fmt.Errorf("container %q: %w", spec.Containers[0].Name, err)
+	}
 	if err := writeContainerSysctls(&b, spec); err != nil {
 		return nil, err
 	}
@@ -885,6 +888,9 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 
 	writeResourceLimits(&b, spec.Containers[0].Resources.Limits)
 	writePodRunFlags(&b, spec, spec.Containers[0])
+	if err := writeCapabilities(&b, spec.Containers[0]); err != nil {
+		return nil, fmt.Errorf("container %q: %w", spec.Containers[0].Name, err)
+	}
 	if err := writeContainerSysctls(&b, spec); err != nil {
 		return nil, err
 	}
