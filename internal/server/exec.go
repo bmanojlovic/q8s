@@ -386,6 +386,13 @@ func (s *Server) podStreamTarget(w http.ResponseWriter, r *http.Request, ns, nam
 			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", verr.Error())
 			return false
 		}
+		action := "exec into a pod that runs as ServiceAccount"
+		if stream == "attach" {
+			action = "attach to a pod that runs as ServiceAccount"
+		}
+		if s.rejectServiceAccountEscalation(w, r, "pods", ns, name, &pod.Spec, action) {
+			return false
+		}
 		return true
 	}
 	if _, ok := s.jobPodFindPod(r.Context(), ns, name); ok {

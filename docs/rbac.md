@@ -95,6 +95,13 @@ remain governed by RBAC.
 
 - any container or initContainer with
   `securityContext.privileged: true`
+- any container or initContainer whose `securityContext.capabilities.add`
+  contains `ALL` or a capability outside the Kubernetes Pod Security
+  Standards baseline set. The baseline set is exactly `AUDIT_WRITE`, `CHOWN`,
+  `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `MKNOD`, `NET_BIND_SERVICE`,
+  `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID` and `SYS_CHROOT`. Dropping a
+  capability is never host access. The reason names the capability, for
+  example `spec.containers[0].securityContext.capabilities.add[NET_ADMIN]`.
 - `spec.hostPID: true`
 - `spec.hostIPC: true`
 - `spec.hostNetwork: true`
@@ -192,10 +199,11 @@ access; the namespace-scoped `admin`, `edit` and `view` roles do not grant it.
 
 The exception applies only when `spec.hostNetwork` is the sole host access
 reason. A workload that combines `hostNetwork` with `privileged`, `hostPID`,
-a hostPath volume or any other reason stays administrator-only with the
-usual 403. The check runs on create, update, patch and server-side apply, so
-a user without the permission cannot add `hostNetwork: true` to an existing
-workload either. Without the permission the 403 names it:
+a hostPath volume, an added capability outside the baseline set or any other
+reason stays administrator-only with the usual 403. The check runs on create,
+update, patch and server-side apply, so a user without the permission cannot
+add `hostNetwork: true` to an existing workload either. Without the permission
+the 403 names it:
 
 ```text
 Pod "demo-app" uses host access (spec.hostNetwork), which needs an administrator or the permission "use hostnetworks.q8s.io" in namespace "demo"
@@ -530,6 +538,35 @@ exist with that UID and still use that ServiceAccount, and the ServiceAccount
 must exist; otherwise the request is 401. Deleting the pod, Job, CronJob or
 ServiceAccount, or changing `serviceAccountName`, therefore revokes the
 certificate at once, without waiting for its one-hour expiry.
+
+### No escalation through a ServiceAccount
+
+A non-administrator cannot use a workload to obtain a stronger identity. A
+requester that creates, updates, patches or server-side applies a Pod,
+Deployment, Job or CronJob whose pod template sets `serviceAccountName` may
+only do so when its own rules cover every rule of that ServiceAccount in the
+namespace. The same check applies to `pods/exec`, `pods/attach` and
+`pods/ephemeralcontainers` on a pod that runs as a ServiceAccount.
+Administrators are exempt, a requester that is the ServiceAccount itself is
+always allowed, and a pod that names no ServiceAccount or sets
+`automountServiceAccountToken: false` gets no credential, so it is not checked.
+Scaling through `deployments/scale` changes no pod template and stays allowed.
+
+Coverage follows Kubernetes: the ServiceAccount's rules come from the
+RoleBindings in its namespace and from every ClusterRoleBinding, including
+bindings to `system:serviceaccounts`, `system:serviceaccounts:<namespace>` and
+`system:authenticated`; aggregation is resolved; and each of its verbs, API
+groups, resources (including subresources and `*`), resourceNames and
+nonResourceURLs must be allowed by the requester's rules. The host network
+permission `use hostnetworks.q8s.io` is covered like any other rule. A denied
+request is 403 Forbidden and names the missing permissions, for example:
+
+```text
+pods "demo" is forbidden: user "system:serviceaccount:demo:weak" cannot run a workload as ServiceAccount "strong": it lacks [list secrets (cluster-wide)]
+```
+
+Only new writes and new exec, attach and debug requests are checked; existing
+objects are not re-examined.
 
 On an SELinux host the listening socket is created with type `spc_t`, so a
 confined container (`container_t`) can connect without a policy change. If the

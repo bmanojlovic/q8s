@@ -389,6 +389,9 @@ func (s *Server) handlePodEphemeralContainers(w http.ResponseWriter, r *http.Req
 			s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
 			return
 		}
+		if s.rejectServiceAccountEscalation(w, r, "pods", ns, name, &stored.Spec, "add ephemeral containers to a pod that runs as ServiceAccount") {
+			return
+		}
 
 		var requested []corev1.EphemeralContainer
 		if r.Method == http.MethodPatch {

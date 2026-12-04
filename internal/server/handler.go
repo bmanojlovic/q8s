@@ -1086,6 +1086,9 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		if s.rejectHostAccess(w, r, "Pod", ns, pod.Name, quadlet.HostAccessReasons(pod.Spec, pod.Annotations)) {
 			return
 		}
+		if s.rejectServiceAccountEscalation(w, r, "pods", ns, pod.Name, &pod.Spec, "run a workload as ServiceAccount") {
+			return
+		}
 		// Fail fast with a proper 400 instead of storing the pod and only
 		// discovering at quadlet-generation time (after the fact, logged
 		// server-side only) that its spec can't be safely turned into a
@@ -1228,6 +1231,9 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			return
 		}
 		if s.rejectHostAccess(w, r, "Pod", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec, patched.Annotations)) {
+			return
+		}
+		if s.rejectServiceAccountEscalation(w, r, "pods", ns, patched.Name, &patched.Spec, "run a workload as ServiceAccount") {
 			return
 		}
 		// Same fail-fast dry-run as create: a patch whose merged spec can't
@@ -2910,6 +2916,9 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		if s.rejectHostAccess(w, r, "Deployment", ns, dep.Name, quadlet.HostAccessReasons(dep.Spec.Template.Spec, dep.Spec.Template.Annotations)) {
 			return
 		}
+		if s.rejectServiceAccountEscalation(w, r, "deployments", ns, dep.Name, &dep.Spec.Template.Spec, "run a workload as ServiceAccount") {
+			return
+		}
 		unlock := s.lockObject("Deployment", ns, dep.Name)
 		defer unlock()
 		created, err := s.config.Store.CreateDeployment(&dep)
@@ -2963,6 +2972,9 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			return
 		}
 		if s.rejectHostAccess(w, r, "Deployment", ns, dep.Name, quadlet.HostAccessReasons(dep.Spec.Template.Spec, dep.Spec.Template.Annotations)) {
+			return
+		}
+		if s.rejectServiceAccountEscalation(w, r, "deployments", ns, dep.Name, &dep.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
 		existing, err := s.config.Store.GetDeployment(ns, name)
@@ -3053,6 +3065,9 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			return
 		}
 		if s.rejectHostAccess(w, r, "Deployment", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec.Template.Spec, patched.Spec.Template.Annotations)) {
+			return
+		}
+		if s.rejectServiceAccountEscalation(w, r, "deployments", ns, patched.Name, &patched.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
 		updated, err := s.config.Store.UpdateDeployment(&patched)
@@ -3611,6 +3626,9 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		if s.rejectHostAccess(w, r, "Job", ns, job.Name, quadlet.HostAccessReasons(job.Spec.Template.Spec, job.Spec.Template.Annotations)) {
 			return
 		}
+		if s.rejectServiceAccountEscalation(w, r, "jobs", ns, job.Name, &job.Spec.Template.Spec, "run a workload as ServiceAccount") {
+			return
+		}
 		ensureJobPodIdentity(&job)
 		// The pod address is server-owned: a client cannot pin one.
 		delete(job.Annotations, quadlet.AnnotationPodIP)
@@ -3667,6 +3685,9 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			return
 		}
 		if s.rejectHostAccess(w, r, "Job", ns, job.Name, quadlet.HostAccessReasons(job.Spec.Template.Spec, job.Spec.Template.Annotations)) {
+			return
+		}
+		if s.rejectServiceAccountEscalation(w, r, "jobs", ns, job.Name, &job.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
 		existing, err := s.config.Store.GetJob(ns, name)
@@ -3766,6 +3787,9 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			return
 		}
 		if s.rejectHostAccess(w, r, "Job", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec.Template.Spec, patched.Spec.Template.Annotations)) {
+			return
+		}
+		if s.rejectServiceAccountEscalation(w, r, "jobs", ns, patched.Name, &patched.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
 		ensureJobPodIdentity(&patched)
@@ -3899,6 +3923,9 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 		if s.rejectHostAccess(w, r, "CronJob", ns, cj.Name, quadlet.HostAccessReasons(cj.Spec.JobTemplate.Spec.Template.Spec, cj.Spec.JobTemplate.Spec.Template.Annotations)) {
 			return
 		}
+		if s.rejectServiceAccountEscalation(w, r, "cronjobs", ns, cj.Name, &cj.Spec.JobTemplate.Spec.Template.Spec, "run a workload as ServiceAccount") {
+			return
+		}
 		unlock := s.lockObject("CronJob", ns, cj.Name)
 		defer unlock()
 		created, err := s.config.Store.CreateCronJob(&cj)
@@ -3950,6 +3977,9 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			return
 		}
 		if s.rejectHostAccess(w, r, "CronJob", ns, cj.Name, quadlet.HostAccessReasons(cj.Spec.JobTemplate.Spec.Template.Spec, cj.Spec.JobTemplate.Spec.Template.Annotations)) {
+			return
+		}
+		if s.rejectServiceAccountEscalation(w, r, "cronjobs", ns, cj.Name, &cj.Spec.JobTemplate.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
 		existing, err := s.config.Store.GetCronJob(ns, name)
@@ -4040,6 +4070,9 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			return
 		}
 		if s.rejectHostAccess(w, r, "CronJob", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec.JobTemplate.Spec.Template.Spec, patched.Spec.JobTemplate.Spec.Template.Annotations)) {
+			return
+		}
+		if s.rejectServiceAccountEscalation(w, r, "cronjobs", ns, patched.Name, &patched.Spec.JobTemplate.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
 		updated, err := s.config.Store.UpdateCronJob(&patched)
