@@ -421,6 +421,8 @@ sudo systemctl daemon-reload
 
 `resources.limits["nvidia.com/gpu"]` with any value >= 1 emits `AddDevice=nvidia.com/gpu=all` for the first container. q8s does not try to count or allocate individual GPUs: podman resolves the CDI device name to every GPU the host exposes.
 
+`resources.limits["amd.com/gpu"]` with any value >= 1 emits `AddDevice=/dev/kfd` and `AddDevice=/dev/dri`, so ROCm sees every AMD GPU on the host. No CDI spec is needed. To use one GPU, set `ROCR_VISIBLE_DEVICES` (or `HIP_VISIBLE_DEVICES`) in the container env. A rootless q8s user must be able to open `/dev/kfd` and `/dev/dri/renderD*` (a desktop session usually grants this through ACLs; otherwise add the user to the `render` and `video` groups).
+
 An `emptyDir` volume with `medium: Memory` mounted at `/dev/shm` emits `ShmSize=<sizeLimit in bytes>` and no `Volume=` line for that mount. Without a `sizeLimit` it emits nothing. Other `emptyDir` volumes keep the normal named `Volume=` line.
 
 A pod annotation, or a Deployment/Job/CronJob pod-template annotation, `q8s.io/ulimits` holds a comma separated list such as `memlock=-1:-1,nofile=65536`. Each item becomes one `Ulimit=` line. Items must look like `name=soft` or `name=soft:hard`, otherwise the resource is rejected.

@@ -1000,6 +1000,22 @@ func TestContainerGPUDevice(t *testing.T) {
 	assertContains(t, out, "AddDevice=nvidia.com/gpu=all")
 }
 
+func TestContainerAMDGPUDevice(t *testing.T) {
+	pod := simplePod("default", "llm", "llm:latest")
+	pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+		quadlet.AMDGPULimitResource: resource.MustParse("1"),
+	}
+	out := mustContainer(t, pod, "")
+
+	assertContains(t, out, "AddDevice=/dev/kfd\nAddDevice=/dev/dri\n")
+	assertNotContains(t, out, "nvidia.com")
+
+	pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{
+		quadlet.AMDGPULimitResource: resource.MustParse("0"),
+	}
+	assertNotContains(t, mustContainer(t, pod, ""), "AddDevice=")
+}
+
 func TestContainerNoGPUDevice(t *testing.T) {
 	for _, value := range []string{"", "0"} {
 		pod := simplePod("default", "llm", "llm:latest")

@@ -775,7 +775,7 @@ Kubernetes requires requests and limits to be equal for an extended resource.
 Scheduling follows Kubernetes on the single node:
 
 - a request for an extended resource that is not configured (and is not
-  `nvidia.com/gpu`), or a quantity greater than one, leaves the pod Pending
+  `nvidia.com/gpu` or `amd.com/gpu`), or a quantity greater than one, leaves the pod Pending
   with condition `PodScheduled=False`, reason `Unschedulable` and message
   `0/1 nodes are available: 1 Insufficient <name>.` Nothing is rendered or
   started for it. The sync loop retries the request and starts it when the
@@ -973,6 +973,7 @@ Traefik Middleware, TLSOption and IngressRouteTCP objects.
 - **No-op writes**: a `PUT`, patch or apply that produces the same object as the stored one (after server defaulting and copying server-owned fields) returns the stored object with the same resourceVersion and generation, writes nothing and sends no watch event. `metadata.generation` still changes only when the spec changes
 - **Resource limits**: `resources.limits.memory` → `PodmanArgs=--memory=N --memory-swap=-1`, `resources.limits.cpu` → `PodmanArgs=--cpus=N` (via PodmanArgs for podman-version portability; skipped when cgroup controllers not delegated)
 - **GPU**: `resources.limits["nvidia.com/gpu"]` of at least 1 → `AddDevice=nvidia.com/gpu=all` (CDI; podman resolves the GPU devices). The count is not allocated, so any request of 1 or more exposes every CDI GPU on the host.
+- **AMD GPU**: `resources.limits["amd.com/gpu"]` of at least 1 → `AddDevice=/dev/kfd` and `AddDevice=/dev/dri`. Not allocated either; pick a GPU with `ROCR_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES`.
 - **Host devices**: a request of exactly 1 for a device configured in `devices` → `AddDevice=<host path>` (see [Extended resources and host devices](#extended-resources-and-host-devices)). The node advertises one of each and a second consumer waits until the first pod is deleted.
 - **Shared memory**: an `emptyDir` with `medium: Memory` mounted at `/dev/shm` → `ShmSize=<bytes>` from `sizeLimit`; no `Volume=` line is generated for it. Without a `sizeLimit`, nothing is emitted.
 - **Ulimits**: pod annotation `q8s.io/ulimits` (for example `memlock=-1:-1,nofile=65536`) → one `Ulimit=<item>` line per comma separated item. Items must match `name=soft[:hard]` and are rejected otherwise.

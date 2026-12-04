@@ -94,7 +94,7 @@ func cronJobWaitingForDevice(cj *batchv1.CronJob) bool {
 // has to schedule. nvidia.com/gpu keeps its existing CDI behaviour and is
 // never treated as one of the configured host devices.
 func deviceRequestName(name corev1.ResourceName) bool {
-	if name == quadlet.GPULimitResource {
+	if quadlet.IsGPUResource(name) {
 		return false
 	}
 	return strings.ContainsRune(string(name), '/')

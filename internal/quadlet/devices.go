@@ -121,7 +121,7 @@ func writeDeviceResources(b *strings.Builder, resources corev1.ResourceRequireme
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if corev1.ResourceName(name) == GPULimitResource {
+		if IsGPUResource(corev1.ResourceName(name)) {
 			continue
 		}
 		if !containerRequestsDevice(resources, corev1.ResourceName(name)) {

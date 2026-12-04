@@ -164,15 +164,29 @@ func writePodRunFlags(b *strings.Builder, spec corev1.PodSpec, c corev1.Containe
 // resolves to every GPU CDI exposes on the host.
 const GPULimitResource corev1.ResourceName = "nvidia.com/gpu"
 
+// AMDGPULimitResource is the extended resource name the AMD GPU device plugin
+// registers. As with nvidia.com/gpu, q8s does not allocate individual
+// devices: any request of at least one passes /dev/kfd and every /dev/dri
+// node, which is what ROCm needs. A workload picks a GPU itself through
+// ROCR_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES.
+const AMDGPULimitResource corev1.ResourceName = "amd.com/gpu"
+
+// IsGPUResource reports whether name is one of the GPU resources q8s maps to
+// all host GPUs of that vendor rather than to a configured host device.
+func IsGPUResource(name corev1.ResourceName) bool {
+	return name == GPULimitResource || name == AMDGPULimitResource
+}
+
 // writeGPUDevice emits AddDevice= when the container requests a GPU. A zero
 // or negative request emits nothing (Kubernetes only admits whole GPUs, but
 // a malformed spec should not accidentally expose the host devices).
 func writeGPUDevice(b *strings.Builder, limits corev1.ResourceList) {
-	gpu, ok := limits[GPULimitResource]
-	if !ok || gpu.CmpInt64(1) < 0 {
-		return
+	if gpu, ok := limits[GPULimitResource]; ok && gpu.CmpInt64(1) >= 0 {
+		b.WriteString("AddDevice=nvidia.com/gpu=all\n")
 	}
-	b.WriteString("AddDevice=nvidia.com/gpu=all\n")
+	if gpu, ok := limits[AMDGPULimitResource]; ok && gpu.CmpInt64(1) >= 0 {
+		b.WriteString("AddDevice=/dev/kfd\nAddDevice=/dev/dri\n")
+	}
 }
 
 // writeUlimits translates the q8s.io/ulimits annotation into one Ulimit=
