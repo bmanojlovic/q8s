@@ -715,7 +715,10 @@ func cmdServe() {
 	// Projected Secret/ConfigMap volume directories live below the tmpfs
 	// runtime directory too, so rebuild them before READY.
 	srv.RestoreProjectedVolumes()
-	ensureNamespaceNetworks(d.quadletDir, mgr, st)
+	ensureNamespaceNetworks(d.quadletDir, mgr, st, mode)
+	if mode == systemd.ModeRootless {
+		ensureNamespaceNetworkDNS(st, namespaceNetworkDNS)
+	}
 	// Every stored pod gets the fixed address it keeps for its lifetime before
 	// any unit is re-rendered: the reconcile below writes the Network=ip= line
 	// and restarts an active unit once. A running pod keeps the address the
@@ -801,28 +804,49 @@ func checkServiceCIDROverlap(st *store.Store, cidr string) error {
 	return servicecidr.Check(cidr, podman.DefaultSubnetPools(), networks)
 }
 
-func ensureNamespaceNetworks(quadletDir string, mgr *systemd.Manager, st *store.Store) {
+func ensureNamespaceNetworks(quadletDir string, mgr *systemd.Manager, st *store.Store, mode systemd.Mode) {
 	if quadletDir == "" {
 		return
 	}
+	rootless := mode == systemd.ModeRootless
+	var dns []string
+	if rootless {
+		dns = []string{quadlet.RootlessDNSForward}
+	}
 	needReload := false
 	for _, ns := range st.Namespaces() {
-		filename := quadletDir + "/q8s-" + ns.Name + ".network"
-		if _, err := os.Stat(filename); err == nil {
+		filename := filepath.Join(quadletDir, "q8s-"+ns.Name+".network")
+		_, statErr := os.Stat(filename)
+		exists := statErr == nil
+		if exists && !rootless {
 			continue
 		}
-		content, err := quadlet.Network(ns.Name)
+		content, err := quadlet.NetworkWithDNS(ns.Name, dns)
 		if err != nil {
 			continue
 		}
 		if err := os.MkdirAll(quadletDir, 0755); err != nil {
 			continue
 		}
-		if err := fsutil.WriteFileAtomic(filename, content, 0644); err != nil {
-			fmt.Printf("failed to write network quadlet for namespace %s: %v\n", ns.Name, err)
-			continue
+		if exists {
+			// Only rootless reaches this point. Rewrite a file rendered by an
+			// older q8s (no DNS forwarder) and leave a current one alone.
+			changed, err := fsutil.WriteFileAtomicIfChanged(filename, content, 0644)
+			if err != nil {
+				fmt.Printf("failed to write network quadlet for namespace %s: %v\n", ns.Name, err)
+				continue
+			}
+			if !changed {
+				continue
+			}
+			fmt.Printf("updated network quadlet: q8s-%s.network\n", ns.Name)
+		} else {
+			if err := fsutil.WriteFileAtomic(filename, content, 0644); err != nil {
+				fmt.Printf("failed to write network quadlet for namespace %s: %v\n", ns.Name, err)
+				continue
+			}
+			fmt.Printf("generated network quadlet: q8s-%s.network\n", ns.Name)
 		}
-		fmt.Printf("generated network quadlet: q8s-%s.network\n", ns.Name)
 		needReload = true
 	}
 	if needReload && mgr != nil {
@@ -830,6 +854,59 @@ func ensureNamespaceNetworks(quadletDir string, mgr *systemd.Manager, st *store.
 			fmt.Printf("daemon-reload after network setup failed: %v\n", err)
 		}
 	}
+}
+
+// namespaceNetworkDNSOps is the podman side of the rootless DNS startup step,
+// kept behind an interface so the logic is testable without podman.
+type namespaceNetworkDNSOps interface {
+	DNSServers(network string) ([]string, error)
+	AddDNSServer(network, server string) error
+}
+
+type podmanNamespaceNetworkDNS struct{}
+
+func (podmanNamespaceNetworkDNS) DNSServers(network string) ([]string, error) {
+	return podman.NetworkDNSServers(network)
+}
+
+func (podmanNamespaceNetworkDNS) AddDNSServer(network, server string) error {
+	return podman.NetworkDNSAdd(network, server)
+}
+
+var namespaceNetworkDNS namespaceNetworkDNSOps = podmanNamespaceNetworkDNS{}
+
+// ensureNamespaceNetworkDNS adds the pasta DNS forwarder to every stored
+// namespace network that does not have it yet. The generated network unit
+// runs `podman network create --ignore`, which never changes an existing
+// network, so a network created by an older q8s keeps forwarding external
+// lookups to the rootless network namespace's own loopback. Errors are logged
+// and do not stop startup.
+func ensureNamespaceNetworkDNS(st *store.Store, ops namespaceNetworkDNSOps) {
+	for _, ns := range st.Namespaces() {
+		name := "q8s-" + ns.Name
+		servers, err := ops.DNSServers(name)
+		if err != nil {
+			fmt.Printf("network DNS %s: %v\n", name, err)
+			continue
+		}
+		if hasDNSServer(servers, quadlet.RootlessDNSForward) {
+			continue
+		}
+		if err := ops.AddDNSServer(name, quadlet.RootlessDNSForward); err != nil {
+			fmt.Printf("network DNS %s: %v\n", name, err)
+			continue
+		}
+		fmt.Printf("added DNS forwarder %s to network %s\n", quadlet.RootlessDNSForward, name)
+	}
+}
+
+func hasDNSServer(servers []string, want string) bool {
+	for _, server := range servers {
+		if server == want {
+			return true
+		}
+	}
+	return false
 }
 
 func restoreSecretFiles(secretDir string, st *store.Store) {

@@ -61,6 +61,37 @@ func TestParseNetworkSubnetErrors(t *testing.T) {
 	}
 }
 
+func TestParseNetworkDNSServers(t *testing.T) {
+	sample := []byte(`[
+		{
+			"name": "q8s-demo",
+			"network_dns_servers": ["169.254.1.1"]
+		}
+	]`)
+	got, err := parseNetworkDNSServers(sample)
+	if err != nil {
+		t.Fatalf("parseNetworkDNSServers: %v", err)
+	}
+	if len(got) != 1 || got[0] != "169.254.1.1" {
+		t.Fatalf("parseNetworkDNSServers = %v, want [169.254.1.1]", got)
+	}
+
+	empty, err := parseNetworkDNSServers([]byte(`[{"name":"q8s-demo"}]`))
+	if err != nil {
+		t.Fatalf("parseNetworkDNSServers without the key: %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("parseNetworkDNSServers without the key = %v, want empty", empty)
+	}
+
+	if _, err := parseNetworkDNSServers([]byte(`not json`)); err == nil {
+		t.Fatal("expected malformed JSON to fail")
+	}
+	if _, err := parseNetworkDNSServers([]byte(`[]`)); err == nil {
+		t.Fatal("expected an empty inspect result to fail")
+	}
+}
+
 func TestNetworkErrorMatching(t *testing.T) {
 	connected := []string{
 		"Error: container abc is already connected to network q8s-default",

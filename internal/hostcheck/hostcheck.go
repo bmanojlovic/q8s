@@ -93,8 +93,11 @@ type Env struct {
 	// NetworkSubnet reports the first IPv4 subnet of a podman network.
 	// Optional: nil uses podman.NetworkSubnet.
 	NetworkSubnet func(name string) (string, error)
-	Now           time.Time
-	Dirs          Dirs
+	// NetworkDNS reports the DNS servers configured on a podman network.
+	// Optional: nil runs `podman network inspect` through Command.
+	NetworkDNS func(name string) ([]string, error)
+	Now        time.Time
+	Dirs       Dirs
 }
 
 type Dirs struct{ Data, Quadlet, Config, Secret, Systemd, Traefik string }
@@ -183,6 +186,17 @@ func (e Env) networkSubnet(name string) (string, error) {
 	return e.NetworkSubnet(name)
 }
 
+func (e Env) networkDNS(name string) ([]string, error) {
+	if e.NetworkDNS != nil {
+		return e.NetworkDNS(name)
+	}
+	out, err := e.command("podman", "network", "inspect", "--format", "json", name)
+	if err != nil {
+		return nil, err
+	}
+	return parseNetworkDNSServers(out)
+}
+
 // Run performs every check in a fixed order and derives the five-topic summary.
 // It never mutates host state.
 func Run(env Env) Report {
@@ -231,6 +245,9 @@ func Run(env Env) Report {
 	r.Checks = append(r.Checks, checkDiskSpace(env))
 	r.Checks = append(r.Checks, checkOrphanedVolumes(env))
 	r.Checks = append(r.Checks, checkNetworks(env))
+	if !env.Rootful {
+		r.Checks = append(r.Checks, checkNetworkDNS(env))
+	}
 	r.Checks = append(r.Checks, checkOrphanedEnvFiles(env))
 	r.Checks = append(r.Checks, checkHookBinary(env))
 	r.Checks = append(r.Checks, checkLegacyNames(env))
@@ -1369,6 +1386,88 @@ func checkNetworks(env Env) Check {
 	c.Status = StatusWarn
 	c.Detail = fmt.Sprintf("%d network(s) no stored namespace uses: %s", len(found), strings.Join(found, ", "))
 	c.Loss = "a stale network keeps its subnet, and a namespace created later with the same name silently reuses it"
+	c.Fix = strings.Join(fix, "\n")
+	return c
+}
+
+// networkDNSInspect is the subset of `podman network inspect --format json`
+// the namespace network DNS check needs.
+type networkDNSInspect struct {
+	DNSServers []string `json:"network_dns_servers"`
+}
+
+func parseNetworkDNSServers(out []byte) ([]string, error) {
+	var networks []networkDNSInspect
+	if err := json.Unmarshal(out, &networks); err != nil {
+		return nil, fmt.Errorf("parse network inspect: %w", err)
+	}
+	if len(networks) == 0 {
+		return nil, fmt.Errorf("network inspect returned no network")
+	}
+	var servers []string
+	for _, network := range networks {
+		servers = append(servers, network.DNSServers...)
+	}
+	return servers, nil
+}
+
+// checkNetworkDNS warns when a q8s namespace network has no DNS server. In
+// rootless mode aardvark-dns falls back to the host's /etc/resolv.conf when a
+// network has no upstream, and a local resolver there (127.0.0.1, 127.0.0.53,
+// dnsmasq) is the rootless network namespace's own loopback. q8s renders
+// DNS=169.254.1.1 (pasta's --dns-forward address) into every namespace
+// network, so this check finds networks created before that change. Rootful
+// mode has no such problem and does not run the check.
+func checkNetworkDNS(env Env) Check {
+	c := Check{ID: "network-dns", Title: "namespace network DNS"}
+	out, err := env.command("podman", "network", "ls", "--filter", managedByNetworkFilter, "--format", "json")
+	if err != nil {
+		out, err = env.command("podman", "network", "ls", "--filter", managedByNetworkFilter, "--format", "{{.Name}}")
+	}
+	if err != nil {
+		c.Status = StatusInfo
+		c.Detail = "skipped: podman network ls: " + err.Error()
+		return c
+	}
+	names := parsePodmanNetworkNames(out)
+	sort.Strings(names)
+	if len(names) == 0 {
+		c.Status = StatusOK
+		c.Detail = "no q8s namespace networks"
+		c.Gain = "no namespace network forwards external names to the rootless network namespace's own loopback"
+		return c
+	}
+
+	var missing, fix, failed []string
+	for _, name := range names {
+		servers, err := env.networkDNS(name)
+		if err != nil {
+			failed = append(failed, name+": "+err.Error())
+			continue
+		}
+		if len(servers) == 0 {
+			missing = append(missing, name)
+			fix = append(fix, "podman network update --dns-add "+quadlet.RootlessDNSForward+" "+name)
+		}
+	}
+	if len(missing) == 0 {
+		if len(failed) > 0 {
+			c.Status = StatusInfo
+			c.Detail = "skipped: " + strings.Join(failed, "; ")
+			return c
+		}
+		c.Status = StatusOK
+		c.Detail = "DNS server set on: " + strings.Join(names, ", ")
+		c.Gain = "pods on these networks forward external names through pasta to the host resolver"
+		return c
+	}
+
+	c.Status = StatusWarn
+	c.Detail = fmt.Sprintf("%d namespace network(s) have no DNS server: %s", len(missing), strings.Join(missing, ", "))
+	if len(failed) > 0 {
+		c.Detail += "; could not inspect: " + strings.Join(failed, "; ")
+	}
+	c.Loss = "external lookups from pods on these networks time out when the host resolver is a loopback address; Service and pod names still resolve. A q8s restart adds the forwarder automatically."
 	c.Fix = strings.Join(fix, "\n")
 	return c
 }

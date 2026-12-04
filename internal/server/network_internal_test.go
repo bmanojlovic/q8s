@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"q8s/internal/store"
+	"q8s/internal/systemd"
 )
 
 type netTestCall struct {
@@ -320,6 +321,32 @@ func TestOrdinaryPodNeverJoinsOtherNamespaceNetworks(t *testing.T) {
 	}
 	if calls := fake.connectCalls(); len(calls) != 0 {
 		t.Fatalf("ordinary pod got NetworkConnect calls: %v", calls)
+	}
+}
+
+func TestGenerateNamespaceNetworkAddsDNSOnlyInRootlessMode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    systemd.Mode
+		wantDNS bool
+	}{
+		{"rootless", systemd.ModeRootless, true},
+		{"rootful", systemd.ModeRootful, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			srv := &Server{config: Config{QuadletDir: dir, Mode: tc.mode}}
+			srv.generateNamespaceNetwork("demo")
+
+			content, err := os.ReadFile(filepath.Join(dir, "q8s-demo.network"))
+			if err != nil {
+				t.Fatalf("read network quadlet: %v", err)
+			}
+			gotDNS := bytes.Contains(content, []byte("DNS=169.254.1.1"))
+			if gotDNS != tc.wantDNS {
+				t.Fatalf("DNS line present = %v, want %v; content:\n%s", gotDNS, tc.wantDNS, content)
+			}
+		})
 	}
 }
 

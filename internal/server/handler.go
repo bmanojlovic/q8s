@@ -37,6 +37,7 @@ import (
 	"q8s/internal/quadlet"
 	"q8s/internal/store"
 	"q8s/internal/svcnet"
+	"q8s/internal/systemd"
 )
 
 var scheme = runtime.NewScheme()
@@ -6472,7 +6473,11 @@ func (s *Server) generateNamespaceNetwork(ns string) {
 	if s.config.QuadletDir == "" {
 		return
 	}
-	content, err := quadlet.Network(ns)
+	var dns []string
+	if s.config.Mode == systemd.ModeRootless {
+		dns = []string{quadlet.RootlessDNSForward}
+	}
+	content, err := quadlet.NetworkWithDNS(ns, dns)
 	if err != nil {
 		fmt.Printf("network quadlet %s: %v\n", ns, err)
 		return

@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"q8s/internal/cronruns"
 	"q8s/internal/podman"
+	"q8s/internal/quadlet"
 	"q8s/internal/store"
 	"q8s/internal/systemd"
 )
@@ -67,6 +68,133 @@ func TestResolveDirsRootlessXDGDefaults(t *testing.T) {
 	}
 	if d.systemdDir != "/home/bob/.config/systemd/user" {
 		t.Errorf("systemdDir: got %q, want /home/bob/.config/systemd/user", d.systemdDir)
+	}
+}
+
+// --- namespace networks ---
+
+func namespaceNetworkTestStore(t *testing.T, names ...string) *store.Store {
+	t.Helper()
+	st := store.New()
+	for _, name := range names {
+		if _, err := st.CreateNamespace(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
+			t.Fatalf("CreateNamespace %s: %v", name, err)
+		}
+	}
+	return st
+}
+
+func TestEnsureNamespaceNetworksRootlessRewritesStaleAndKeepsCurrent(t *testing.T) {
+	dir := t.TempDir()
+	st := namespaceNetworkTestStore(t, "demo", "current")
+
+	stalePath := filepath.Join(dir, "q8s-demo.network")
+	stale := "[Network]\nNetworkName=q8s-demo\n" + quadlet.ManagedByLabel + "\n"
+	if err := os.WriteFile(stalePath, []byte(stale), 0644); err != nil {
+		t.Fatal(err)
+	}
+	current, err := quadlet.NetworkWithDNS("current", []string{quadlet.RootlessDNSForward})
+	if err != nil {
+		t.Fatalf("NetworkWithDNS: %v", err)
+	}
+	currentPath := filepath.Join(dir, "q8s-current.network")
+	if err := os.WriteFile(currentPath, current, 0644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(currentPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	ensureNamespaceNetworks(dir, nil, st, systemd.ModeRootless)
+
+	got, err := os.ReadFile(stalePath)
+	if err != nil {
+		t.Fatalf("read stale network: %v", err)
+	}
+	want, err := quadlet.NetworkWithDNS("demo", []string{quadlet.RootlessDNSForward})
+	if err != nil {
+		t.Fatalf("NetworkWithDNS: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("rewritten stale network = %q, want %q", got, want)
+	}
+	info, err := os.Stat(currentPath)
+	if err != nil {
+		t.Fatalf("stat current network: %v", err)
+	}
+	if !info.ModTime().Equal(old) {
+		t.Errorf("current network was rewritten (mtime %v, want %v)", info.ModTime(), old)
+	}
+}
+
+func TestEnsureNamespaceNetworksRootfulLeavesExistingFileAlone(t *testing.T) {
+	dir := t.TempDir()
+	st := namespaceNetworkTestStore(t, "demo")
+	stalePath := filepath.Join(dir, "q8s-demo.network")
+	stale := "[Network]\nNetworkName=q8s-demo\n" + quadlet.ManagedByLabel + "\n"
+	if err := os.WriteFile(stalePath, []byte(stale), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ensureNamespaceNetworks(dir, nil, st, systemd.ModeRootful)
+
+	got, err := os.ReadFile(stalePath)
+	if err != nil {
+		t.Fatalf("read network: %v", err)
+	}
+	if string(got) != stale {
+		t.Errorf("rootful rewrote an existing network: %q", got)
+	}
+}
+
+type fakeNamespaceNetworkDNS struct {
+	servers    map[string][]string
+	inspectErr map[string]error
+	addErr     map[string]error
+	added      []string
+}
+
+func (f *fakeNamespaceNetworkDNS) DNSServers(name string) ([]string, error) {
+	if err := f.inspectErr[name]; err != nil {
+		return nil, err
+	}
+	return f.servers[name], nil
+}
+
+func (f *fakeNamespaceNetworkDNS) AddDNSServer(name, server string) error {
+	if err := f.addErr[name]; err != nil {
+		return err
+	}
+	f.added = append(f.added, name+" "+server)
+	return nil
+}
+
+func TestEnsureNamespaceNetworkDNSAddsOnlyMissingForwarder(t *testing.T) {
+	st := namespaceNetworkTestStore(t, "demo", "current", "other", "broken")
+	fake := &fakeNamespaceNetworkDNS{
+		servers: map[string][]string{
+			"q8s-default": {quadlet.RootlessDNSForward},
+			"q8s-demo":    {"192.0.2.53"},
+			"q8s-current": {quadlet.RootlessDNSForward},
+		},
+		inspectErr: map[string]error{"q8s-broken": os.ErrNotExist},
+	}
+
+	ensureNamespaceNetworkDNS(st, fake)
+
+	added := map[string]bool{}
+	for _, call := range fake.added {
+		added[call] = true
+	}
+	want := []string{"q8s-demo " + quadlet.RootlessDNSForward, "q8s-other " + quadlet.RootlessDNSForward}
+	if len(added) != len(want) {
+		t.Fatalf("network update calls = %v, want %v", fake.added, want)
+	}
+	for _, call := range want {
+		if !added[call] {
+			t.Errorf("network update calls = %v, want %v", fake.added, want)
+		}
 	}
 }
 

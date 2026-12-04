@@ -1869,6 +1869,30 @@ func TestNetwork(t *testing.T) {
 
 	assertContains(t, out, "[Network]")
 	assertContains(t, out, "NetworkName=q8s-production")
+	// Rootful keeps the historic rendering byte for byte.
+	want := "[Network]\nNetworkName=q8s-production\n" + quadlet.ManagedByLabel + "\n"
+	if out != want {
+		t.Fatalf("Network output = %q, want %q", out, want)
+	}
+}
+
+func TestNetworkWithDNS(t *testing.T) {
+	b, err := quadlet.NetworkWithDNS("production", []string{quadlet.RootlessDNSForward})
+	if err != nil {
+		t.Fatalf("NetworkWithDNS: %v", err)
+	}
+	out := string(b)
+	assertContains(t, out, "[Network]")
+	assertContains(t, out, "NetworkName=q8s-production")
+	assertContains(t, out, "DNS=169.254.1.1")
+}
+
+func TestNetworkWithDNSRejectsNonIP(t *testing.T) {
+	for _, server := range []string{"", "example.com", "169.254.1.1\nNetworkName=evil", "127.0.0.1:53"} {
+		if _, err := quadlet.NetworkWithDNS("production", []string{server}); err == nil {
+			t.Errorf("NetworkWithDNS accepted DNS server %q", server)
+		}
+	}
 }
 
 // --- ShellJoin ---

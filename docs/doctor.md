@@ -6,8 +6,9 @@ the operator: what does this machine give my workloads, and what does it not?
 The command never writes a file, starts a container, runs `podman run`, or
 changes a setting. The only external commands it runs are `podman version`,
 `podman info`, `podman volume ls` (for the orphaned volumes check),
-`podman network ls` and `podman network inspect` (for the orphaned networks
-and Service CIDR checks), `nft --version`, `/usr/sbin/nft --version` and
+`podman network ls` and `podman network inspect` (for the orphaned networks,
+namespace network DNS and Service CIDR checks), `nft --version`,
+`/usr/sbin/nft --version` and
 (rootless only) `podman unshare --rootless-netns nft --version`, `systemctl`
 (rootful only, for firewalld state), and (rootless only) `loginctl` through
 `install.LingerEnabled`. Everything else is a read of an existing file or
@@ -365,6 +366,24 @@ When the store cannot be read, the check is informational and says
 `skipped: <reason>`. When podman is unavailable, it is also informational
 (`skipped: podman network ls: <reason>`). Otherwise no orphan is ok and at
 least one orphan is a warn.
+
+### `network-dns`
+
+Rootless only. Lists the networks labeled
+`app.kubernetes.io/managed-by=q8s` and inspects each one. A network with no
+`network_dns_servers` entry warns. Without an upstream server aardvark-dns
+uses the host's `/etc/resolv.conf`, and a local resolver there (`127.0.0.1`,
+systemd-resolved `127.0.0.53`, dnsmasq) is the rootless network namespace's
+own loopback. Service and pod names still resolve, but every external lookup
+from a pod times out.
+
+The fix is `podman network update --dns-add 169.254.1.1 q8s-<namespace>` for
+each affected network. That is podman's default pasta `--dns-forward`
+address; `q8s serve` adds it to existing networks on startup, so a q8s restart
+applies it automatically. A network that already has a DNS server is ok. When
+podman cannot list or inspect the networks, the check is informational and
+says `skipped: <reason>`. Rootful mode does not run this check because
+aardvark-dns runs in the host network namespace there.
 
 ## Summary
 

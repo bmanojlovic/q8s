@@ -265,6 +265,42 @@ func NetworkSubnet(name string) (string, error) {
 	return subnet, nil
 }
 
+// NetworkDNSServers returns the DNS servers configured on a podman network
+// (network_dns_servers). aardvark-dns uses them as upstream resolvers.
+func NetworkDNSServers(name string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	// stdout only: podman logs warnings to stderr even when it succeeds, and
+	// those would corrupt the JSON.
+	out, err := exec.CommandContext(ctx, "podman", "network", "inspect", "--format", "json", name).Output()
+	if err != nil {
+		var stderr []byte
+		if ee, ok := err.(*exec.ExitError); ok {
+			stderr = ee.Stderr
+		}
+		return nil, fmt.Errorf("podman network inspect %s: %w: %s", name, err, strings.TrimSpace(string(stderr)))
+	}
+	servers, err := parseNetworkDNSServers(out)
+	if err != nil {
+		return nil, fmt.Errorf("podman network inspect %s: %w", name, err)
+	}
+	return servers, nil
+}
+
+// NetworkDNSAdd appends a DNS server to an existing podman network. The
+// generated network unit runs `podman network create --ignore`, which never
+// changes a network that already exists, so this is how an older namespace
+// network gets the pasta DNS forwarder.
+func NetworkDNSAdd(name, server string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "podman", "network", "update", "--dns-add", server, name).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("podman network update --dns-add %s %s: %w: %s", server, name, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 // ContainerNetworkIPs returns the IPv4 address of every network a container
 // is attached to, keyed by container id and then by network name. Podman's
 // `ps` listing carries only network names, so the addresses come from one
@@ -407,6 +443,7 @@ type networkInspect struct {
 	Subnets []struct {
 		Subnet string `json:"subnet"`
 	} `json:"subnets"`
+	DNSServers []string `json:"network_dns_servers"`
 }
 
 // parseNetworkSubnet extracts the first IPv4 subnet from network inspect
@@ -427,6 +464,24 @@ func parseNetworkSubnet(out []byte) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("network has no IPv4 subnet")
+}
+
+// parseNetworkDNSServers returns every network_dns_servers entry from network
+// inspect output. A network without the key yields an empty list, which is
+// the state q8s wants to repair.
+func parseNetworkDNSServers(out []byte) ([]string, error) {
+	var networks []networkInspect
+	if err := json.Unmarshal(out, &networks); err != nil {
+		return nil, fmt.Errorf("parse network inspect: %w", err)
+	}
+	if len(networks) == 0 {
+		return nil, fmt.Errorf("network inspect returned no network")
+	}
+	var servers []string
+	for _, network := range networks {
+		servers = append(servers, network.DNSServers...)
+	}
+	return servers, nil
 }
 
 // NetworkConnect attaches a container to a network, optionally with a fixed

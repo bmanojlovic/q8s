@@ -683,7 +683,7 @@ func TestCheckOrderAndRootfulSkipsLinger(t *testing.T) {
 
 	rootless := newFake(t, false)
 	got = checkIDs(Run(rootless.env))
-	want = []string{"podman", "kernel", "userns", "idmap", "linger", "cgroups", "network", "service-cidr", "nft", "hostnetwork-proxy", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names"}
+	want = []string{"podman", "kernel", "userns", "idmap", "linger", "cgroups", "network", "service-cidr", "nft", "hostnetwork-proxy", "certificates", "traefik-dir", "disk", "volumes", "networks", "network-dns", "env-files", "hook-binary", "legacy-names"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("rootless check ids = %v, want %v", got, want)
 	}

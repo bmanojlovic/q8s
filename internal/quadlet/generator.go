@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -1650,14 +1651,39 @@ func pvcVolumeDirective(ns string, pvc *corev1.PersistentVolumeClaim, mountPath,
 	}
 }
 
+// RootlessDNSForward is the address pasta forwards DNS to the host resolver
+// on. It is podman's default pasta --dns-forward address. A rootless
+// namespace network uses it as its DNS server because aardvark-dns runs
+// outside podman's rootless-netns mount namespace: a host resolver on
+// 127.0.0.1 or 127.0.0.53 would otherwise be the network namespace's own
+// loopback and every external lookup would time out.
+const RootlessDNSForward = "169.254.1.1"
+
 // Network generates a .network quadlet file content.
 // The Podman network is named "q8s-{name}" to avoid conflicts with reserved names like "default".
 func Network(name string) ([]byte, error) {
+	return NetworkWithDNS(name, nil)
+}
+
+// NetworkWithDNS renders a .network quadlet with the given DNS servers on the
+// generated network. An empty list writes nothing beyond what Network has
+// always written. Every server must be an IP literal: a hostname or a line
+// break would either not reach netavark or open a second quadlet key.
+func NetworkWithDNS(name string, dns []string) ([]byte, error) {
+	for _, server := range dns {
+		if net.ParseIP(server) == nil {
+			return nil, fmt.Errorf("network %s: DNS server %q is not an IP address", name, server)
+		}
+	}
+
 	var b strings.Builder
 
 	b.WriteString("[Network]\n")
 	b.WriteString(fmt.Sprintf("NetworkName=%s\n", names.Host(names.KindNetwork, name, "")))
 	b.WriteString(ManagedByLabel + "\n")
+	for _, server := range dns {
+		b.WriteString(fmt.Sprintf("DNS=%s\n", server))
+	}
 
 	return []byte(b.String()), nil
 }

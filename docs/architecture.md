@@ -235,6 +235,16 @@ A Service with an IPv4 ClusterIP gets two pieces of state outside the store:
   foreign line unchanged, removes old q8s lines, appends the current records
   in sorted order, writes through a temporary file and rename, and sends
   SIGHUP to `aardvark.pid`.
+- Rootless namespace networks are rendered with `DNS=169.254.1.1`, podman's
+  default pasta `--dns-forward` address. aardvark-dns forwards external queries
+  to its network's DNS servers, and pasta sends DNS for that address to the
+  host's resolver. This matters when the host's `/etc/resolv.conf` names a
+  local resolver (`127.0.0.1`, `127.0.0.53`, dnsmasq): that address would be
+  the rootless network namespace's own loopback, so every external lookup from
+  a pod would time out. Rootful networks are unchanged because aardvark-dns
+  runs in the host network namespace there. At startup q8s also updates an
+  existing network whose `network_dns_servers` lacks the address, because
+  `podman network create --ignore` never changes an existing network.
 - The nftables table `inet q8s`, which q8s owns completely. `prerouting`
   (nat, priority `dstnat - 1`) maps destination address, protocol and port to
   a chain per Service port. That chain either sends traffic straight to the

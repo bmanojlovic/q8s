@@ -71,6 +71,27 @@ Rootful mode ignores the value: hostNetwork backends use the node
 `InternalIP` there. See [Services](resources.md#services) and
 [Pod IP addresses](resources.md#pod-ip-addresses).
 
+## Namespace network DNS
+
+Each namespace gets a podman network `q8s-<namespace>`. In rootless mode the
+generated `[Network]` unit sets `DNS=169.254.1.1`, podman's default pasta
+`--dns-forward` address. pasta forwards DNS sent there to the host's resolver,
+so pods can resolve external names even when the host's `/etc/resolv.conf`
+points at a local resolver such as `127.0.0.1`, systemd-resolved
+`127.0.0.53`, or dnsmasq. Without that setting aardvark-dns uses the host
+resolver directly, and a loopback address is the rootless network namespace's
+own loopback, so every external lookup times out while Service and pod names
+still resolve.
+
+Rootful mode leaves the network without a DNS server: aardvark-dns runs in
+the host network namespace there and can use the host resolver directly.
+
+`podman network create --ignore` never changes an existing network, so
+`q8s serve` adds the forwarder to older namespace networks with
+`podman network update --dns-add 169.254.1.1 q8s-<namespace>` on startup. The
+same command fixes one by hand; a q8s restart applies it automatically.
+`q8s doctor` warns when a rootless namespace network has no DNS server.
+
 ## Host devices
 
 `devices` maps a Kubernetes extended resource name to one host device path.
