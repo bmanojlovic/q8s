@@ -10,10 +10,12 @@ import (
 // scheduled because another pod holds one of its host ports.
 const hostPortWaitMessage = "0/1 nodes are available: 1 node(s) didn't have free ports for the requested pod ports."
 
-// podHostPortClaims returns the host ports a pod spec claims: every explicit
-// hostPort, plus one claim per containerPort when the pod is on the host
-// network and that port has no hostPort (hostPort defaults to containerPort
-// there). Init containers are included, as in hostPortClaimsForWorkload.
+// podHostPortClaims returns the host ports a pod spec claims. Off the host
+// network every explicit hostPort is a "hostPort" claim. On the host network
+// every port is a "hostNetwork" claim on its hostPort, or on its
+// containerPort for a spec stored before the hostPort default was applied;
+// such claims count when the pod starts, never when it is written. Init
+// containers are included.
 func podHostPortClaims(spec *corev1.PodSpec) []hostPortClaim {
 	if spec == nil {
 		return nil
@@ -21,24 +23,22 @@ func podHostPortClaims(spec *corev1.PodSpec) []hostPortClaim {
 	var claims []hostPortClaim
 	for _, container := range quadlet.AllContainers(spec) {
 		for _, port := range container.Ports {
-			if port.HostPort != 0 {
-				claims = append(claims, hostPortClaim{
-					Port:  port.HostPort,
-					Addr:  normalizeHostPortAddr(port.HostIP),
-					Proto: normalizeHostPortProto(port.Protocol),
-					Kind:  "hostPort",
-				})
-				continue
-			}
-			if !spec.HostNetwork || port.ContainerPort == 0 {
-				continue
-			}
-			claims = append(claims, hostPortClaim{
-				Port:  port.ContainerPort,
+			claim := hostPortClaim{
+				Port:  port.HostPort,
 				Addr:  normalizeHostPortAddr(port.HostIP),
 				Proto: normalizeHostPortProto(port.Protocol),
-				Kind:  "containerPort",
-			})
+				Kind:  "hostPort",
+			}
+			if spec.HostNetwork {
+				claim.Kind = "hostNetwork"
+				if claim.Port == 0 {
+					claim.Port = port.ContainerPort
+				}
+			}
+			if claim.Port == 0 {
+				continue
+			}
+			claims = append(claims, claim)
 		}
 	}
 	return claims

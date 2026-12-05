@@ -425,9 +425,13 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 		}
 	}
 
-	// Every container's hostPort is a pod-level publish.
-	for _, c := range AllContainers(&pod.Spec) {
-		writePublishPorts(&b, c.Ports)
+	// Every container's hostPort is a pod-level publish. On the host
+	// network the container already listens on the host port itself
+	// (hostPort equals containerPort there), so nothing is published.
+	if !pod.Spec.HostNetwork {
+		for _, c := range AllContainers(&pod.Spec) {
+			writePublishPorts(&b, c.Ports)
+		}
 	}
 
 	// /dev/shm is shared by every container in a pod, so the emptyDir
@@ -625,7 +629,7 @@ func renderContainer(r containerRender) ([]byte, error) {
 
 	// Published ports and network are pod-level in the pod shape; the
 	// standalone shape keeps them on the container as before.
-	if r.standalone {
+	if r.standalone && !pod.Spec.HostNetwork {
 		writePublishPorts(&b, c.Ports)
 	}
 

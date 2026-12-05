@@ -13,10 +13,9 @@ import (
 
 // hostPortClaim is one host listener a workload or Service wants to own.
 // Addr is empty for all addresses. Proto is TCP or UDP. Kind is "socket",
-// "hostPort", "nodePort" or "containerPort", and Owner is the object the
-// claim belongs to. A "containerPort" claim is implicit from a hostNetwork
-// pod's containerPort: it is a host listener at runtime, but never a write-time
-// rejection reason.
+// "hostPort", "nodePort" or "hostNetwork", and Owner is the object the
+// claim belongs to. A "hostNetwork" claim is a port of a hostNetwork pod: it
+// is a host listener at runtime, but never a write-time rejection reason.
 type hostPortClaim struct {
 	Port  int32
 	Addr  string
@@ -161,11 +160,11 @@ func (s *Server) existingHostPortClaims(excludeKind, excludeNamespace, excludeNa
 // direction.
 func hostPortClaimConflict(written, existing []hostPortClaim) (hostPortClaim, hostPortClaim, bool) {
 	for _, candidate := range written {
-		if candidate.Kind == "containerPort" {
+		if candidate.Kind == "hostNetwork" {
 			continue
 		}
 		for _, other := range existing {
-			if other.Kind == "containerPort" {
+			if other.Kind == "hostNetwork" {
 				continue
 			}
 			collides := candidate.Kind == "socket" ||

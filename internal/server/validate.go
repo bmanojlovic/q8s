@@ -773,6 +773,10 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec, values ...podSpecVa
 			validation.fieldPath = "spec"
 		}
 	}
+	defaultHostNetworkHostPorts(spec)
+	if err := validateHostNetworkHostPorts(validation.fieldPath, spec); err != nil {
+		return err
+	}
 	if err := validateContainerRestartPolicies(kind, spec); err != nil {
 		return err
 	}
@@ -1096,6 +1100,47 @@ func (s *Server) objectIdentityMatchesURL(w http.ResponseWriter, obj metav1.Obje
 		return false
 	}
 	return true
+}
+
+// defaultHostNetworkHostPorts applies the Kubernetes default for pods on
+// the host network: a port with no hostPort gets hostPort = containerPort.
+// Every pod spec write passes validatePodSpecShape, which calls this first,
+// so the stored object carries the defaulted value as in Kubernetes.
+func defaultHostNetworkHostPorts(spec *corev1.PodSpec) {
+	if spec == nil || !spec.HostNetwork {
+		return
+	}
+	for _, containers := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for i := range containers {
+			for j := range containers[i].Ports {
+				if containers[i].Ports[j].HostPort == 0 {
+					containers[i].Ports[j].HostPort = containers[i].Ports[j].ContainerPort
+				}
+			}
+		}
+	}
+}
+
+// validateHostNetworkHostPorts refuses a hostNetwork pod whose hostPort
+// differs from its containerPort, with the Kubernetes message.
+func validateHostNetworkHostPorts(fieldPath string, spec *corev1.PodSpec) error {
+	if spec == nil || !spec.HostNetwork {
+		return nil
+	}
+	for _, group := range []struct {
+		field      string
+		containers []corev1.Container
+	}{{"initContainers", spec.InitContainers}, {"containers", spec.Containers}} {
+		for i, c := range group.containers {
+			for j, p := range c.Ports {
+				if p.HostPort != p.ContainerPort {
+					return fmt.Errorf("%s.%s[%d].ports[%d].hostPort: Invalid value: %d: must match `containerPort` when `hostNetwork` is true",
+						fieldPath, group.field, i, j, p.HostPort)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // generateObjectName turns metadata.generateName into a name the way the

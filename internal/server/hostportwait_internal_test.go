@@ -116,10 +116,10 @@ func TestPodHostPortClaims(t *testing.T) {
 		}}},
 	}
 	want := []hostPortClaim{
-		{Port: 9090, Proto: "TCP", Kind: "containerPort"},
-		{Port: 8080, Proto: "TCP", Kind: "containerPort"},
-		{Port: 18081, Addr: "192.0.2.10", Proto: "UDP", Kind: "hostPort"},
-		{Port: 8082, Proto: "UDP", Kind: "containerPort"},
+		{Port: 9090, Proto: "TCP", Kind: "hostNetwork"},
+		{Port: 8080, Proto: "TCP", Kind: "hostNetwork"},
+		{Port: 18081, Addr: "192.0.2.10", Proto: "UDP", Kind: "hostNetwork"},
+		{Port: 8082, Proto: "UDP", Kind: "hostNetwork"},
 	}
 	if got := podHostPortClaims(spec); !reflect.DeepEqual(got, want) {
 		t.Fatalf("podHostPortClaims = %+v, want %+v", got, want)

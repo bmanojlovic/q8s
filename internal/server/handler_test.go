@@ -3547,11 +3547,11 @@ func TestIngressEndpointsFromSelectorPods(t *testing.T) {
 	}
 }
 
-// TestIngressSkipsHostNetworkPodsWithoutHostPort: a hostNetwork pod with no
-// hostPort publishes nothing addressable (its own port is only inside its
-// netns), so it is left out of the server list. Every other non-hostNetwork
-// pod is addressed by DNS instead.
-func TestIngressSkipsHostNetworkPodsWithoutHostPort(t *testing.T) {
+// TestIngressHostNetworkPodWithoutHostPortGetsDefault: a hostNetwork pod's
+// port with no hostPort is defaulted to hostPort = containerPort, as in
+// Kubernetes, so the pod is a backend on the host address. A non-hostNetwork
+// pod is addressed by DNS.
+func TestIngressHostNetworkPodWithoutHostPortGetsDefault(t *testing.T) {
 	ts, traefikDir := ingressTestServer(t)
 
 	postPodWithPort(t, ts.URL, "default", "pub", map[string]string{"app": "web"}, 8080, 20010)
@@ -3595,11 +3595,11 @@ func TestIngressSkipsHostNetworkPodsWithoutHostPort(t *testing.T) {
 	if strings.Contains(cfg, "127.0.0.1:20010") {
 		t.Errorf("hostPort leaked into non-hostNetwork backend:\n%s", cfg)
 	}
-	if strings.Contains(cfg, "http://dark") {
-		t.Errorf("hostNetwork pod without hostPort leaked into config:\n%s", cfg)
+	if !strings.Contains(cfg, `- url: "http://127.0.0.1:8080"`) {
+		t.Errorf("hostNetwork pod missing from config:\n%s", cfg)
 	}
-	if got := strings.Count(cfg, "- url:"); got != 1 {
-		t.Errorf("expected exactly 1 server, got %d:\n%s", got, cfg)
+	if got := strings.Count(cfg, "- url:"); got != 2 {
+		t.Errorf("expected exactly 2 servers, got %d:\n%s", got, cfg)
 	}
 }
 
@@ -5189,7 +5189,7 @@ func TestIngressBackendHonorsHostIPOnlyOnHostNetwork(t *testing.T) {
 		hostPort    int32
 	}{
 		{"own-ip", true, "127.25.0.1", 8080},
-		{"wildcard", true, "0.0.0.0", 20021},
+		{"wildcard", true, "0.0.0.0", 8080},
 		{"podnet", false, "127.25.0.1", 8080},
 	} {
 		body := map[string]interface{}{
@@ -5230,7 +5230,7 @@ func TestIngressBackendHonorsHostIPOnlyOnHostNetwork(t *testing.T) {
 	cfg := readTraefikConfig(t, traefikDir, "default", "mail")
 	for _, want := range []string{
 		`- url: "http://127.25.0.1:8080"`,
-		`- url: "http://127.0.0.1:20021"`,
+		`- url: "http://127.0.0.1:8080"`,
 		`- url: "http://podnet.default:8080"`,
 	} {
 		if !strings.Contains(cfg, want) {

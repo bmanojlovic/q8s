@@ -793,10 +793,13 @@ administrator-only and are unrelated to this feature.
 
 ## Host ports and hostNetwork container ports
 
-A container port with `hostPort` claims that port on the host. A pod with
-`spec.hostNetwork: true` also claims every declared `containerPort` on the
-host, because `hostPort` defaults to `containerPort` there. Declare
-`ports.containerPort` on hostNetwork pods so q8s can see the claim.
+A container port with `hostPort` claims that port on the host. On a pod with
+`spec.hostNetwork: true`, q8s applies the Kubernetes default when the object
+is written: every port without `hostPort` gets `hostPort` equal to its
+`containerPort`, and a `hostPort` that differs from `containerPort` is
+rejected with 422. The stored object shows the defaulted value. Declare
+`ports.containerPort` on hostNetwork pods so q8s can see the claim. A
+hostNetwork pod gets no `PublishPort=`: it already listens on the host.
 
 Host ports are checked when a pod is about to be rendered and started, not
 when it is written. A pod whose port another pod already holds stays Pending
@@ -810,8 +813,9 @@ A finished pod (phase `Succeeded` or `Failed`) releases its ports, as does a
 pod that is itself waiting for a device or a host port. A pod re-rendered
 under its own name never conflicts with itself.
 
-Two pods wanting the same host port are not rejected when written (only a
-collision with a socket-activation port or a NodePort Service is), so a catalog of Deployments may declare the same port with
+Two pods wanting the same host port are not rejected when written. Off the
+host network a collision with a socket-activation port or a NodePort Service
+still is; a hostNetwork pod is checked only when it starts. So a catalog of Deployments may declare the same port with
 `replicas: 0`. Scaling one up and another down in either order starts
 whichever pod finds the port free; the other waits.
 

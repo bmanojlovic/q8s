@@ -6620,6 +6620,10 @@ func (s *Server) serviceNodePortConflict(svc *corev1.Service) (int32, string, bo
 		return 0, "", false
 	}
 	for _, pod := range s.config.Store.AllPods() {
+		if pod.Spec.HostNetwork {
+			// A hostNetwork pod's ports count when it starts, not here.
+			continue
+		}
 		for _, c := range pod.Spec.Containers {
 			for _, cp := range c.Ports {
 				if cp.HostPort == 0 {
@@ -6640,6 +6644,10 @@ func (s *Server) serviceNodePortConflict(svc *corev1.Service) (int32, string, bo
 // nodePort of any NodePort Service. The nodePort binds 0.0.0.0 on the host,
 // so any pod on the host conflicts, regardless of namespace or selector.
 func (s *Server) podNodePortConflict(pod *corev1.Pod) (int32, string, bool) {
+	if pod.Spec.HostNetwork {
+		// A hostNetwork pod's ports count when it starts, not here.
+		return 0, "", false
+	}
 	for _, svc := range s.config.Store.AllServices() {
 		if svc.Spec.Type != corev1.ServiceTypeNodePort {
 			continue

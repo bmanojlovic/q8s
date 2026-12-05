@@ -2471,3 +2471,15 @@ func TestHostNetworkSharesHostUTS(t *testing.T) {
 	plain := simplePod("default", "app", "myimage")
 	assertNotContains(t, mustContainer(t, plain, ""), "--uts=host")
 }
+
+func TestHostNetworkPublishesNoPorts(t *testing.T) {
+	pod := simplePod("default", "llm", "llm:latest")
+	pod.Spec.HostNetwork = true
+	pod.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 8080, HostPort: 8080}}
+	out := mustContainer(t, pod, "")
+	assertContains(t, out, "Network=host\n")
+	assertNotContains(t, out, "PublishPort=")
+
+	pod.Spec.HostNetwork = false
+	assertContains(t, mustContainer(t, pod, ""), "PublishPort=8080:8080/tcp\n")
+}
