@@ -229,13 +229,15 @@ func TestSvcProxyBindEACCESRecordsEventOnce(t *testing.T) {
 	}
 }
 
-// A workload's hostPort listens on all addresses; a proxy listener on the
-// same port would keep that pod from starting, so the port is not proxied.
-func TestSvcProxyDesiredSkipsHostPortClaims(t *testing.T) {
+// A workload's hostPort listens on all addresses, and a hostNetwork pod's
+// containerPort is a host listener too. A proxy listener on either port would
+// keep that pod from starting, so the port is not proxied.
+func TestSvcProxyDesiredSkipsHostPortAndHostNetworkContainerPortClaims(t *testing.T) {
 	st := store.New()
 	if err := st.SetServiceCIDR("172.30.0.0/16"); err != nil {
 		t.Fatal(err)
 	}
+	// hostNetworkServiceTestPod declares containerPort 8080 without a hostPort.
 	if _, err := st.CreatePod(hostNetworkServiceTestPod("host-web", corev1.DNSClusterFirstWithHostNet)); err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +252,8 @@ func TestSvcProxyDesiredSkipsHostPortClaims(t *testing.T) {
 	}
 	if _, err := st.CreateService(svcProxyTestService("default", "app", "172.30.1.20",
 		corev1.ServicePort{Name: "http", Port: 8123, TargetPort: intstr.FromInt(8123), Protocol: corev1.ProtocolTCP},
-		corev1.ServicePort{Name: "alt", Port: 8080, TargetPort: intstr.FromInt(8123), Protocol: corev1.ProtocolTCP},
+		corev1.ServicePort{Name: "alt", Port: 8080, TargetPort: intstr.FromInt(8080), Protocol: corev1.ProtocolTCP},
+		corev1.ServicePort{Name: "other", Port: 9090, TargetPort: intstr.FromInt(8123), Protocol: corev1.ProtocolTCP},
 	)); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +262,10 @@ func TestSvcProxyDesiredSkipsHostPortClaims(t *testing.T) {
 	if _, ok := desired["default/app/8123"]; ok {
 		t.Fatalf("desired set proxies hostPort 8123: %+v", desired)
 	}
-	if _, ok := desired["default/app/8080"]; !ok {
-		t.Fatalf("desired set is missing default/app/8080: %+v", desired)
+	if _, ok := desired["default/app/8080"]; ok {
+		t.Fatalf("desired set proxies the hostNetwork containerPort 8080: %+v", desired)
+	}
+	if _, ok := desired["default/app/9090"]; !ok {
+		t.Fatalf("desired set is missing default/app/9090: %+v", desired)
 	}
 }

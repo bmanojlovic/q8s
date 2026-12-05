@@ -13,7 +13,10 @@ import (
 
 // hostPortClaim is one host listener a workload or Service wants to own.
 // Addr is empty for all addresses. Proto is TCP or UDP. Kind is "socket",
-// "hostPort" or "nodePort", and Owner is the object the claim belongs to.
+// "hostPort", "nodePort" or "containerPort", and Owner is the object the
+// claim belongs to. A "containerPort" claim is implicit from a hostNetwork
+// pod's containerPort: it is a host listener at runtime, but never a write-time
+// rejection reason.
 type hostPortClaim struct {
 	Port  int32
 	Addr  string
@@ -53,7 +56,9 @@ func normalizeHostPortProto(proto corev1.Protocol) string {
 // hostPortClaimsForWorkload builds the claims of a Pod or Deployment pod
 // template. A socket activation entry claims its port with the entry's
 // protocol, TCP for ListenStream and UDP for ListenDatagram; every hostPort
-// uses the port's protocol and host IP.
+// uses the port's protocol and host IP. A hostNetwork pod's containerPort also
+// claims its port, as does a hostNetwork Deployment template's containerPort:
+// a port with replicas 0 still tells the Service proxy not to listen there.
 func hostPortClaimsForWorkload(owner string, spec *corev1.PodSpec, annotations map[string]string) []hostPortClaim {
 	var claims []hostPortClaim
 	entries, err := quadlet.ParseSocketActivation(annotations)
@@ -68,25 +73,9 @@ func hostPortClaimsForWorkload(owner string, spec *corev1.PodSpec, annotations m
 			})
 		}
 	}
-	if spec == nil {
-		return claims
-	}
-	containers := make([]corev1.Container, 0, len(spec.InitContainers)+len(spec.Containers))
-	containers = append(containers, spec.InitContainers...)
-	containers = append(containers, spec.Containers...)
-	for _, container := range containers {
-		for _, port := range container.Ports {
-			if port.HostPort == 0 {
-				continue
-			}
-			claims = append(claims, hostPortClaim{
-				Port:  port.HostPort,
-				Addr:  normalizeHostPortAddr(port.HostIP),
-				Proto: normalizeHostPortProto(port.Protocol),
-				Owner: owner,
-				Kind:  "hostPort",
-			})
-		}
+	for _, claim := range podHostPortClaims(spec) {
+		claim.Owner = owner
+		claims = append(claims, claim)
 	}
 	return claims
 }
@@ -167,9 +156,18 @@ func (s *Server) existingHostPortClaims(excludeKind, excludeNamespace, excludeNa
 // hostPortClaimConflict checks the new claim kinds introduced by this
 // ticket: a socket is exclusive against every other host listener, and a
 // hostPort or nodePort may not take a port another object uses as a socket.
+// An implicit hostNetwork containerPort claim is runtime information for the
+// Service proxy only, so it never produces a write-time conflict in either
+// direction.
 func hostPortClaimConflict(written, existing []hostPortClaim) (hostPortClaim, hostPortClaim, bool) {
 	for _, candidate := range written {
+		if candidate.Kind == "containerPort" {
+			continue
+		}
 		for _, other := range existing {
+			if other.Kind == "containerPort" {
+				continue
+			}
 			collides := candidate.Kind == "socket" ||
 				((candidate.Kind == "hostPort" || candidate.Kind == "nodePort") && other.Kind == "socket")
 			if collides && hostPortClaimsOverlap(candidate, other) {

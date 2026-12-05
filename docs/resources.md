@@ -791,6 +791,30 @@ Device discovery, hot-plug, quantities greater than one and sharing one device
 between pods are not implemented. `privileged` and `hostPath` remain
 administrator-only and are unrelated to this feature.
 
+## Host ports and hostNetwork container ports
+
+A container port with `hostPort` claims that port on the host. A pod with
+`spec.hostNetwork: true` also claims every declared `containerPort` on the
+host, because `hostPort` defaults to `containerPort` there. Declare
+`ports.containerPort` on hostNetwork pods so q8s can see the claim.
+
+Host ports are checked when a pod is about to be rendered and started, not
+when it is written. A pod whose port another pod already holds stays Pending
+with condition `PodScheduled=False`, reason `Unschedulable` and message
+`0/1 nodes are available: 1 node(s) didn't have free ports for the requested pod ports.`
+Nothing is rendered or started for it, and the sync loop starts it as soon as
+the port is free. Sibling replicas of one Deployment follow the same rule, so
+only one replica with a given host port runs.
+
+A finished pod (phase `Succeeded` or `Failed`) releases its ports, as does a
+pod that is itself waiting for a device or a host port. A pod re-rendered
+under its own name never conflicts with itself.
+
+Two pods wanting the same host port are not rejected when written (only a
+collision with a socket-activation port or a NodePort Service is), so a catalog of Deployments may declare the same port with
+`replicas: 0`. Scaling one up and another down in either order starts
+whichever pod finds the port free; the other waits.
+
 ## Pod IP addresses
 
 A pod that is not `hostNetwork` gets one IPv4 address on its namespace

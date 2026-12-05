@@ -161,9 +161,10 @@ func (s *Server) deviceUsedByOtherPod(name corev1.ResourceName, selfNS, selfName
 		if other.Namespace == selfNS && other.Name == selfName {
 			continue
 		}
-		if podWaitingForDevice(other) {
-			// A pod that is itself waiting for a device has not been rendered
-			// and holds nothing, so it must not keep another pod waiting.
+		if podWaitingForDevice(other) || podWaitingForHostPort(other) {
+			// A pod that is itself waiting for a device or a host port has
+			// not been rendered and holds nothing, so it must not keep
+			// another pod waiting.
 			continue
 		}
 		quantity, ok := requestedDeviceQuantities(&other.Spec)[name]
@@ -213,12 +214,13 @@ func (s *Server) firstInsufficientDeviceForPod(pod *corev1.Pod) (corev1.Resource
 	return s.firstInsufficientDevice(&pod.Spec, pod.Namespace, pod.Name)
 }
 
-// markPodWaitingForDevice records the unschedulable condition on the stored
-// pod. The mutation is store-only: nothing is rendered or started.
-func (s *Server) markPodWaitingForDevice(ns, name string, device corev1.ResourceName) {
+// markPodWaiting records a server-owned unschedulable condition with message
+// on the stored pod. The mutation is store-only: nothing is rendered or
+// started. kind only names the wait in log lines.
+func (s *Server) markPodWaiting(kind, ns, name, message string) {
 	pod, err := s.config.Store.GetPod(ns, name)
 	if err != nil {
-		fmt.Printf("device wait: mark pod %s/%s: %v\n", ns, name, err)
+		fmt.Printf("%s: mark pod %s/%s: %v\n", kind, ns, name, err)
 		return
 	}
 	unchangedStatus := pod.Status.Phase == corev1.PodPending && pod.Status.StartTime != nil
@@ -234,7 +236,7 @@ func (s *Server) markPodWaitingForDevice(ns, name string, device corev1.Resource
 		Type:               corev1.PodScheduled,
 		Status:             corev1.ConditionFalse,
 		Reason:             deviceWaitReason,
-		Message:            deviceWaitMessage(device),
+		Message:            message,
 		LastTransitionTime: now,
 	}
 	for i := range pod.Status.Conditions {
@@ -249,21 +251,26 @@ func (s *Server) markPodWaitingForDevice(ns, name string, device corev1.Resource
 		}
 		pod.Status.Conditions[i] = cond
 		if _, err := s.config.Store.UpdatePod(pod); err != nil {
-			fmt.Printf("device wait: mark pod %s/%s: %v\n", ns, name, err)
+			fmt.Printf("%s: mark pod %s/%s: %v\n", kind, ns, name, err)
 		}
 		return
 	}
 	pod.Status.Conditions = append(pod.Status.Conditions, cond)
 	if _, err := s.config.Store.UpdatePod(pod); err != nil {
-		fmt.Printf("device wait: mark pod %s/%s: %v\n", ns, name, err)
+		fmt.Printf("%s: mark pod %s/%s: %v\n", kind, ns, name, err)
 	}
 }
 
-// clearPodWaitingForDevice removes the marker once the pod's unit has been
-// rendered. PodScheduled becomes true so readers see a scheduled pod at once.
-func (s *Server) clearPodWaitingForDevice(ns, name string) {
+func (s *Server) markPodWaitingForDevice(ns, name string, device corev1.ResourceName) {
+	s.markPodWaiting("device wait", ns, name, deviceWaitMessage(device))
+}
+
+// clearPodWaiting removes the marker once the pod's unit has been rendered.
+// PodScheduled becomes true so readers see a scheduled pod at once. matches
+// selects the condition this wait wrote, so one wait never clears another.
+func (s *Server) clearPodWaiting(kind, ns, name string, waiting func(*corev1.Pod) bool, matches func(corev1.PodCondition) bool) {
 	pod, err := s.config.Store.GetPod(ns, name)
-	if err != nil || !podWaitingForDevice(pod) {
+	if err != nil || !waiting(pod) {
 		return
 	}
 	now := metav1.Now()
@@ -272,10 +279,8 @@ func (s *Server) clearPodWaitingForDevice(ns, name string) {
 			continue
 		}
 		if pod.Status.Conditions[i].Status == corev1.ConditionFalse &&
-			pod.Status.Conditions[i].Reason == deviceWaitReason {
-			if _, ok := deviceWaitResourceFromMessage(pod.Status.Conditions[i].Message); !ok {
-				continue
-			}
+			pod.Status.Conditions[i].Reason == deviceWaitReason &&
+			matches(pod.Status.Conditions[i]) {
 			pod.Status.Conditions[i] = corev1.PodCondition{
 				Type:               corev1.PodScheduled,
 				Status:             corev1.ConditionTrue,
@@ -284,8 +289,15 @@ func (s *Server) clearPodWaitingForDevice(ns, name string) {
 		}
 	}
 	if _, err := s.config.Store.UpdatePod(pod); err != nil {
-		fmt.Printf("device wait: clear pod %s/%s: %v\n", ns, name, err)
+		fmt.Printf("%s: clear pod %s/%s: %v\n", kind, ns, name, err)
 	}
+}
+
+func (s *Server) clearPodWaitingForDevice(ns, name string) {
+	s.clearPodWaiting("device wait", ns, name, podWaitingForDevice, func(c corev1.PodCondition) bool {
+		_, ok := deviceWaitResourceFromMessage(c.Message)
+		return ok
+	})
 }
 
 func (s *Server) markJobWaitingForDevice(ns, name string, device corev1.ResourceName) {
@@ -389,8 +401,8 @@ func (s *Server) StartPodsWaitingForDevices() {
 		return pods[i].Name < pods[j].Name
 	})
 	for _, pod := range pods {
-		if podWaitingForDevice(pod) {
-			s.startWaitingPodForDevice(pod.Namespace, pod.Name)
+		if podWaitingForDevice(pod) || podWaitingForHostPort(pod) {
+			s.startWaitingPodForDeviceOrHostPort(pod.Namespace, pod.Name)
 		}
 	}
 
@@ -421,12 +433,15 @@ func (s *Server) StartPodsWaitingForDevices() {
 	}
 }
 
-func (s *Server) startWaitingPodForDevice(ns, name string) {
+func (s *Server) startWaitingPodForDeviceOrHostPort(ns, name string) {
 	unlockNS := s.lockObjectShared("Namespace", "", ns)
 	defer unlockNS()
 	pod, err := s.config.Store.GetPod(ns, name)
 	if err != nil {
 		return
+	}
+	waiting := func(pod *corev1.Pod) bool {
+		return podWaitingForDevice(pod) || podWaitingForHostPort(pod)
 	}
 	if depName, index, ok := quadlet.DeploymentReplica(pod); ok {
 		unlockDep := s.lockObject("Deployment", ns, depName)
@@ -434,7 +449,7 @@ func (s *Server) startWaitingPodForDevice(ns, name string) {
 		unlockPod := s.lockObject("Pod", ns, name)
 		defer unlockPod()
 		pod, err = s.config.Store.GetPod(ns, name)
-		if err != nil || !podWaitingForDevice(pod) {
+		if err != nil || !waiting(pod) {
 			return
 		}
 		dep, err := s.config.Store.GetDeployment(ns, depName)
@@ -446,6 +461,10 @@ func (s *Server) startWaitingPodForDevice(ns, name string) {
 			s.markPodWaitingForDevice(ns, name, device)
 			return
 		}
+		if s.firstHostPortConflict(&dep.Spec.Template.Spec, ns, name) {
+			s.markPodWaitingForHostPort(ns, name)
+			return
+		}
 		if index >= deploymentReplicas(dep) {
 			return
 		}
@@ -455,11 +474,15 @@ func (s *Server) startWaitingPodForDevice(ns, name string) {
 	unlockPod := s.lockObject("Pod", ns, name)
 	defer unlockPod()
 	pod, err = s.config.Store.GetPod(ns, name)
-	if err != nil || !podWaitingForDevice(pod) {
+	if err != nil || !waiting(pod) {
 		return
 	}
 	if device, insuff := s.firstInsufficientDeviceForPod(pod); insuff {
 		s.markPodWaitingForDevice(ns, name, device)
+		return
+	}
+	if s.firstHostPortConflict(&pod.Spec, ns, name) {
+		s.markPodWaitingForHostPort(ns, name)
 		return
 	}
 	s.generatePodQuadlet(pod)

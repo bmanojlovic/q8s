@@ -4770,6 +4770,10 @@ func (s *Server) ReconcileQuadlets() {
 				s.markPodWaitingForDevice(dep.Namespace, instanceName, device)
 				continue
 			}
+			if s.firstHostPortConflict(&dep.Spec.Template.Spec, dep.Namespace, instanceName) && missing(f) {
+				s.markPodWaitingForHostPort(dep.Namespace, instanceName)
+				continue
+			}
 			socketUnits, socketChanged := s.reconcilePodSockets(pod, instanceName)
 			socketUnitsToStart = append(socketUnitsToStart, socketUnits...)
 			if socketChanged {
@@ -4790,6 +4794,7 @@ func (s *Server) ReconcileQuadlets() {
 			s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 			s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
 			s.clearPodWaitingForDevice(dep.Namespace, instanceName)
+			s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
 		}
 	}
 
@@ -4831,6 +4836,10 @@ func (s *Server) ReconcileQuadlets() {
 			s.markPodWaitingForDevice(pod.Namespace, pod.Name, device)
 			continue
 		}
+		if s.firstHostPortConflict(&pod.Spec, pod.Namespace, pod.Name) && missing(f) {
+			s.markPodWaitingForHostPort(pod.Namespace, pod.Name)
+			continue
+		}
 		// A bare pod that already ran to completion (restartPolicy Never or
 		// OnFailure) gets its file back but is not started again: a missing
 		// file (a wiped quadlet dir, or the names migration) must not rerun it.
@@ -4851,6 +4860,7 @@ func (s *Server) ReconcileQuadlets() {
 		s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
 		s.clearPodWaitingForConfigRef(pod.Namespace, pod.Name)
 		s.clearPodWaitingForDevice(pod.Namespace, pod.Name)
+		s.clearPodWaitingForHostPort(pod.Namespace, pod.Name)
 	}
 
 	for _, pvc := range s.config.Store.AllPVCs() {
@@ -5192,6 +5202,10 @@ func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 		s.markPodWaitingForDevice(pod.Namespace, pod.Name, device)
 		return false
 	}
+	if s.firstHostPortConflict(&pod.Spec, pod.Namespace, pod.Name) {
+		s.markPodWaitingForHostPort(pod.Namespace, pod.Name)
+		return false
+	}
 	pod = s.applyNodePorts(pod)
 	resolved, envFile, err := s.resolveEnvFrom(pod)
 	if err != nil {
@@ -5208,6 +5222,7 @@ func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 	s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
 	s.clearPodWaitingForConfigRef(pod.Namespace, pod.Name)
 	s.clearPodWaitingForDevice(pod.Namespace, pod.Name)
+	s.clearPodWaitingForHostPort(pod.Namespace, pod.Name)
 	return true
 }
 
@@ -6272,6 +6287,12 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		s.markPodWaitingForDevice(dep.Namespace, instanceName, device)
 		return false
 	}
+	if s.firstHostPortConflict(&dep.Spec.Template.Spec, dep.Namespace, instanceName) {
+		// The replica is visible to kubectl while it waits for the host port.
+		s.syncInstancePod(pod)
+		s.markPodWaitingForHostPort(dep.Namespace, instanceName)
+		return false
+	}
 	// Store the instance and give it its fixed address before rendering: the
 	// Network= line must carry the address the container will be started
 	// with, not one podman picks after the unit is written.
@@ -6312,12 +6333,14 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 		s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
 		s.clearPodWaitingForDevice(dep.Namespace, instanceName)
+		s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
 		return true
 	}
 	if len(changed) == 0 && !removed && !socketChanged {
 		// An unchanged re-apply restarts nothing.
 		s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 		s.clearPodWaitingForDevice(dep.Namespace, instanceName)
+		s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
 		return true
 	}
 	// Every restart here comes from a pod template change (or from a socket
@@ -6340,6 +6363,7 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 	s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
 	s.clearPodWaitingForDevice(dep.Namespace, instanceName)
+	s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
 	ns, spec := dep.Namespace, pod.Spec.DeepCopy()
 	replace := func() {
 		s.stopInstanceUnits(ns, instanceName, spec)
