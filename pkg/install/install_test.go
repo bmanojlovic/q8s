@@ -399,6 +399,12 @@ func TestServiceUnitPreservesRuntimeDirectory(t *testing.T) {
 			if !strings.Contains(unit, "RuntimeDirectoryPreserve=yes\n") {
 				t.Fatalf("unit has no RuntimeDirectoryPreserve=yes:\n%s", unit)
 			}
+			// Rootful waits for the network, as the kubelet does; a rootless
+			// user manager has no network-online.target.
+			hasNet := strings.Contains(unit, "Wants=network-online.target\nAfter=network-online.target\n")
+			if hasNet != tc.rootful {
+				t.Fatalf("network-online ordering present=%v for rootful=%v:\n%s", hasNet, tc.rootful, unit)
+			}
 		})
 	}
 }

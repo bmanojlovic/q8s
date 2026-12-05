@@ -294,6 +294,13 @@ func (s *Store) DataDir() string {
 	return filepath.Dir(s.dataFile)
 }
 
+// NodeIP returns the InternalIP the store binds pods to.
+func (s *Store) NodeIP() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.nodeIP
+}
+
 // SetNode records the single synthetic node's name and InternalIP. Every
 // stored pod that is already scheduled is bound to it immediately, and every
 // later pod write and read applies the same binding (see bindPodToNodeLocked).

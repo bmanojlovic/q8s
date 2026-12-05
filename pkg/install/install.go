@@ -793,12 +793,20 @@ func renderServiceUnit(cfg InstallConfig, binaryPath string) (string, error) {
 	// directories, so those mounts keep pointing at the deleted ones and the
 	// pods see empty volumes after a restart or upgrade. A reboot clears the
 	// tmpfs anyway and containers start fresh, which is fine.
+	// Rootful, the API server waits for network-online.target as the
+	// kubelet does: the node InternalIP is read at start, and a boot that
+	// starts q8s before the address is up would report 127.0.0.1 until the
+	// next refresh. A rootless user manager has no such target.
+	network := ""
+	if cfg.Rootful {
+		network = "Wants=network-online.target\nAfter=network-online.target\n"
+	}
 	serviceUnit := fmt.Sprintf(`[Unit]
 Description=q8s API Server
 Requires=q8s.socket
 After=q8s.socket q8s-hook.socket
 Wants=q8s-hook.socket
-
+%s
 [Service]
 Sockets=q8s.socket q8s-hook.socket
 Type=notify
@@ -807,7 +815,7 @@ NotifyAccess=main
 Restart=on-failure
 RuntimeDirectory=q8s
 RuntimeDirectoryPreserve=yes
-`, binaryPath)
+`, network, binaryPath)
 
 	if !cfg.Rootful {
 		// Prefer the live address (already has unix:path= scheme); fall back to constructing it.

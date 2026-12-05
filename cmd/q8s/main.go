@@ -808,7 +808,10 @@ func cmdServe() {
 	if mgr != nil {
 		syncCtx, stopSync := context.WithCancel(context.Background())
 		defer stopSync()
-		go syncLoop(syncCtx, st, mgr, journal.RunsForJob, mode, d.quadletDir, srv.RegenerateIngressConfigs, srv.StartPodsWaitingForClaims, srv.FinishTerminatingPVCs, srv.SyncServiceNetwork, srv.CollectGarbage)
+		go syncLoop(syncCtx, st, mgr, journal.RunsForJob, mode, d.quadletDir, srv.RegenerateIngressConfigs, func() {
+			srv.RefreshNodeIP()
+			srv.StartPodsWaitingForClaims()
+		}, srv.FinishTerminatingPVCs, srv.SyncServiceNetwork, srv.CollectGarbage)
 	}
 
 	daemon.SdNotify(false, daemon.SdNotifyReady)

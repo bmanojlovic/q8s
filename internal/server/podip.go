@@ -145,6 +145,26 @@ func (s *Server) ensurePodIPWithin(ns, name string, wait time.Duration) (*corev1
 	return updated, true
 }
 
+// RefreshNodeIP re-reads the node InternalIP and, when it changed since the
+// last pass, rebinds every pod's status.hostIP and the podIP of every
+// hostNetwork pod. q8s-api can start before the host's address is up (socket
+// activation at boot), when the fallback is 127.0.0.1, and a DHCP address can
+// change while it runs. The sync loop calls it on its existing pass; an
+// unchanged address costs one interface lookup.
+func (s *Server) RefreshNodeIP() {
+	ip := getInternalIP()
+	if ip == "" || ip == s.config.Store.NodeIP() {
+		return
+	}
+	fmt.Printf("node: InternalIP is now %s\n", ip)
+	s.config.Store.SetNode(nodeName(), ip)
+	for _, pod := range s.config.Store.AllPods() {
+		if pod.Spec.HostNetwork && podIPFromStatus(pod) != "" {
+			s.setHostNetworkPodIP(pod)
+		}
+	}
+}
+
 // setHostNetworkPodIP reports the node's InternalIP as the pod address, which
 // is what Kubernetes does for a hostNetwork pod. It is not a Service backend
 // address: the pod is not attached to a namespace network.
