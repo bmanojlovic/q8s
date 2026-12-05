@@ -47,6 +47,7 @@ func main() {
 		os.Exit(1)
 	}
 
+	server.BuildVersion = version
 	name := os.Args[1]
 	switch name {
 	case "-h", "--help", "help":

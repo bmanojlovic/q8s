@@ -405,12 +405,65 @@ func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
+// BuildVersion is the q8s release this binary was built from, as set by
+// `-X main.version` (git describe: v0.18.3, v0.18.3-6-g2317581, with an
+// optional -dirty suffix) and handed over by main. "dev" means an untagged
+// local build.
+var BuildVersion = "dev"
+
+// q8sBuildMetadata turns BuildVersion and the VCS revision the Go toolchain
+// embeds into the semver build metadata appended to the Kubernetes version:
+// q8s.0.18.3 for a release, q8s.0.18.3-dev.2317581 for a build after a tag,
+// q8s.dev.2317581 for an untagged build. A dirty tree adds .dirty.
+func q8sBuildMetadata(buildVersion, revision string, modified bool) string {
+	short := revision
+	if len(short) > 7 {
+		short = short[:7]
+	}
+	v := strings.TrimPrefix(buildVersion, "v")
+	dirty := strings.HasSuffix(v, "-dirty")
+	v = strings.TrimSuffix(v, "-dirty")
+	meta := "q8s." + v
+	if parts := strings.Split(v, "-"); len(parts) >= 3 && strings.HasPrefix(parts[len(parts)-1], "g") {
+		// git describe after a tag: <tag>-<commits>-g<sha>
+		tag := strings.Join(parts[:len(parts)-2], "-")
+		meta = "q8s." + tag + "-dev." + strings.TrimPrefix(parts[len(parts)-1], "g")
+	} else if v == "" || v == "dev" {
+		meta = "q8s.dev"
+		if short != "" {
+			meta += "." + short
+		}
+	}
+	if dirty || (modified && !strings.HasSuffix(meta, ".dirty")) {
+		meta += ".dirty"
+	}
+	// Semver build metadata allows only [0-9A-Za-z-.].
+	clean := strings.Map(func(r rune) rune {
+		if r == '.' || r == '-' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			return r
+		}
+		return '-'
+	}, meta)
+	return clean
+}
+
 // getVersionInfo builds version.Info from the k8s.io/apimachinery module
 // version embedded in the binary by the Go toolchain. The module uses scheme
 // v0.{minor}.{patch} which maps to Kubernetes v1.{minor}.{patch}.
 func getVersionInfo() version.Info {
-	major, minor, gitVersion := "1", "36", "v1.36.0+q8s"
+	major, minor, kube := "1", "36", "v1.36.0"
+	revision, buildDate, modified := "", "", false
 	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range bi.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				revision = setting.Value
+			case "vcs.time":
+				buildDate = setting.Value
+			case "vcs.modified":
+				modified = setting.Value == "true"
+			}
+		}
 		for _, dep := range bi.Deps {
 			if dep.Path == "k8s.io/apimachinery" {
 				// dep.Version is e.g. "v0.36.2"
@@ -419,19 +472,29 @@ func getVersionInfo() version.Info {
 				if len(parts) == 2 {
 					major = "1"
 					minor = parts[0]
-					gitVersion = "v1." + v + "+q8s"
+					kube = "v1." + v
 				}
 				break
 			}
 		}
 	}
+	commit, treeState := revision, "clean"
+	if commit == "" {
+		commit = "unknown"
+	}
+	if modified {
+		treeState = "dirty"
+	}
+	if buildDate == "" {
+		buildDate = "1970-01-01T00:00:00Z"
+	}
 	return version.Info{
 		Major:        major,
 		Minor:        minor,
-		GitVersion:   gitVersion,
-		GitCommit:    "q8s",
-		GitTreeState: "clean",
-		BuildDate:    time.Now().UTC().Format("2006-01-02T15:04:05Z"),
+		GitVersion:   kube + "+" + q8sBuildMetadata(BuildVersion, revision, modified),
+		GitCommit:    commit,
+		GitTreeState: treeState,
+		BuildDate:    buildDate,
 		GoVersion:    runtime.Version(),
 		Compiler:     runtime.Compiler,
 		Platform:     runtime.GOOS + "/" + runtime.GOARCH,
