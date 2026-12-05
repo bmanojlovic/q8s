@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"q8s/internal/quadlet"
 )
@@ -1068,7 +1069,8 @@ func validatePodAnnotations(kind string, spec *corev1.PodSpec, labels, annotatio
 
 // objectIdentityMatchesURL makes the object from a request body name the same
 // object as the URL: an empty namespace (and an empty name on a named URL) is
-// filled in from the URL. A differing namespace or name is refused with the
+// filled in from the URL. On a create (no name in the URL) an empty name
+// with metadata.generateName set gets a generated name. A differing namespace or name is refused with the
 // Kubernetes messages, and the Status has already been written. Every
 // namespaced create, update, patch and apply path uses this helper so
 // authorization always sees the namespace the object will be stored in.
@@ -1081,6 +1083,9 @@ func (s *Server) objectIdentityMatchesURL(w http.ResponseWriter, obj metav1.Obje
 		return false
 	}
 	if urlName == "" {
+		if obj.GetName() == "" && obj.GetGenerateName() != "" {
+			obj.SetName(generateObjectName(obj.GetGenerateName()))
+		}
 		return true
 	}
 	if obj.GetName() == "" {
@@ -1091,6 +1096,17 @@ func (s *Server) objectIdentityMatchesURL(w http.ResponseWriter, obj metav1.Obje
 		return false
 	}
 	return true
+}
+
+// generateObjectName turns metadata.generateName into a name the way the
+// Kubernetes API server does: the prefix, cut to 58 characters, plus five
+// random characters. The result still goes through validateName.
+func generateObjectName(prefix string) string {
+	const maxPrefix = 63 - 5
+	if len(prefix) > maxPrefix {
+		prefix = prefix[:maxPrefix]
+	}
+	return prefix + utilrand.String(5)
 }
 
 // validatePatchedIdentity checks that a PATCH did not alter the object's
