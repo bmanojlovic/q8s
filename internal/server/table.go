@@ -86,6 +86,7 @@ var podColumns = []columnDef{
 	{Name: "Status", Type: "string", Description: "Pod phase", Priority: 0},
 	{Name: "Restarts", Type: "string", Description: "Restart count", Priority: 0},
 	{Name: "Age", Type: "string", Description: "Time since creation", Priority: 0},
+	{Name: "IP", Type: "string", Description: "Pod IP address", Priority: 1},
 	{Name: "Node", Type: "string", Description: "Node name", Priority: 1},
 }
 
@@ -128,12 +129,22 @@ func podsToTable(pods []*corev1.Pod, rv string) *table {
 				podStatus(p),
 				restartsCell,
 				age(p.CreationTimestamp.Time),
+				podIPCell(p),
 				p.Spec.NodeName,
 			},
 			Object: partialMeta{Kind: "Pod", APIVersion: "v1", Metadata: p.ObjectMeta},
 		})
 	}
 	return t
+}
+
+// podIPCell is the IP column kubectl shows with -o wide: the pod IP, or
+// <none> before one is known.
+func podIPCell(p *corev1.Pod) string {
+	if p.Status.PodIP == "" {
+		return "<none>"
+	}
+	return p.Status.PodIP
 }
 
 func podStatus(p *corev1.Pod) string {

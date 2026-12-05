@@ -164,4 +164,11 @@ func TestPodTableNodeColumn(t *testing.T) {
 	if got := tbl.Rows[0].Cells[len(tbl.Rows[0].Cells)-1]; got != "node-1" {
 		t.Fatalf("NODE cell = %v, want node-1", got)
 	}
+	ip := tbl.ColumnDefinitions[len(tbl.ColumnDefinitions)-2]
+	if ip.Name != "IP" || ip.Priority != 1 {
+		t.Fatalf("pod column before Node = %+v, want IP with priority 1", ip)
+	}
+	if got := tbl.Rows[0].Cells[len(tbl.Rows[0].Cells)-2]; got != "<none>" {
+		t.Fatalf("IP cell without a pod IP = %v, want <none>", got)
+	}
 }
