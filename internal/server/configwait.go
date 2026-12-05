@@ -238,6 +238,7 @@ func (s *Server) markPodWaitingForConfigRef(ns, name, reason, message string) {
 		LastTransitionTime: metav1.Now(),
 	}
 	replaced := false
+	condChanged := true
 	for i := range pod.Status.Conditions {
 		if pod.Status.Conditions[i].Type != configWaitConditionType {
 			continue
@@ -246,6 +247,7 @@ func (s *Server) markPodWaitingForConfigRef(ns, name, reason, message string) {
 			pod.Status.Conditions[i].Reason == cond.Reason &&
 			pod.Status.Conditions[i].Message == cond.Message {
 			cond.LastTransitionTime = pod.Status.Conditions[i].LastTransitionTime
+			condChanged = false
 		}
 		pod.Status.Conditions[i] = cond
 		replaced = true
@@ -277,6 +279,11 @@ func (s *Server) markPodWaitingForConfigRef(ns, name, reason, message string) {
 	}
 	if _, err := s.config.Store.UpdatePod(pod); err != nil {
 		fmt.Printf("config wait: mark pod %s/%s: %v\n", ns, name, err)
+		return
+	}
+	if condChanged {
+		// The kubelet's event for a container it cannot build.
+		s.config.Store.RecordEvent("Pod", ns, name, pod.UID, corev1.EventTypeWarning, "Failed", "Error: "+message)
 	}
 }
 

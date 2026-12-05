@@ -132,16 +132,25 @@ func (s *Server) markPodWaitingForClaim(ns, name, claim, message string) {
 			unchangedStatus {
 			return
 		}
+		changed := pod.Status.Conditions[i].Status != cond.Status ||
+			pod.Status.Conditions[i].Reason != cond.Reason ||
+			pod.Status.Conditions[i].Message != cond.Message
 		pod.Status.Conditions[i] = cond
 		if _, err := s.config.Store.UpdatePod(pod); err != nil {
 			fmt.Printf("pvc wait: mark pod %s/%s: %v\n", ns, name, err)
+			return
+		}
+		if changed {
+			s.recordFailedScheduling(pod, message)
 		}
 		return
 	}
 	pod.Status.Conditions = append(pod.Status.Conditions, cond)
 	if _, err := s.config.Store.UpdatePod(pod); err != nil {
 		fmt.Printf("pvc wait: mark pod %s/%s: %v\n", ns, name, err)
+		return
 	}
+	s.recordFailedScheduling(pod, message)
 }
 
 // clearPodWaitingForClaim removes the waiting marker once the pod's unit has

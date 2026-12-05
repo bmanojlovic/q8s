@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net/http"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -112,4 +113,18 @@ func nodeSelectorHasValue(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// warnNodeSelectorNotEnforced adds a Kubernetes API warning (kubectl prints it
+// as "Warning: ...") when a Pod or Deployment asks for node labels the node
+// does not have. q8s starts such a pod anyway: only DaemonSets follow the
+// node labels. The check runs once per API write, never in a loop.
+func (s *Server) warnNodeSelectorNotEnforced(w http.ResponseWriter, spec *corev1.PodSpec) {
+	if spec == nil || (len(spec.NodeSelector) == 0 && (spec.Affinity == nil || spec.Affinity.NodeAffinity == nil)) {
+		return
+	}
+	if nodeSelectorMatches(spec, s.nodeLabels()) {
+		return
+	}
+	w.Header().Add("Warning", `299 - "spec.nodeSelector/nodeAffinity does not match the node labels; q8s starts the pod anyway (only DaemonSets follow node labels)"`)
 }

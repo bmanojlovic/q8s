@@ -1059,6 +1059,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		if !s.objectIdentityMatchesURL(w, &pod, ns, "") {
 			return
 		}
+		s.warnNodeSelectorNotEnforced(w, &pod.Spec)
 		// k8s defaulting: an unset restartPolicy is Always. Without this,
 		// empty reached the quadlet generator, whose defensive Never
 		// handling would strand the pod after a clean exit 0.
@@ -1211,6 +1212,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
 			return
 		}
+		s.warnNodeSelectorNotEnforced(w, &patched.Spec)
 		if err := validateName("namespace", patched.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -2739,10 +2741,60 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, ns string)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	respondList(w, r, s, func() []*corev1.Event { return s.config.Store.Events(ns) }, eventsToTable,
+	involved := eventInvolvedObjectFilter(r.URL.Query().Get("fieldSelector"))
+	respondList(w, r, s, func() []*corev1.Event {
+		events := s.config.Store.Events(ns)
+		if len(involved) == 0 {
+			return events
+		}
+		out := events[:0]
+		for _, ev := range events {
+			if eventMatchesInvolved(ev, involved) {
+				out = append(out, ev)
+			}
+		}
+		return out
+	}, eventsToTable,
 		func(items []corev1.Event) *corev1.EventList {
 			return &corev1.EventList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "EventList"}, Items: items}
 		})
+}
+
+// eventInvolvedObjectFilter keeps the involvedObject.name, .namespace and
+// .kind terms of an events fieldSelector; kubectl describe selects an
+// object's events with them. involvedObject.uid is ignored: q8s records some
+// events before the object's UID is known, and name plus kind is unique.
+func eventInvolvedObjectFilter(sel string) map[string]string {
+	terms := map[string]string{}
+	for _, term := range strings.Split(sel, ",") {
+		field, value, ok := strings.Cut(term, "==")
+		if !ok {
+			if field, value, ok = strings.Cut(term, "="); !ok || strings.HasSuffix(field, "!") {
+				continue
+			}
+		}
+		switch field = strings.TrimSpace(field); field {
+		case "involvedObject.name", "involvedObject.namespace", "involvedObject.kind":
+			terms[field] = strings.TrimSpace(value)
+		}
+	}
+	return terms
+}
+
+func eventMatchesInvolved(ev *corev1.Event, terms map[string]string) bool {
+	for field, value := range terms {
+		got := ev.InvolvedObject.Name
+		switch field {
+		case "involvedObject.namespace":
+			got = ev.InvolvedObject.Namespace
+		case "involvedObject.kind":
+			got = ev.InvolvedObject.Kind
+		}
+		if got != value {
+			return false
+		}
+	}
+	return true
 }
 
 // --- apps/v1 ---
@@ -2907,6 +2959,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		if !s.objectIdentityMatchesURL(w, &dep, ns, "") {
 			return
 		}
+		s.warnNodeSelectorNotEnforced(w, &dep.Spec.Template.Spec)
 		if err := validateName("namespace", dep.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -2970,6 +3023,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		if !s.objectIdentityMatchesURL(w, &dep, ns, name) {
 			return
 		}
+		s.warnNodeSelectorNotEnforced(w, &dep.Spec.Template.Spec)
 		if err := validateName("namespace", dep.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -3063,6 +3117,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
 			return
 		}
+		s.warnNodeSelectorNotEnforced(w, &patched.Spec.Template.Spec)
 		if err := validateName("namespace", patched.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return

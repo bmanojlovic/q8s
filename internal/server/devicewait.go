@@ -249,16 +249,34 @@ func (s *Server) markPodWaiting(kind, ns, name, message string) {
 			unchangedStatus {
 			return
 		}
+		changed := pod.Status.Conditions[i].Status != cond.Status ||
+			pod.Status.Conditions[i].Reason != cond.Reason ||
+			pod.Status.Conditions[i].Message != cond.Message
 		pod.Status.Conditions[i] = cond
 		if _, err := s.config.Store.UpdatePod(pod); err != nil {
 			fmt.Printf("%s: mark pod %s/%s: %v\n", kind, ns, name, err)
+			return
+		}
+		if changed {
+			s.recordFailedScheduling(pod, message)
 		}
 		return
 	}
 	pod.Status.Conditions = append(pod.Status.Conditions, cond)
 	if _, err := s.config.Store.UpdatePod(pod); err != nil {
 		fmt.Printf("%s: mark pod %s/%s: %v\n", kind, ns, name, err)
+		return
 	}
+	s.recordFailedScheduling(pod, message)
+}
+
+// recordFailedScheduling records the Warning event the Kubernetes scheduler
+// writes for a pod it cannot place, so kubectl describe shows why the pod is
+// Pending. Callers record it only when the waiting condition changes, never
+// on a pass that leaves the condition as it was.
+func (s *Server) recordFailedScheduling(pod *corev1.Pod, message string) {
+	s.config.Store.RecordEvent("Pod", pod.Namespace, pod.Name, pod.UID,
+		corev1.EventTypeWarning, "FailedScheduling", message)
 }
 
 func (s *Server) markPodWaitingForDevice(ns, name string, device corev1.ResourceName) {
