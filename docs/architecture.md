@@ -454,8 +454,8 @@ user's subordinate uid range.
 ## Directory layout
 
 ```
-~/.local/share/q8s/                  # dataDir (rootless)
-  config.json                        # persistent install config (name, port, serverURL, SANs)
+~/.local/share/q8s/                  # dataDir (rootless; rootful: /etc/q8s/)
+  config.json                        # persistent install config (name, port, serverURL, SANs, serviceCIDR, devices)
   store.json                         # persisted resource state
   store.json.corrupt-<time>          # kept after a recovery from a snapshot
   snapshots/store.<rv>.json.gz       # newest 20 snapshots

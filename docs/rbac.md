@@ -5,6 +5,19 @@ Role, RoleBinding, ClusterRole and ClusterRoleBinding objects. The default
 kubeconfig from `q8s install` is an administrator kubeconfig; additional
 identities are issued with `q8s kubeconfig --user`.
 
+The model in one paragraph: q8s is a single-node cluster where the
+administrator does most of the work, like k3s on one machine. An
+administrator is trusted like root on the host (or the owner of the account,
+rootless), and anything that reaches the host (privileged containers, host
+namespaces, capabilities beyond the baseline set, hostPath, ...) is the
+administrator's decision. RBAC is there so that every other user and every
+ServiceAccount can do exactly what an administrator granted and no more: a
+job does its one function with the rights it was given, and it cannot
+escalate, neither through host access nor by running a workload, exec or
+debug session as a stronger ServiceAccount. RBAC does not try to contain a
+workload that already has host access; once a pod is privileged it can do
+what root can, in q8s as in Kubernetes.
+
 ## Identity
 
 The verified client certificate carries the identity:
@@ -132,8 +145,8 @@ Service to another type is allowed for an ordinary user, and reading, listing
 and deleting ExternalName Services stay governed by RBAC.
 A pod of an ordinary user may still mount a hostpath PersistentVolumeClaim
 that an administrator created in its namespace; creating the claim is the
-administrator's decision to hand that directory to the namespace. The GPU device
-(`nvidia.com/gpu`) and the read-only ServiceAccount workload mounts are not
+administrator's decision to hand that directory to the namespace. The GPU devices
+(`nvidia.com/gpu`, `amd.com/gpu`) and the read-only ServiceAccount workload mounts are not
 host access and stay available to ordinary users. The same check applies to
 server-side apply and to dry-run requests; it runs on the resulting object, so
 a patch that only changes an image still fails while the pod template keeps
@@ -539,6 +552,12 @@ must exist; otherwise the request is 401. Deleting the pod, Job, CronJob or
 ServiceAccount, or changing `serviceAccountName`, therefore revokes the
 certificate at once, without waiting for its one-hour expiry.
 
+On an SELinux host the listening socket is created with type `spc_t`, so a
+confined container (`container_t`) can connect without a policy change. If the
+label cannot be set, q8s logs a warning and the pod gets a permission error
+when it asks for a credential. Set `Q8S_WORKLOAD_SOCKET` to point
+`q8s credential` at another socket path.
+
 ### No escalation through a ServiceAccount
 
 A non-administrator cannot use a workload to obtain a stronger identity. A
@@ -557,7 +576,12 @@ RoleBindings in its namespace and from every ClusterRoleBinding, including
 bindings to `system:serviceaccounts`, `system:serviceaccounts:<namespace>` and
 `system:authenticated`; aggregation is resolved; and each of its verbs, API
 groups, resources (including subresources and `*`), resourceNames and
-nonResourceURLs must be allowed by the requester's rules. The host network
+nonResourceURLs must be allowed by the requester's rules. A rule the
+ServiceAccount holds through a RoleBinding is covered by any rule of the
+requester in that namespace or cluster-wide; a rule it holds through a
+ClusterRoleBinding (cluster-wide) is covered only by the requester's
+cluster-wide rules, so `list secrets` in one namespace does not cover
+`list secrets` everywhere. The host network
 permission `use hostnetworks.q8s.io` is covered like any other rule. A denied
 request is 403 Forbidden and names the missing permissions, for example:
 
@@ -568,8 +592,22 @@ pods "demo" is forbidden: user "system:serviceaccount:demo:weak" cannot run a wo
 Only new writes and new exec, attach and debug requests are checked; existing
 objects are not re-examined.
 
-On an SELinux host the listening socket is created with type `spc_t`, so a
-confined container (`container_t`) can connect without a policy change. If the
-label cannot be set, q8s logs a warning and the pod gets a permission error
-when it asks for a credential. Set `Q8S_WORKLOAD_SOCKET` to point
-`q8s credential` at another socket path.
+## Operators that need host access
+
+An operator that creates workloads with host access (hostNetwork plus
+capabilities, devices, ...) runs as a ServiceAccount, and host access beyond
+the host network permission is administrator-only. Make the operator an
+administrator on purpose, as is usual for such operators on k3s:
+
+```sh
+kubectl create clusterrolebinding demo-operator-admin \
+  --clusterrole=cluster-admin --serviceaccount=demo:demo-operator
+```
+
+Its workloads may then use any host access and run as any ServiceAccount.
+Host devices the workloads request (for example `/dev/net/tun`) are listed by
+the administrator in `config.json` `devices` on the node (see
+[Host devices](configuration.md#host-devices)); they are not an API object,
+so nobody can add one through the API. An operator that only needs
+`hostNetwork` can get the [host network permission](#the-host-network-permission)
+instead.
