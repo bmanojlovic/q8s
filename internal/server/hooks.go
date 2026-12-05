@@ -484,6 +484,10 @@ func (s *Server) hookActions(phase string) []hookAction {
 			name:     "named-volume-subpaths",
 			required: true,
 			run:      s.ensureNamedVolumeSubPathDirs,
+		}, {
+			name:     "hostpath-create",
+			required: true,
+			run:      ensureHostPathVolumes,
 		}}
 	case hookPhasePost:
 		return []hookAction{{
@@ -729,6 +733,52 @@ func shortHookReason(reason string) string {
 		return "hook failed"
 	}
 	return reason
+}
+
+// ensureHostPathVolumes creates what a hostPath volume of type
+// DirectoryOrCreate or FileOrCreate asks for, as the kubelet does before a
+// container starts: an empty directory (0755) or an empty file (0644, its
+// parent directory created too) when nothing exists at the path. Only volumes
+// the unit's container mounts are handled. It runs on every start, so a path
+// on a tmpfs such as /run is recreated after a reboot.
+func ensureHostPathVolumes(_ context.Context, target hookTarget) error {
+	if target.Pod == nil {
+		return nil
+	}
+	mounted := map[string]bool{}
+	for _, c := range quadlet.AllContainers(target.spec()) {
+		if c.Name != target.Container {
+			continue
+		}
+		for _, m := range c.VolumeMounts {
+			mounted[m.Name] = true
+		}
+	}
+	for _, vol := range target.spec().Volumes {
+		if vol.HostPath == nil || vol.HostPath.Type == nil || !mounted[vol.Name] {
+			continue
+		}
+		path := vol.HostPath.Path
+		switch *vol.HostPath.Type {
+		case corev1.HostPathDirectoryOrCreate:
+			if err := os.MkdirAll(path, 0o755); err != nil {
+				return fmt.Errorf("hostPath %s: %v", path, err)
+			}
+		case corev1.HostPathFileOrCreate:
+			if _, err := os.Stat(path); err == nil {
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				return fmt.Errorf("hostPath %s: %v", path, err)
+			}
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
+			if err != nil {
+				return fmt.Errorf("hostPath %s: %v", path, err)
+			}
+			_ = f.Close()
+		}
+	}
+	return nil
 }
 
 // ensureNamedVolumeSubPathDirs creates the subPath directories of every
