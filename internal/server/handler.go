@@ -4701,6 +4701,14 @@ func (s *Server) ReconcileQuadlets() {
 	// actually changed is restarted below if it is running, so the upgrade
 	// reaches it; a stopped or finished one only gets the new file.
 	var restartIfActive []string
+	// startIfUnknown pairs the unit whose load state tells whether systemd
+	// ever generated a service from the pod's files (the -pod.service of a
+	// pod-shaped workload, else its one service) with the units to start.
+	type unknownCheck struct {
+		probe string
+		units []string
+	}
+	var startIfUnknown []unknownCheck
 	writePod := func(ns, name string, files map[string][]byte, spec *corev1.PodSpec, wasMissing bool) {
 		changed := false
 		for filename, content := range files {
@@ -4717,7 +4725,13 @@ func (s *Server) ReconcileQuadlets() {
 			changed = true
 		}
 		if changed && !wasMissing {
-			restartIfActive = append(restartIfActive, podUnitNames(ns, name, spec)...)
+			units := podUnitNames(ns, name, spec)
+			restartIfActive = append(restartIfActive, units...)
+			probe := names.Host(names.KindPodService, ns, name)
+			if quadlet.IsPodShape(spec) {
+				probe = names.Host(names.KindPodUnit, ns, name)
+			}
+			startIfUnknown = append(startIfUnknown, unknownCheck{probe: probe, units: units})
 		}
 	}
 
@@ -4993,6 +5007,19 @@ func (s *Server) ReconcileQuadlets() {
 
 	if !s.hasSystemd() {
 		return
+	}
+	// A re-rendered unit that systemd does not know is started after the
+	// reload, not left alone like a stopped one: its file existed but no
+	// service was ever generated from it (a quadlet generator that refused
+	// the old render, for example), so the pod never ran. Asked before the
+	// reload, because afterwards the unit is loaded and looks merely stopped.
+	if mgr := s.config.Manager; mgr != nil && needReload {
+		for _, check := range startIfUnknown {
+			if state, err := mgr.UnitState(check.probe); err == nil && (state == nil || state.Load == "not-found") {
+				fmt.Printf("reconcile: starting %s (no service was generated from its old files)\n", strings.Join(check.units, " "))
+				startUnits = append(startUnits, check.units...)
+			}
+		}
 	}
 	if needReload {
 		if err := s.daemonReload(); err != nil {

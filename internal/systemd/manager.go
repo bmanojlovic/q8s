@@ -18,6 +18,9 @@ import (
 
 // UnitState holds the relevant systemd unit state for a container.
 type UnitState struct {
+	// Load is LoadState: "loaded", or "not-found" when no generator or unit
+	// file produced the unit (a quadlet file the generator refused, too).
+	Load      string
 	Active    string // "active", "inactive", "failed", "activating", "deactivating"
 	Sub       string // "running", "dead", "start", "stop", ...
 	Result    string // "success", "exit-code", "signal", "" (empty when active)
@@ -36,7 +39,7 @@ type UnitState struct {
 // (never loaded).
 func (m *Manager) UnitState(name string) (*UnitState, error) {
 	// systemctl show is the most reliable path across loaded/unloaded units.
-	args := []string{"show", name, "--timestamp=unix", "--property=ActiveState,SubState,Result,NRestarts,ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp", "--no-pager"}
+	args := []string{"show", name, "--timestamp=unix", "--property=LoadState,ActiveState,SubState,Result,NRestarts,ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp", "--no-pager"}
 	out, err := m.RunSystemctl(args...)
 	if err != nil {
 		return nil, err
@@ -57,6 +60,8 @@ func parseUnitState(out string) *UnitState {
 			continue
 		}
 		switch kv[0] {
+		case "LoadState":
+			s.Load = kv[1]
 		case "ActiveState":
 			s.Active = kv[1]
 		case "SubState":
