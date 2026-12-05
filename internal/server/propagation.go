@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // deletePropagation parses the DELETE request's propagationPolicy and answers
@@ -20,6 +22,26 @@ func (s *Server) deletePropagation(w http.ResponseWriter, r *http.Request) (meta
 		return "", false
 	}
 	return policy, true
+}
+
+// protobufEnvelopeMagic starts every Kubernetes protobuf-encoded body.
+var protobufEnvelopeMagic = []byte("k8s\x00")
+
+// decodeDeleteOptions accepts DeleteOptions as JSON or, as client-go sends
+// it when it is configured for protobuf, as the Kubernetes protobuf
+// envelope (the "k8s\0" magic followed by a runtime.Unknown).
+func decodeDeleteOptions(body []byte) (metav1.DeleteOptions, error) {
+	var options metav1.DeleteOptions
+	if raw, ok := bytes.CutPrefix(body, protobufEnvelopeMagic); ok {
+		var unknown runtime.Unknown
+		if err := unknown.Unmarshal(raw); err != nil {
+			return options, err
+		}
+		err := options.Unmarshal(unknown.Raw)
+		return options, err
+	}
+	err := json.Unmarshal(body, &options)
+	return options, err
 }
 
 // deletePropagationPolicy reads propagationPolicy from the query string or a
@@ -35,8 +57,8 @@ func deletePropagationPolicy(r *http.Request) (metav1.DeletionPropagation, error
 		return "", err
 	}
 	if len(body) > 0 {
-		var options metav1.DeleteOptions
-		if err := json.Unmarshal(body, &options); err != nil {
+		options, err := decodeDeleteOptions(body)
+		if err != nil {
 			return "", fmt.Errorf("decode DeleteOptions: %v", err)
 		}
 		if options.PropagationPolicy != nil {
