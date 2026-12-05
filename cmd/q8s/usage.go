@@ -41,7 +41,8 @@ reachable. Exits 1 when q8s.socket is not active.
 const doctorUsage = `Usage: q8s doctor [--json]
 
 Reports what this host gives q8s workloads and what it does not.
-Read-only: it never writes files or starts containers.
+Read-only for the host: sample units go to private temp dirs only and
+no container is started.
 
 Flags:
   --json   Print the report as JSON

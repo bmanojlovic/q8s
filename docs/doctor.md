@@ -3,15 +3,18 @@
 `q8s doctor` is a read-only host capability report. It answers one question for
 the operator: what does this machine give my workloads, and what does it not?
 
-The command never writes a file, starts a container, runs `podman run`, or
-changes a setting. The only external commands it runs are `podman version`,
+The command never writes a host file, starts a container, runs `podman run`,
+or changes a setting. The feature checks write their sample units only to
+private temp dirs and remove them again. The only external commands it runs
+are `podman version`,
 `podman info`, `podman volume ls` (for the orphaned volumes check),
 `podman network ls` and `podman network inspect` (for the orphaned networks,
 namespace network DNS and Service CIDR checks), `nft --version`,
 `/usr/sbin/nft --version` and
 (rootless only) `podman unshare --rootless-netns nft --version`, `systemctl`
-(rootful only, for firewalld state), and (rootless only) `loginctl` through
-`install.LingerEnabled`. Everything else is a read of an existing file or
+(rootful only, for firewalld state), (rootless only) `loginctl` through
+`install.LingerEnabled`, and the installed quadlet generator in dry-run mode
+for the feature checks. Everything else is a read of an existing file or
 directory, a `statfs` call, or the `serviceCIDR` and `devices` keys in
 `<data dir>/config.json`.
 The orphaned volumes, networks, env-file and hostNetwork Service proxy checks
@@ -339,6 +342,77 @@ rule. When every device is usable the check is ok and lists them. An
 unreadable `config.json` is a warn, and JSON that cannot be parsed is a fail.
 The check reads no other key and runs no command.
 
+### Feature support (`feature-*`)
+
+The feature checks answer a narrower question than the rest of the report:
+does the installed podman quadlet generator accept the unit files q8s
+actually renders? They exist because q8s has one rendering for every podman
+version. When a key is valid on a newer podman but rejected by an older
+generator, the generator emits no service at all, and the pod can sit in
+`Init:0/1` without an obvious error.
+
+Each check builds a small hand-written Kubernetes object in memory, renders
+it with the same functions the server uses (`quadlet.PodUnits`,
+`quadlet.Container`, `quadlet.JobUnits`, `quadlet.Volume`,
+`quadlet.NetworkWithDNS`, and so on), writes the resulting unit files to a
+private temp dir, and runs the installed generator there. The temp dir also
+receives every `.network` and `.volume` file the sample references, so the
+generator sees a self-contained set of units. The namespace is `q8s-doctor`
+so the sample names cannot collide with real workloads. The temp dir is
+removed afterwards.
+
+The generator is run as `<binary> -dryrun` with `QUADLET_UNIT_DIRS` pointing
+at exactly that temp dir. Rootless also passes `-user`. The binary is
+`/usr/libexec/podman/quadlet`, falling back to
+`/usr/lib/systemd/system-generators/podman-system-generator` (rootful) or
+`/usr/lib/systemd/user-generators/podman-user-generator` (rootless). Dry-run
+mode prints the units it would generate and writes nothing to the quadlet
+directory or systemd. The checks need no running q8s server, root, network
+access, or image pull.
+
+One sample per feature is tested. The ids are:
+
+- `feature-pod-init`: a Deployment-style pod with an init container and two
+  app containers, including the pod exit policy and pod labels.
+- `feature-pod-sidecar`: a pod with a native sidecar (an init container with
+  `restartPolicy: Always`).
+- `feature-container`: a single container with environment variables,
+  command and args, cpu and memory limits, `imagePullPolicy`, and a
+  published port.
+- `feature-probes`: exec liveness, httpGet readiness, and a startup probe.
+- `feature-lifecycle`: preStop and postStart hooks, which render as
+  `ExecStop=` and `ExecStartPost=` lines.
+- `feature-capabilities`: capabilities add and drop.
+- `feature-security`: privileged and runAsUser, plus the other
+  `securityContext` fields the sample carries so a future rendering change
+  is checked too.
+- `feature-userns`: `UserNS=auto` on a pod. Emitted only on a rootful host
+  with the `containers` subordinate id range; skipped silently otherwise.
+- `feature-sysctls`: a safe namespaced sysctl.
+- `feature-host-network`: a hostNetwork pod, including `Network=host` and
+  `--uts=host`.
+- `feature-devices`: a configured host device (`/dev/null`), the
+  `nvidia.com/gpu` CDI device, and the AMD GPU devices `/dev/kfd` and
+  `/dev/dri`.
+- `feature-volumes`: a PVC-backed `.volume`, ConfigMap, Secret and emptyDir
+  mounts, and a subPath.
+- `feature-shm-ulimits`: an emptyDir with `medium: Memory` at `/dev/shm` with
+  a `sizeLimit`, and the `q8s.io/ulimits` annotation.
+- `feature-job`: `JobUnits` for a Job with an init container.
+- `feature-network`: the namespace `.network` file with DNS servers.
+
+When the generator accepts a sample the check is `ok` and its detail says so.
+When it rejects one, that check is `fail`, its detail contains the
+generator's own error line (for example
+`converting "q8s-doctor_pod-init.pod": unsupported key 'ExitPolicy' in group 'Pod' in ...`),
+and the loss says the affected pods get no generated service. The fix is to
+upgrade podman, or to report the failure to q8s together with the podman
+version. Pinning q8s to an older rendering is not the answer: the same unit
+files are used on every podman version.
+
+If no generator binary is found, exactly one informational check with the
+id `features` is emitted and no per-feature checks run.
+
 ### `networks`
 
 Reports Podman networks that carry the label
@@ -406,7 +480,13 @@ in scripts:
 `podman`, `kernel`, `userns`, `idmap`, `linger` (rootless only), `cgroups`,
 `network`, `firewall-reload` (rootful only), `certificates`, `traefik-dir`,
 `disk`, `volumes`, `devices` (only when devices are configured), `networks`,
-`env-files`.
+`env-files`, and the feature checks: `feature-pod-init`,
+`feature-pod-sidecar`, `feature-container`, `feature-probes`,
+`feature-lifecycle`, `feature-capabilities`, `feature-security`,
+`feature-userns` (rootful only, when user namespaces are available),
+`feature-sysctls`, `feature-host-network`, `feature-devices`,
+`feature-volumes`, `feature-shm-ulimits`, `feature-job`, `feature-network`.
+When the generator is not found, the only feature id is `features`.
 
 ### `env-files`
 

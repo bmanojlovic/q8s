@@ -344,6 +344,7 @@ func cmdDoctor() {
 		DiskFree:      server.DiskFree,
 		Linger:        install.LingerEnabled,
 		NetworkSubnet: podman.NetworkSubnet,
+		QuadletDryRun: quadletDryRunner(rootful),
 		Now:           time.Now(),
 		Dirs: hostcheck.Dirs{
 			Data:    d.dataDir,
@@ -370,6 +371,52 @@ func cmdDoctor() {
 
 func printDoctorUsage(w io.Writer) {
 	fmt.Fprint(w, doctorUsage)
+}
+
+// quadletDryRunner returns the QuadletDryRun hook for the doctor feature
+// checks. It finds the generator podman installed and runs it in dry-run mode
+// with QUADLET_UNIT_DIRS pointing at one temp dir, so it converts only the
+// sample units and never writes a unit or talks to systemd. Rootless uses the
+// user generator and its -user flag.
+func quadletDryRunner(rootful bool) func(dir string) (string, error) {
+	return func(dir string) (string, error) {
+		candidates := []string{"/usr/libexec/podman/quadlet"}
+		if rootful {
+			candidates = append(candidates, "/usr/lib/systemd/system-generators/podman-system-generator")
+		} else {
+			candidates = append(candidates, "/usr/lib/systemd/user-generators/podman-user-generator")
+		}
+
+		for _, bin := range candidates {
+			info, err := os.Stat(bin)
+			if err != nil || !info.Mode().IsRegular() || info.Mode()&0111 == 0 {
+				continue
+			}
+			args := []string{"-dryrun"}
+			if !rootful {
+				args = append(args, "-user")
+			}
+			cmd := exec.Command(bin, args...)
+			cmd.Env = quadletDryRunEnv(dir)
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		return "", hostcheck.ErrQuadletNotFound
+	}
+}
+
+// quadletDryRunEnv replaces any inherited QUADLET_UNIT_DIRS so the generator
+// reads only dir. The rest of the environment is kept because podman's
+// generator uses it for its usual rootful/rootless configuration lookup.
+func quadletDryRunEnv(dir string) []string {
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "QUADLET_UNIT_DIRS=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	return append(env, "QUADLET_UNIT_DIRS="+dir)
 }
 
 // realFSType maps the Statfs magic to a filesystem name. Names, not magic

@@ -2,12 +2,19 @@
 // reports it in plain words. The checks are read-only: every host access goes
 // through Env, and the only external commands they may run are podman version,
 // podman info, podman volume ls, podman network ls, podman network inspect,
-// nft --version, systemctl (rootful, for firewalld state) and (rootless)
-// loginctl via install.LingerEnabled.
+// nft --version, systemctl (rootful, for firewalld state), (rootless)
+// loginctl via install.LingerEnabled, and the installed quadlet generator in
+// dry-run mode for the feature checks.
 //
-// The one writer is EnsureContainersRange, which appends the subordinate id
-// range podman's --userns=auto needs. Rootful `q8s serve` calls it before
-// rendering units, the way kubelet prepares the host it owns.
+// The one writer of host state is EnsureContainersRange, which appends the
+// subordinate id range podman's --userns=auto needs. Rootful `q8s serve` calls
+// it before rendering units, the way kubelet prepares the host it owns.
+//
+// The feature checks are the one exception to the read-only rule: they write
+// sample quadlet files to private temp dirs and run the installed quadlet
+// generator with QUADLET_UNIT_DIRS pointing at one of them. The generator runs
+// in dry-run mode, so it neither writes a unit nor talks to systemd, and every
+// temp dir is removed before the check returns.
 //
 // The package is deliberately independent of cmd/q8s so the same checks can be
 // reused at `q8s serve` startup, for example to decide whether pods default to
@@ -96,8 +103,14 @@ type Env struct {
 	// NetworkDNS reports the DNS servers configured on a podman network.
 	// Optional: nil runs `podman network inspect` through Command.
 	NetworkDNS func(name string) ([]string, error)
-	Now        time.Time
-	Dirs       Dirs
+	// QuadletDryRun runs the installed quadlet generator read-only against
+	// dir and returns its combined stdout and stderr. It must return
+	// ErrQuadletNotFound (or an os.ErrNotExist error) when no generator binary
+	// exists. Optional: nil means the generator is unavailable and the feature
+	// checks report that once.
+	QuadletDryRun func(dir string) (output string, err error)
+	Now           time.Time
+	Dirs          Dirs
 }
 
 type Dirs struct{ Data, Quadlet, Config, Secret, Systemd, Traefik string }
@@ -254,6 +267,7 @@ func Run(env Env) Report {
 	if deviceCheck, ok := checkDevices(env); ok {
 		r.Checks = append(r.Checks, deviceCheck)
 	}
+	r.Checks = append(r.Checks, checkFeatures(env)...)
 
 	r.Summary = buildSummary(env, r.Checks, certInfo)
 	if r.Summary == nil {

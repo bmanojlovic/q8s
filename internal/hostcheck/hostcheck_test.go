@@ -676,14 +676,14 @@ func TestFirewallReloadCheck(t *testing.T) {
 func TestCheckOrderAndRootfulSkipsLinger(t *testing.T) {
 	rootful := newFake(t, true)
 	got := checkIDs(Run(rootful.env))
-	want := []string{"podman", "kernel", "userns", "idmap", "cgroups", "network", "service-cidr", "nft", "firewall-reload", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names"}
+	want := []string{"podman", "kernel", "userns", "idmap", "cgroups", "network", "service-cidr", "nft", "firewall-reload", "certificates", "traefik-dir", "disk", "volumes", "networks", "env-files", "hook-binary", "legacy-names", "features"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("rootful check ids = %v, want %v", got, want)
 	}
 
 	rootless := newFake(t, false)
 	got = checkIDs(Run(rootless.env))
-	want = []string{"podman", "kernel", "userns", "idmap", "linger", "cgroups", "network", "service-cidr", "nft", "hostnetwork-proxy", "certificates", "traefik-dir", "disk", "volumes", "networks", "network-dns", "env-files", "hook-binary", "legacy-names"}
+	want = []string{"podman", "kernel", "userns", "idmap", "linger", "cgroups", "network", "service-cidr", "nft", "hostnetwork-proxy", "certificates", "traefik-dir", "disk", "volumes", "networks", "network-dns", "env-files", "hook-binary", "legacy-names", "features"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("rootless check ids = %v, want %v", got, want)
 	}
