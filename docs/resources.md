@@ -291,7 +291,7 @@ has not started yet.
 | Resource | kubectl verbs | Notes |
 |---|---|---|
 | `deployments` | get, list, create, patch, delete, scale | Indexed `.container` units, plus a `.pod` unit per instance for a multi-container pod; scale, rollout restart, set env |
-| `daemonsets` | get, list | Empty stub |
+| `daemonsets` | get, list, create, update, patch, delete | Stored as a Deployment; one pod or none, following the node labels |
 | `statefulsets` | get, list | Empty stub |
 | `replicasets` | get, list | Empty stub |
 
@@ -303,6 +303,41 @@ runs the new template and the init containers run again before the app
 containers. A re-apply that changes nothing restarts nothing, and a replica
 count change alone only creates or removes instances. A write that changes
 both the template and `spec.replicas` also rolls the instances that stay.
+
+### DaemonSets
+
+q8s runs on a single node, so a DaemonSet is one pod or none. It is stored and
+run as a Deployment with an internal marker, and its replica count is a pure
+function of the node labels:
+
+```
+replicas = nodeSelectorMatches(pod template) ? 1 : 0
+```
+
+The template's `spec.nodeSelector` and its required node affinity are matched
+against the labels of the synthetic node, so `kubectl label node` and
+`kubectl label node --overwrite` decide whether the pod runs. The count is
+recomputed whenever the DaemonSet is written (create, update, patch,
+server-side apply) and whenever the node labels are written; startup
+reconciliation recomputes it too, so a label changed while q8s was down is
+honoured. There is no controller, timer or watcher.
+
+The pod is named `<name>-0`, not a random suffix as in Kubernetes. A template
+change replaces the pod through the same path a Deployment rollout uses: the
+old units stop and the new template starts. Deleting the DaemonSet removes the
+pod. `status` is computed on read from the stored replica count and the pod,
+and `kubectl get daemonsets` shows DESIRED, CURRENT, READY, UP-TO-DATE,
+AVAILABLE and NODE SELECTOR.
+
+DaemonSets follow the same administrator rules as Deployments: privileged,
+hostPID, hostPath and the other host access reasons need an administrator, or
+the host network permission when `hostNetwork` is the only one.
+`serviceAccountName` escalation, name generation, quota of generated names,
+socket and hostPort conflicts, validation and dry-run deletion behave exactly
+as for a Deployment. A DaemonSet and a Deployment cannot share a namespace and
+name; the second create answers 409 AlreadyExists. DaemonSets are never listed,
+read, scaled, rolled out, patched or deleted through the Deployment API.
+Tolerations and taints are not modelled: there is one node and no taint logic.
 
 ## batch/v1
 

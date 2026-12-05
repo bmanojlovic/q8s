@@ -247,7 +247,7 @@ func (s *Server) handleAppsV1(w http.ResponseWriter, r *http.Request) {
 		APIResources: []metav1.APIResource{
 			{Name: "deployments", SingularName: "deployment", Namespaced: true, Kind: "Deployment", Verbs: verbList(), ShortNames: []string{"deploy"}, Categories: []string{"all"}},
 			{Name: "deployments/scale", SingularName: "", Namespaced: true, Kind: "Scale", Verbs: []string{"get", "patch", "update"}},
-			{Name: "daemonsets", SingularName: "daemonset", Namespaced: true, Kind: "DaemonSet", Verbs: []string{"get", "list", "watch"}, ShortNames: []string{"ds"}, Categories: []string{"all"}},
+			{Name: "daemonsets", SingularName: "daemonset", Namespaced: true, Kind: "DaemonSet", Verbs: verbList(), ShortNames: []string{"ds"}, Categories: []string{"all"}},
 			{Name: "statefulsets", SingularName: "statefulset", Namespaced: true, Kind: "StatefulSet", Verbs: []string{"get", "list", "watch"}, ShortNames: []string{"sts"}, Categories: []string{"all"}},
 			{Name: "replicasets", SingularName: "replicaset", Namespaced: true, Kind: "ReplicaSet", Verbs: []string{"get", "list", "watch"}, ShortNames: []string{"rs"}, Categories: []string{"all"}},
 		},

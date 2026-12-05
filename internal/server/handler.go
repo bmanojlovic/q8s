@@ -1032,7 +1032,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
-			respondListMerged(w, r, s, func() []*corev1.Pod { return s.config.Store.Pods(ns) }, s.derivedPodsExtra(r.Context(), ns), podsToTable,
+			respondListMerged(w, r, s, func() []*corev1.Pod { return s.servedPods(s.config.Store.Pods(ns)) }, s.derivedPodsExtra(r.Context(), ns), podsToTable,
 				func(items []corev1.Pod) *corev1.PodList {
 					return &corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, Items: items}
 				})
@@ -1042,6 +1042,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
 				return
 			}
+			pod = s.servedPod(pod)
 			if isTableRequest(r) {
 				encodeTable(w, podsToTable([]*corev1.Pod{pod}, s.rv()))
 				return
@@ -2762,7 +2763,9 @@ func (s *Server) handleAppsNamespaced(w http.ResponseWriter, r *http.Request) {
 	switch resource {
 	case "deployments":
 		s.handleDeployments(w, r, ns, name)
-	case "daemonsets", "statefulsets", "replicasets":
+	case "daemonsets":
+		s.handleDaemonSets(w, r, ns, name)
+	case "statefulsets", "replicasets":
 		s.handleAppsStub(w, r, resource)
 	default:
 		s.respondStatus(w, http.StatusNotFound, "NotFound", "resource %q not found", resource)
@@ -2772,30 +2775,32 @@ func (s *Server) handleAppsNamespaced(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAppsClusterList(w http.ResponseWriter, r *http.Request, resource string) {
 	switch resource {
 	case "deployments":
-		respondList(w, r, s, s.config.Store.AllDeployments, deploymentsToTable,
+		respondList(w, r, s, func() []*appsv1.Deployment {
+			return deploymentsWithoutDaemonSets(s.config.Store.AllDeployments())
+		}, deploymentsToTable,
 			func(items []appsv1.Deployment) *appsv1.DeploymentList {
 				return &appsv1.DeploymentList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DeploymentList"}, Items: items}
 			})
-	case "daemonsets", "statefulsets", "replicasets":
+	case "daemonsets":
+		respondList(w, r, s, func() []*appsv1.DaemonSet { return s.daemonSetsWithStatus("") }, daemonsetsToTable,
+			func(items []appsv1.DaemonSet) *appsv1.DaemonSetList {
+				return &appsv1.DaemonSetList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSetList"}, Items: items}
+			})
+	case "statefulsets", "replicasets":
 		s.handleAppsStub(w, r, resource)
 	default:
 		s.respondStatus(w, http.StatusNotFound, "NotFound", "resource %q not found", resource)
 	}
 }
 
-// handleAppsStub serves daemonsets/statefulsets/replicasets as permanently
-// empty, GET/watch-only collections — see the comment in server.go for why.
+// handleAppsStub serves statefulsets/replicasets as permanently empty,
+// GET/watch-only collections — see the comment in server.go for why.
 func (s *Server) handleAppsStub(w http.ResponseWriter, r *http.Request, resource string) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	switch resource {
-	case "daemonsets":
-		respondList(w, r, s, func() []*appsv1.DaemonSet { return nil }, daemonsetsToTable,
-			func(items []appsv1.DaemonSet) *appsv1.DaemonSetList {
-				return &appsv1.DaemonSetList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSetList"}, Items: items}
-			})
 	case "statefulsets":
 		respondList(w, r, s, func() []*appsv1.StatefulSet { return nil }, statefulsetsToTable,
 			func(items []appsv1.StatefulSet) *appsv1.StatefulSetList {
@@ -2834,6 +2839,19 @@ func (s *Server) withDeploymentStatus(dep *appsv1.Deployment) *appsv1.Deployment
 	return d
 }
 
+// deploymentsWithoutDaemonSets hides the stored Deployments that are served
+// as DaemonSets. Internal machinery keeps reading them through the store.
+func deploymentsWithoutDaemonSets(deps []*appsv1.Deployment) []*appsv1.Deployment {
+	out := make([]*appsv1.Deployment, 0, len(deps))
+	for _, dep := range deps {
+		if isDaemonSetDeployment(dep) {
+			continue
+		}
+		out = append(out, dep)
+	}
+	return out
+}
+
 func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, name string) {
 	// Route subresources: deployments/{name}/scale
 	if i := strings.IndexByte(name, '/'); i >= 0 {
@@ -2857,7 +2875,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 	case http.MethodGet:
 		if name == "" {
 			respondList(w, r, s, func() []*appsv1.Deployment {
-				deps := s.config.Store.Deployments(ns)
+				deps := deploymentsWithoutDaemonSets(s.config.Store.Deployments(ns))
 				for i, d := range deps {
 					deps[i] = s.withDeploymentStatus(d)
 				}
@@ -2868,8 +2886,8 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 				})
 		} else {
 			dep, err := s.config.Store.GetDeployment(ns, name)
-			if err != nil {
-				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+			if err != nil || isDaemonSetDeployment(dep) {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "deployment %q not found in namespace %q", name, ns)
 				return
 			}
 			dep = s.withDeploymentStatus(dep)
@@ -2923,6 +2941,11 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		defer unlock()
 		created, err := s.config.Store.CreateDeployment(&dep)
 		if err != nil {
+			if existing, gerr := s.config.Store.GetDeployment(dep.Namespace, dep.Name); gerr == nil && isDaemonSetDeployment(existing) {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"a DaemonSet named %q already exists in namespace %q; a DaemonSet and a Deployment cannot share a name", dep.Name, dep.Namespace)
+				return
+			}
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
 			return
 		}
@@ -2978,8 +3001,8 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			return
 		}
 		existing, err := s.config.Store.GetDeployment(ns, name)
-		if err != nil {
-			s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+		if err != nil || isDaemonSetDeployment(existing) {
+			s.respondStatus(w, http.StatusNotFound, "NotFound", "deployment %q not found in namespace %q", name, ns)
 			return
 		}
 		oldR := deploymentReplicas(existing)
@@ -2996,8 +3019,8 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		unlock := s.lockObject("Deployment", ns, name)
 		defer unlock()
 		dep, err := s.config.Store.GetDeployment(ns, name)
-		if err != nil {
-			s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+		if err != nil || isDaemonSetDeployment(dep) {
+			s.respondStatus(w, http.StatusNotFound, "NotFound", "deployment %q not found in namespace %q", name, ns)
 			return
 		}
 		oldR := deploymentReplicas(dep)
@@ -3089,28 +3112,29 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			return
 		}
 		if name == "" {
+			deploymentNames := func() []string {
+				var names []string
+				for _, dep := range deploymentsWithoutDaemonSets(s.config.Store.Deployments(ns)) {
+					names = append(names, dep.Name)
+				}
+				return names
+			}
 			if dry {
-				s.respondDryRunDeleteCollection(w, len(s.config.Store.Deployments(ns)))
+				s.respondDryRunDeleteCollection(w, len(deploymentNames()))
 				return
 			}
-			s.deleteCollection(w,
-				func() []string {
-					var names []string
-					for _, dep := range s.config.Store.Deployments(ns) {
-						names = append(names, dep.Name)
-					}
-					return names
-				},
+			s.deleteCollection(w, deploymentNames,
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "Deployment", ns, n, s.deleteDeploymentByName)
 				})
 			return
 		}
+		existing, getErr := s.config.Store.GetDeployment(ns, name)
+		if getErr != nil || isDaemonSetDeployment(existing) {
+			s.respondStatus(w, http.StatusNotFound, "NotFound", "deployment %q not found in namespace %q", name, ns)
+			return
+		}
 		if dry {
-			if _, err := s.config.Store.GetDeployment(ns, name); err != nil {
-				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
-				return
-			}
 			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
@@ -3135,8 +3159,8 @@ func (s *Server) handleDeploymentScale(w http.ResponseWriter, r *http.Request, n
 		defer unlock()
 	}
 	dep, err := s.config.Store.GetDeployment(ns, name)
-	if err != nil {
-		s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+	if err != nil || isDaemonSetDeployment(dep) {
+		s.respondStatus(w, http.StatusNotFound, "NotFound", "deployment %q not found in namespace %q", name, ns)
 		return
 	}
 	// Scaling changes only replicas, so it is not a host-access change even
@@ -3201,7 +3225,7 @@ func (s *Server) handleDeploymentScale(w http.ResponseWriter, r *http.Request, n
 func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, resource string) {
 	switch resource {
 	case "pods":
-		respondListMerged(w, r, s, s.config.Store.AllPods, s.derivedPodsExtra(r.Context(), ""), podsToTable,
+		respondListMerged(w, r, s, func() []*corev1.Pod { return s.servedPods(s.config.Store.AllPods()) }, s.derivedPodsExtra(r.Context(), ""), podsToTable,
 			func(items []corev1.Pod) *corev1.PodList {
 				return &corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, Items: items}
 			})
@@ -4735,6 +4759,10 @@ func (s *Server) ReconcileQuadlets() {
 		}
 	}
 
+	// DaemonSet replica counts are recomputed before any Deployment is
+	// reconciled, so a node label changed while q8s was down is honoured on
+	// the same startup that brings the units back.
+	s.syncDaemonSetReplicas()
 	for _, dep := range s.config.Store.AllDeployments() {
 		for i := int32(0); i < deploymentReplicas(dep); i++ {
 			instanceName := quadlet.DeploymentInstanceName(dep.Name, i)

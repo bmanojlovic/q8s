@@ -38,6 +38,23 @@ func allowEdit(t *testing.T, s *Server, namespace, user string) {
 	createRoleBindingForTest(t, s, namespace, user+"-edit", "ClusterRole", "edit", userSubject(user))
 }
 
+func hostNetworkDaemonSet(name, namespace string) *appsv1.DaemonSet {
+	return &appsv1.DaemonSet{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: appsv1.DaemonSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": name}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": name}},
+				Spec: corev1.PodSpec{
+					HostNetwork: true,
+					Containers:  []corev1.Container{{Name: "main", Image: "nginx:1.25"}},
+				},
+			},
+		},
+	}
+}
+
 func hostNetworkDeployment(name, namespace string) *appsv1.Deployment {
 	pod := hostNetworkPod(name, namespace)
 	return &appsv1.Deployment{
@@ -189,6 +206,15 @@ func TestHostNetworkPermissionWorkloadKinds(t *testing.T) {
 			name: "deployment",
 			path: "/apis/apps/v1/namespaces/team/deployments",
 			body: func(name string) interface{} { return hostNetworkDeployment(name, "team") },
+			wantStored: func(name string) error {
+				_, err := env.st.GetDeployment("team", name)
+				return err
+			},
+		},
+		{
+			name: "daemonset",
+			path: "/apis/apps/v1/namespaces/team/daemonsets",
+			body: func(name string) interface{} { return hostNetworkDaemonSet(name, "team") },
 			wantStored: func(name string) error {
 				_, err := env.st.GetDeployment("team", name)
 				return err

@@ -497,6 +497,11 @@ func (s *Server) handleNodeWrite(w http.ResponseWriter, r *http.Request, name st
 		s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
 		return
 	}
+	// DaemonSet replicas are a pure function of the node labels, so a label
+	// write is one of the three inputs that recomputes them. It runs after the
+	// store save succeeded and applies changes through the Deployment scale
+	// path.
+	s.syncDaemonSetReplicas()
 	encode(w, s.nodeObject(), http.StatusOK)
 }
 

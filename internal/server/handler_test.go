@@ -2850,7 +2850,7 @@ func TestClusterCronJobList(t *testing.T) {
 	assertKind(t, decodeBody(t, resp), "CronJobList")
 }
 
-// --- Stub resources (daemonsets/statefulsets/replicasets) ---
+// --- Stub resources (statefulsets/replicasets) ---
 
 func TestAppsStubResources(t *testing.T) {
 	ts, _ := newTestServer(t)
@@ -2858,7 +2858,6 @@ func TestAppsStubResources(t *testing.T) {
 		resource string
 		kind     string
 	}{
-		{"daemonsets", "DaemonSetList"},
 		{"statefulsets", "StatefulSetList"},
 		{"replicasets", "ReplicaSetList"},
 	}

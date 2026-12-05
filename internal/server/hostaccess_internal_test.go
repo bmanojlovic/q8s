@@ -114,6 +114,26 @@ func privilegedDeployment(name, namespace string) *appsv1.Deployment {
 	}
 }
 
+func privilegedDaemonSet(name, namespace string) *appsv1.DaemonSet {
+	return &appsv1.DaemonSet{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec: appsv1.DaemonSetSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": name}},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": name}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{
+						Name:            "main",
+						Image:           "nginx:1.25",
+						SecurityContext: &corev1.SecurityContext{Privileged: boolPtr(true)},
+					}},
+				},
+			},
+		},
+	}
+}
+
 func privilegedJob(name, namespace string) *batchv1.Job {
 	return &batchv1.Job{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"},
@@ -275,6 +295,16 @@ func TestNonAdminCannotCreateHostAccessObjects(t *testing.T) {
 			exists: func(st *store.Store, name string) bool {
 				_, err := st.GetDeployment("team", name)
 				return err == nil
+			},
+			wantReason: "spec.containers[0].securityContext.privileged",
+		},
+		{
+			name: "privileged daemonset",
+			path: "/apis/apps/v1/namespaces/team/daemonsets",
+			body: func(name string) interface{} { return privilegedDaemonSet(name, "team") },
+			exists: func(st *store.Store, name string) bool {
+				dep, err := st.GetDeployment("team", name)
+				return err == nil && dep.Annotations["q8s.io/daemonset"] == "true"
 			},
 			wantReason: "spec.containers[0].securityContext.privileged",
 		},

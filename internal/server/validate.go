@@ -775,7 +775,7 @@ type podSpecValidation struct {
 // by the kind string validatePodAnnotations receives. Jobs and CronJobs call
 // validatePodSpecShape directly with their full path.
 func podTemplateSpecFieldPath(kind string) string {
-	if strings.HasPrefix(kind, "deployment") {
+	if strings.HasPrefix(kind, "deployment") || strings.HasPrefix(kind, "daemonset") {
 		return "spec.template.spec"
 	}
 	return "spec"

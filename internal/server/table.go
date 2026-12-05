@@ -430,19 +430,40 @@ func deploymentsToTable(deps []*appsv1.Deployment, rv string) *table {
 	return t
 }
 
-// --- Stub tables (daemonsets/statefulsets/replicasets are always empty) ---
+// --- DaemonSet table ---
 
 var daemonsetColumns = []columnDef{
 	{Name: "Name", Type: "string", Format: "name", Priority: 0},
 	{Name: "Desired", Type: "integer", Priority: 0},
 	{Name: "Current", Type: "integer", Priority: 0},
 	{Name: "Ready", Type: "integer", Priority: 0},
+	{Name: "Up-to-date", Type: "integer", Priority: 0},
+	{Name: "Available", Type: "integer", Priority: 0},
+	{Name: "Node Selector", Type: "string", Priority: 0},
 	{Name: "Age", Type: "string", Priority: 0},
 }
 
 func daemonsetsToTable(dss []*appsv1.DaemonSet, rv string) *table {
-	return newTable(rv, daemonsetColumns)
+	t := newTable(rv, daemonsetColumns)
+	for _, ds := range dss {
+		t.Rows = append(t.Rows, tableRow{
+			Cells: []interface{}{
+				ds.Name,
+				ds.Status.DesiredNumberScheduled,
+				ds.Status.CurrentNumberScheduled,
+				ds.Status.NumberReady,
+				ds.Status.UpdatedNumberScheduled,
+				ds.Status.NumberAvailable,
+				daemonSetNodeSelectorCell(ds),
+				age(ds.CreationTimestamp.Time),
+			},
+			Object: partialMeta{Kind: "DaemonSet", APIVersion: "apps/v1", Metadata: ds.ObjectMeta},
+		})
+	}
+	return t
 }
+
+// --- Stub tables (statefulsets/replicasets are always empty) ---
 
 var statefulsetColumns = []columnDef{
 	{Name: "Name", Type: "string", Format: "name", Priority: 0},

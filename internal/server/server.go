@@ -471,13 +471,14 @@ func (s *Server) setupRoutes() {
 		}
 	})
 
-	// apps/v1 cluster-wide lists. daemonsets/statefulsets/replicasets are
-	// permanently-empty stubs: q8s has no runtime concept for them (no node
-	// agent for DaemonSets, no stable identity/PVC-per-replica for
-	// StatefulSets, and ReplicaSets would be hollow without Deployment
-	// instances owning real Pod objects to point at — see reconcilePodmanPods
-	// for how Deployments get that instead). Returning empty lists lets
-	// clients like Freelens stop erroring on them instead of 404ing.
+	// apps/v1 cluster-wide lists. statefulsets/replicasets are
+	// permanently-empty stubs: q8s has no runtime concept for them (no
+	// stable identity/PVC-per-replica for StatefulSets, and ReplicaSets would
+	// be hollow without Deployment instances owning real Pod objects to point
+	// at — see reconcilePodmanPods for how Deployments get that instead).
+	// Returning empty lists lets clients like Freelens stop erroring on them
+	// instead of 404ing. DaemonSets are real: they are stored as Deployments
+	// and served by handleDaemonSets.
 	for _, res := range []string{"deployments", "daemonsets", "statefulsets", "replicasets"} {
 		res := res
 		s.mux.HandleFunc("/apis/apps/v1/"+res, func(w http.ResponseWriter, r *http.Request) {
