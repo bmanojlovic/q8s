@@ -128,6 +128,16 @@ that pod is deleted. See
 [Extended resources and host devices](resources.md#extended-resources-and-host-devices)
 for the workload view.
 
+A device whose driver is a kernel module (for example `/dev/net/tun`, module
+`tun`) must have the module loaded on the host. A container cannot trigger
+the module autoload (on an SELinux host the request is denied), so opening
+the device fails with "No such device". Load it at boot:
+
+```sh
+echo tun > /etc/modules-load.d/tun.conf
+modprobe tun
+```
+
 The q8s user must be able to open each configured device read-write. Rootless
 podman passes a device through only when the user can access it. For a serial
 stick, add the user to the owning group (usually `dialout`) or install a udev
