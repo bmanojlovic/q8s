@@ -248,3 +248,31 @@ func TestHostAccessCapabilities(t *testing.T) {
 			"spec.containers[0].securityContext.capabilities.add[NET_ADMIN]")
 	})
 }
+
+// TestClusterAdminBindingIsAdministrator pins that a ClusterRoleBinding to
+// cluster-admin makes the subject an administrator, host access included,
+// while a RoleBinding to cluster-admin (namespaced) does not.
+func TestClusterAdminBindingIsAdministrator(t *testing.T) {
+	env, ca := newHostAccessTestEnv(t)
+	alice := tlsClient(ca.issue(t, "alice", nil))
+	bob := tlsClient(ca.issue(t, "bob", nil))
+	addClusterRoleBinding(t, env.srv, "alice-admin", "cluster-admin", userSubject("alice"))
+	createRoleBindingForTest(t, env.srv, "team", "bob-admin", "ClusterRole", "cluster-admin", userSubject("bob"))
+
+	pod := func(name string) *corev1.Pod {
+		p := capabilityPod(name, "team", capabilitySet([]string{"NET_ADMIN", "NET_RAW"}, nil))
+		p.Spec.HostNetwork = true
+		return p
+	}
+	requireStatus(t, doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), pod("alice-otbr")),
+		http.StatusCreated)
+	requireHostAccessForbidden(t, doAs(t, bob, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), pod("bob-otbr")),
+		"bob-otbr", "spec.containers[0].securityContext.capabilities.add[NET_ADMIN]")
+
+	if !env.srv.isAdministrator(userInfo{Name: "alice"}) {
+		t.Fatal("alice bound to cluster-admin by a ClusterRoleBinding is not an administrator")
+	}
+	if env.srv.isAdministrator(userInfo{Name: "bob"}) {
+		t.Fatal("a RoleBinding to cluster-admin made bob an administrator")
+	}
+}

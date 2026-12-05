@@ -14,7 +14,7 @@ import (
 // no side effects and reads the store directly, so it can be unit tested
 // without an HTTP request.
 func (s *Server) authorize(u userInfo, a requestAttributes) (allowed bool, reason string) {
-	if isAdmin(u) {
+	if s.isAdministrator(u) {
 		return true, "user is an administrator"
 	}
 
@@ -363,7 +363,7 @@ func (s *Server) authorizeMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a := parseRequestAttributes(r)
 		if u, ok := userFromContext(r.Context()); ok {
-			impersonated, err := applyImpersonation(r, u)
+			impersonated, err := applyImpersonation(r, u, s.isAdministrator(u))
 			if err != nil {
 				status := http.StatusBadRequest
 				reason := "BadRequest"

@@ -342,7 +342,7 @@ func (s *Server) diskGuardMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if u, ok := userFromContext(r.Context()); ok && isAdmin(u) {
+		if u, ok := userFromContext(r.Context()); ok && s.isAdministrator(u) {
 			s.respondStatus(w, http.StatusInsufficientStorage, "InsufficientStorage",
 				"q8s refuses changes: low disk space (%s); free space and retry", detail)
 			return

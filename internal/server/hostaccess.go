@@ -139,7 +139,7 @@ func (s *Server) rejectHostAccess(w http.ResponseWriter, r *http.Request, kind, 
 		return false
 	}
 	caller, ok := callerInfo(r)
-	if !ok || isAdmin(caller) {
+	if !ok || s.isAdministrator(caller) {
 		return false
 	}
 	if hostNetworkOnly(reasons) {

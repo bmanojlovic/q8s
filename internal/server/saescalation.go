@@ -221,7 +221,7 @@ func (s *Server) rejectServiceAccountEscalation(w http.ResponseWriter, r *http.R
 		return false
 	}
 	caller, ok := callerInfo(r)
-	if !ok || isAdmin(caller) {
+	if !ok || s.isAdministrator(caller) {
 		return false
 	}
 	if caller.Name == serviceAccountUser(namespace, serviceAccount).Name {

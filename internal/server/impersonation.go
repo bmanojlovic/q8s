@@ -18,7 +18,7 @@ type impersonationError struct {
 // by the Impersonate-User and Impersonate-Group headers. Only administrators
 // may impersonate. Impersonate-Uid is accepted but ignored, as q8s identities
 // carry no UID.
-func applyImpersonation(r *http.Request, u userInfo) (userInfo, *impersonationError) {
+func applyImpersonation(r *http.Request, u userInfo, admin bool) (userInfo, *impersonationError) {
 	userValues, hasUser := headerValues(r.Header, "Impersonate-User")
 	groupValues, hasGroup := headerValues(r.Header, "Impersonate-Group")
 	hasAny := hasImpersonationHeader(r.Header)
@@ -27,7 +27,7 @@ func applyImpersonation(r *http.Request, u userInfo) (userInfo, *impersonationEr
 		return u, nil
 	}
 
-	if !isAdmin(u) {
+	if !admin {
 		target := ""
 		resource := "users"
 		if len(userValues) > 0 && userValues[0] != "" {

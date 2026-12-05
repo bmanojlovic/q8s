@@ -32,6 +32,32 @@ func userFromContext(ctx context.Context) (userInfo, bool) {
 	return u, ok
 }
 
+// isAdministrator reports whether u is an administrator: a member of an
+// administrator group (isAdmin), or a subject that a ClusterRoleBinding binds
+// to the cluster-admin ClusterRole. cluster-admin is the Kubernetes superuser
+// role, and RBAC objects are written only by administrators, so binding it is
+// an administrator's deliberate decision to make another identity (an
+// operator's ServiceAccount, for example) an administrator too, host access
+// included. A RoleBinding to cluster-admin is namespaced and does not count.
+func (s *Server) isAdministrator(u userInfo) bool {
+	if isAdmin(u) {
+		return true
+	}
+	if s.config.Store == nil {
+		return false
+	}
+	for _, binding := range s.config.Store.AllClusterRoleBindings() {
+		if binding.RoleRef.Kind == "ClusterRole" && binding.RoleRef.Name == clusterAdminRole &&
+			bindingMatches(binding.Subjects, u) {
+			return true
+		}
+	}
+	return false
+}
+
+// clusterAdminRole is the built-in superuser ClusterRole.
+const clusterAdminRole = "cluster-admin"
+
 // isAdmin reports whether u bypasses authorization entirely. system:masters is
 // the Kubernetes cluster-admin group; q8s-user is the group the certificate
 // `q8s install` has always issued.

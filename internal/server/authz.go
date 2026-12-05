@@ -122,7 +122,7 @@ func (s *Server) handleSelfSubjectRulesReview(w http.ResponseWriter, r *http.Req
 	u, ok := callerInfo(r)
 	review.APIVersion = authorizationAPIVersion
 	review.Kind = "SelfSubjectRulesReview"
-	if !ok || isAdmin(u) {
+	if !ok || s.isAdministrator(u) {
 		// Authentication is disabled, so every request is allowed, or the
 		// caller is an administrator. Either way the caller is unrestricted.
 		review.Status = authorizationv1.SubjectRulesReviewStatus{
@@ -207,7 +207,7 @@ func (s *Server) handleSubjectAccessReview(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if u, ok := callerInfo(r); ok && !isAdmin(u) {
+	if u, ok := callerInfo(r); ok && !s.isAdministrator(u) {
 		s.respondStatus(w, http.StatusForbidden, "Forbidden",
 			"subjectaccessreviews is forbidden: User %q may not review the access of other users", u.Name)
 		return

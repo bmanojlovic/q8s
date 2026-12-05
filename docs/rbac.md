@@ -35,6 +35,12 @@ and may create SubjectAccessReviews. A `--group system:masters` or
 `--group q8s-user` kubeconfig is therefore a full administrator credential;
 `q8s kubeconfig` prints a warning when one is requested.
 
+A user, group or ServiceAccount that a ClusterRoleBinding binds to the
+`cluster-admin` ClusterRole is an administrator too, host access included.
+Only administrators write RBAC objects, so such a binding is always an
+administrator's decision. A RoleBinding to `cluster-admin` grants its rules
+in one namespace only and does not make the subject an administrator.
+
 All other users are authorized per request. The verb, API group, resource,
 subresource, namespace and name come from the request path and method, the
 same way the Kubernetes authorizer builds them:
@@ -597,7 +603,8 @@ objects are not re-examined.
 An operator that creates workloads with host access (hostNetwork plus
 capabilities, devices, ...) runs as a ServiceAccount, and host access beyond
 the host network permission is administrator-only. Make the operator an
-administrator on purpose, as is usual for such operators on k3s:
+administrator on purpose with a ClusterRoleBinding to `cluster-admin`, as is
+usual for such operators on k3s:
 
 ```sh
 kubectl create clusterrolebinding demo-operator-admin \
