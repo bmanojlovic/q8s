@@ -68,7 +68,7 @@ func (s *Server) handleAPIV1(w http.ResponseWriter, r *http.Request) {
 		},
 		GroupVersion: "v1",
 		APIResources: []metav1.APIResource{
-			{Name: "nodes", SingularName: "node", Namespaced: false, Kind: "Node", Verbs: []string{"get", "list", "watch"}, ShortNames: []string{"no"}},
+			{Name: "nodes", SingularName: "node", Namespaced: false, Kind: "Node", Verbs: []string{"get", "list", "watch", "patch", "update"}, ShortNames: []string{"no"}},
 			{Name: "pods", SingularName: "pod", Namespaced: true, Kind: "Pod", Verbs: verbList(), ShortNames: []string{"po"}, Categories: []string{"all"}},
 			{Name: "services", SingularName: "service", Namespaced: true, Kind: "Service", Verbs: verbList(), ShortNames: []string{"svc"}, Categories: []string{"all"}},
 			{Name: "namespaces", SingularName: "namespace", Namespaced: false, Kind: "Namespace", Verbs: verbList(), ShortNames: []string{"ns"}},

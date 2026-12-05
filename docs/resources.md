@@ -67,7 +67,7 @@ See [Host access](rbac.md#host-access).
 
 | Resource | kubectl verbs | Notes |
 |---|---|---|
-| `nodes` | get, list, watch | Synthetic single node with real machine stats and the pod network CIDR |
+| `nodes` | get, list, watch, patch, update | Synthetic single node with real machine stats and the pod network CIDR |
 | `namespaces` | get, list, create, patch, delete | Creates a `q8s-{ns}.network` Podman network; delete stops `q8s-{ns}-network.service`, removes the `.network` Quadlet and runs `podman network rm q8s-{ns}`; patch updates labels and annotations |
 | `pods` | get, list, create, patch, delete | Writes a `.container` Quadlet, or `.container` units plus a `.pod` unit for a multi-container pod; allocates the fixed pod IP on the namespace network; patch rewrites and restarts; also lists derived CronJob runs |
 | `services` | get, list, create, patch, delete | Allocates an immutable ClusterIP from the Service CIDR; ClusterIP DNAT and Service DNS; headless Services keep pod aliases; ingress backend resolution; never binds a host port except `type: NodePort` |
@@ -117,6 +117,25 @@ Repeated reads of an unchanged node return the same version, so a client can
 resume a watch from the version returned by its list call. The condition
 `lastHeartbeatTime` is the host boot time rather than the request time, so a
 read does not change the object by itself.
+
+Node metadata is writable as in Kubernetes:
+`kubectl label node <name> example.com/x=1`,
+`kubectl label node <name> example.com/x-` and
+`kubectl annotate node <name> example.com/note=demo` all work, as does an
+operator's PATCH of `metadata.labels` or `metadata.annotations`, using a merge
+patch, a strategic merge patch or a JSON patch. A PUT that carries the whole
+node is accepted as well, and a PUT whose `metadata.resourceVersion` is stale
+is refused with 409 Conflict.
+
+Only `metadata.labels` and `metadata.annotations` can change. The built-in
+labels `kubernetes.io/hostname`, `kubernetes.io/os`, `kubernetes.io/arch` and
+`node.kubernetes.io/instance-type` are fixed: changing or removing one is
+refused with 422 Invalid and a message such as `label "kubernetes.io/os" is
+managed by q8s`. An invalid label or annotation key is refused with 422, as
+is any change under `spec` or `status`, including `spec.unschedulable` and
+taints. User labels and annotations are stored in `store.json`, so they
+survive a restart, and the built-in labels always win over a stored value
+with the same key.
 
 Every configured host device also appears in `status.capacity` and
 `status.allocatable` with quantity `1` (see

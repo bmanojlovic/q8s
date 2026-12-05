@@ -53,6 +53,8 @@ type snapshot struct {
 	RoleBindings        []*rbacv1.RoleBinding           `json:"roleBindings,omitempty"`
 	ClusterRoles        []*rbacv1.ClusterRole           `json:"clusterRoles,omitempty"`
 	ClusterRoleBindings []*rbacv1.ClusterRoleBinding    `json:"clusterRoleBindings,omitempty"`
+	NodeLabels          map[string]string               `json:"nodeLabels,omitempty"`
+	NodeAnnotations     map[string]string               `json:"nodeAnnotations,omitempty"`
 }
 
 // Store is an in-memory store for k8s resources.
@@ -108,6 +110,12 @@ type Store struct {
 	// is its parsed form and is derived lazily under mu.
 	serviceCIDR string
 	serviceNet  *net.IPNet
+
+	// nodeLabels and nodeAnnotations are the user-managed metadata of the
+	// synthetic node. Built-in labels live in the server and always win over
+	// these values.
+	nodeLabels      map[string]string
+	nodeAnnotations map[string]string
 
 	// runStarts remembers, in memory only, when each container's current
 	// run started (ns/pod/container). By the time a restart is recorded the
@@ -243,6 +251,8 @@ func newEmpty() *Store {
 		roleBindings:        make(map[types.NamespacedName]*rbacv1.RoleBinding),
 		clusterRoles:        make(map[string]*rbacv1.ClusterRole),
 		clusterRoleBindings: make(map[string]*rbacv1.ClusterRoleBinding),
+		nodeLabels:          make(map[string]string),
+		nodeAnnotations:     make(map[string]string),
 		serviceCIDR:         servicecidr.Default,
 		notifyCh:            make(chan struct{}),
 	}
@@ -311,6 +321,37 @@ func (s *Store) SetServiceCIDR(cidr string) error {
 	s.serviceCIDR = cidr
 	s.serviceNet = network
 	return nil
+}
+
+// NodeLabels returns a copy of the user-managed labels of the synthetic
+// node. Built-in labels are added by the server when it builds the node.
+func (s *Store) NodeLabels() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return copyStringMap(s.nodeLabels)
+}
+
+// NodeAnnotations returns a copy of the user-managed annotations of the
+// synthetic node.
+func (s *Store) NodeAnnotations() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return copyStringMap(s.nodeAnnotations)
+}
+
+// SetNodeMetadata replaces the user-managed labels and annotations of the
+// synthetic node. Both maps are stored in store.json. A failed write returns
+// an error and leaves the previous values in place, like every other store
+// mutation.
+func (s *Store) SetNodeMetadata(labels, annotations map[string]string) error {
+	return s.mutate(func() (bool, error) {
+		if reflect.DeepEqual(s.nodeLabels, labels) && reflect.DeepEqual(s.nodeAnnotations, annotations) {
+			return false, nil
+		}
+		s.nodeLabels = copyStringMap(labels)
+		s.nodeAnnotations = copyStringMap(annotations)
+		return true, nil
+	})
 }
 
 // ServiceCIDR returns the configured ClusterIP range.
@@ -591,6 +632,8 @@ func (s *Store) installSnapshotLocked(snap *snapshot) {
 	s.roleBindings = roleBindings
 	s.clusterRoles = clusterRoles
 	s.clusterRoleBindings = clusterRoleBindings
+	s.nodeLabels = copyStringMap(snap.NodeLabels)
+	s.nodeAnnotations = copyStringMap(snap.NodeAnnotations)
 	s.ensureDefaultNamespace()
 	if snap.ResourceVer > s.resourceVer {
 		s.resourceVer = snap.ResourceVer
@@ -1115,6 +1158,8 @@ func (s *Store) snapshot() snapshot {
 	for _, crb := range s.clusterRoleBindings {
 		snap.ClusterRoleBindings = append(snap.ClusterRoleBindings, crb.DeepCopy())
 	}
+	snap.NodeLabels = copyStringMap(s.nodeLabels)
+	snap.NodeAnnotations = copyStringMap(s.nodeAnnotations)
 	return snap
 }
 

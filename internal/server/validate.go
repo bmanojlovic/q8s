@@ -70,6 +70,26 @@ func validateLabels(field string, labels map[string]string) error {
 	return nil
 }
 
+// validateAnnotations applies the Kubernetes annotation-key rule. Annotation
+// values are free-form, so only the keys are checked; an invalid key cannot be
+// rendered into an object's metadata safely.
+func validateAnnotations(field string, annotations map[string]string) error {
+	if len(annotations) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(annotations))
+	for k := range annotations {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if msgs := validation.IsQualifiedName(k); len(msgs) > 0 {
+			return fmt.Errorf("%s: Invalid value: %q: %s", field, k, strings.Join(msgs, "; "))
+		}
+	}
+	return nil
+}
+
 // validateLabelSelector applies the same key and value rules to a label
 // selector. Selector values are compared with pod labels, so accepting a
 // shape Kubernetes rejects would make a selector that can never match.

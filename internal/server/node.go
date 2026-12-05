@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
 )
@@ -99,6 +100,43 @@ func nodeName() string {
 	return hostname
 }
 
+// nodeBuiltinLabels returns the labels q8s itself puts on the synthetic node.
+// A user may add labels but never change or remove one of these; the merge in
+// nodeLabels applies them last so they always win.
+func nodeBuiltinLabels() map[string]string {
+	return map[string]string{
+		"kubernetes.io/hostname":           nodeName(),
+		"kubernetes.io/os":                 runtime.GOOS,
+		"kubernetes.io/arch":               runtime.GOARCH,
+		"node.kubernetes.io/instance-type": "q8s",
+	}
+}
+
+// nodeLabels returns the labels of the synthetic node: the user-managed labels
+// from the store merged with the built-in labels, which win on any conflict.
+// Callers that need the labels for scheduling use this helper rather than
+// rebuilding the node.
+func (s *Server) nodeLabels() map[string]string {
+	labels := make(map[string]string)
+	if s.config.Store != nil {
+		for k, v := range s.config.Store.NodeLabels() {
+			labels[k] = v
+		}
+	}
+	for k, v := range nodeBuiltinLabels() {
+		labels[k] = v
+	}
+	return labels
+}
+
+// nodeAnnotations returns the user-managed annotations of the synthetic node.
+func (s *Server) nodeAnnotations() map[string]string {
+	if s.config.Store == nil {
+		return nil
+	}
+	return s.config.Store.NodeAnnotations()
+}
+
 // nodeDocument builds the JSON shape of the single synthetic node representing
 // the local machine. Hostname, OS, architecture, and kernel version are read
 // from the system at request time; kubelet version mirrors the API server
@@ -111,7 +149,6 @@ func (s *Server) nodeDocument() map[string]interface{} {
 	kernelVersion := unix.ByteSliceToString(uts.Release[:])
 	osImage := getOSImage()
 	machineArch := unix.ByteSliceToString(uts.Machine[:])
-	architecture := runtime.GOARCH
 
 	vInfo := getVersionInfo()
 	kubeletVersion := vInfo.GitVersion
@@ -153,12 +190,8 @@ func (s *Server) nodeDocument() map[string]interface{} {
 			"name":              hostname,
 			"uid":               "q8s-node-" + hostname,
 			"creationTimestamp": bootTime.Format(time.RFC3339),
-			"labels": map[string]string{
-				"kubernetes.io/hostname":           hostname,
-				"kubernetes.io/os":                 runtime.GOOS,
-				"kubernetes.io/arch":               architecture,
-				"node.kubernetes.io/instance-type": "q8s",
-			},
+			"labels":            s.nodeLabels(),
+			"annotations":       s.nodeAnnotations(),
 		},
 		"spec": s.nodeSpec(),
 		"status": map[string]interface{}{
@@ -275,14 +308,15 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	}, http.StatusOK)
 }
 
-// handleNodeGet handles GET /api/v1/nodes/{name}: the single synthetic node if
-// the name matches the hostname, 404 otherwise. A watch on the named object is
-// the same stream as the collection watch, restricted to that name.
+// nodeMetadataOnlyMessage is the rejection for a node write that changes
+// anything outside metadata.labels and metadata.annotations.
+const nodeMetadataOnlyMessage = "only metadata.labels and metadata.annotations of a node can be changed"
+
+// handleNodeGet handles /api/v1/nodes/{name}: GET returns the single synthetic
+// node if the name matches the hostname, 404 otherwise. PATCH and PUT update
+// only its labels and annotations. A watch on the named object is the same
+// stream as the collection watch, restricted to that name.
 func (s *Server) handleNodeGet(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	name := strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
 	name = strings.TrimSuffix(name, "/")
 
@@ -291,11 +325,196 @@ func (s *Server) handleNodeGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"nodes %q not found","reason":"NotFound","code":404}`, name), http.StatusNotFound)
 		return
 	}
-	if watchRequested(r) {
-		s.serveNodeWatch(w, r, name)
+	switch r.Method {
+	case http.MethodGet:
+		if watchRequested(r) {
+			s.serveNodeWatch(w, r, name)
+			return
+		}
+		encode(w, s.nodeObject(), http.StatusOK)
+	case http.MethodPatch, http.MethodPut:
+		s.handleNodeWrite(w, r, name)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleNodeWrite applies a PATCH or PUT to the synthetic node. Only
+// metadata.labels and metadata.annotations are taken from the result; a
+// change to a built-in label or to spec/status is refused with 422, and a PUT
+// carrying a stale resourceVersion is refused with 409.
+func (s *Server) handleNodeWrite(w http.ResponseWriter, r *http.Request, name string) {
+	unlock := s.lockObject("Node", "", name)
+	defer unlock()
+
+	current := s.nodeObject()
+	body, ok := s.readBody(w, r)
+	if !ok {
+		return
+	}
+
+	var desired *corev1.Node
+	var labelsPresent, annotationsPresent bool
+	if r.Method == http.MethodPut {
+		var raw map[string]interface{}
+		if err := json.Unmarshal(body, &raw); err != nil {
+			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+			return
+		}
+		var updated corev1.Node
+		if err := json.Unmarshal(body, &updated); err != nil {
+			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+			return
+		}
+		if !s.objectIdentityMatchesURL(w, &updated, "", name) {
+			return
+		}
+		if updated.ResourceVersion != "" && updated.ResourceVersion != current.ResourceVersion {
+			s.respondStatus(w, http.StatusConflict, "Conflict",
+				"the object has been modified; please apply your changes to the latest version and try again")
+			return
+		}
+		_, hasSpec := raw["spec"]
+		_, hasStatus := raw["status"]
+		if hasSpec && !equality.Semantic.DeepEqual(current.Spec, updated.Spec) {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", nodeMetadataOnlyMessage)
+			return
+		}
+		if hasStatus && !equality.Semantic.DeepEqual(current.Status, updated.Status) {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", nodeMetadataOnlyMessage)
+			return
+		}
+		desired = current.DeepCopy()
+		if meta, ok := raw["metadata"].(map[string]interface{}); ok {
+			_, labelsPresent = meta["labels"]
+			_, annotationsPresent = meta["annotations"]
+		}
+		if labelsPresent {
+			desired.Labels = updated.Labels
+			// A PUT that carries only metadata may omit the built-in labels;
+			// those are restored so a small label update works. A PUT of a
+			// whole node (it has spec or status) is a replacement, so leaving
+			// a built-in label out is a removal and is refused below.
+			if !hasSpec && !hasStatus {
+				for k, v := range nodeBuiltinLabels() {
+					if _, ok := desired.Labels[k]; !ok {
+						if desired.Labels == nil {
+							desired.Labels = make(map[string]string, len(nodeBuiltinLabels()))
+						}
+						desired.Labels[k] = v
+					}
+				}
+			}
+		}
+		if annotationsPresent {
+			desired.Annotations = updated.Annotations
+		}
+	} else {
+		existing, err := json.Marshal(current)
+		if err != nil {
+			s.respondStatus(w, http.StatusInternalServerError, "InternalError", "%s", err.Error())
+			return
+		}
+		var base map[string]interface{}
+		if err := json.Unmarshal(existing, &base); err != nil {
+			s.respondStatus(w, http.StatusInternalServerError, "InternalError", "%s", err.Error())
+			return
+		}
+		if isJSONPatch(r) {
+			var ops []map[string]interface{}
+			if err := json.Unmarshal(body, &ops); err != nil {
+				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+				return
+			}
+			if err := applyJSONPatch(base, ops); err != nil {
+				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+				return
+			}
+		} else {
+			var overlay map[string]interface{}
+			if err := json.Unmarshal(body, &overlay); err != nil {
+				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+				return
+			}
+			applyPatchOverlay(r, base, overlay)
+		}
+		merged, err := json.Marshal(base)
+		if err != nil {
+			s.respondStatus(w, http.StatusInternalServerError, "InternalError", "%s", err.Error())
+			return
+		}
+		var patched corev1.Node
+		if err := json.Unmarshal(merged, &patched); err != nil {
+			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+			return
+		}
+		patched.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Node"}
+		if !s.objectIdentityMatchesURL(w, &patched, "", name) {
+			return
+		}
+		if !equality.Semantic.DeepEqual(current.Spec, patched.Spec) || !equality.Semantic.DeepEqual(current.Status, patched.Status) {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", nodeMetadataOnlyMessage)
+			return
+		}
+		desired = &patched
+		labelsPresent, annotationsPresent = true, true
+	}
+
+	if !labelsPresent {
+		desired.Labels = current.Labels
+	}
+	if !annotationsPresent {
+		desired.Annotations = current.Annotations
+	}
+	if msg := nodeBuiltinLabelChange(current.Labels, desired.Labels); msg != "" {
+		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", msg)
+		return
+	}
+
+	// Store only the labels the user owns. The built-in labels are added back
+	// by nodeDocument, so they cannot be lost or overridden in store.json.
+	builtin := nodeBuiltinLabels()
+	userLabels := make(map[string]string, len(desired.Labels))
+	for k, v := range desired.Labels {
+		if _, ok := builtin[k]; ok {
+			continue
+		}
+		userLabels[k] = v
+	}
+	if err := validateLabels("metadata.labels", userLabels); err != nil {
+		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+		return
+	}
+	if err := validateAnnotations("metadata.annotations", desired.Annotations); err != nil {
+		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+		return
+	}
+	if s.config.Store == nil {
+		s.respondStatus(w, http.StatusInternalServerError, "InternalError", "node metadata store is not configured")
+		return
+	}
+	if err := s.config.Store.SetNodeMetadata(userLabels, desired.Annotations); err != nil {
+		s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
 		return
 	}
 	encode(w, s.nodeObject(), http.StatusOK)
+}
+
+// nodeBuiltinLabelChange reports the first built-in label a write would change
+// or remove, with the message Kubernetes-style clients expect. An empty result
+// means every built-in label is unchanged.
+func nodeBuiltinLabelChange(current, desired map[string]string) string {
+	for k, v := range nodeBuiltinLabels() {
+		currentValue, hadCurrent := current[k]
+		if !hadCurrent {
+			currentValue = v
+		}
+		desiredValue, ok := desired[k]
+		if !ok || desiredValue != currentValue {
+			return fmt.Sprintf("label %q is managed by q8s", k)
+		}
+	}
+	return ""
 }
 
 // serveNodeWatch streams ADDED/MODIFIED/DELETED events for the one synthetic
