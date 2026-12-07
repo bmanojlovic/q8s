@@ -4875,6 +4875,7 @@ func (s *Server) ReconcileQuadlets() {
 				fmt.Printf("reconcile deployment %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 				continue
 			}
+			resolved = s.instanceRenderPod(resolved, i)
 			files, err := podQuadletFiles(instanceName, resolved, s.config.ConfigDir, s.matchingServiceAliases(dep.Namespace, resolved.Labels), s.podPVCMap(dep.Namespace, dep.Spec.Template.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(dep.Namespace, &resolved.Spec))
 			if err != nil {
 				fmt.Printf("reconcile deployment %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
@@ -6314,15 +6315,20 @@ func (s *Server) materializeDeploymentInstance(dep *appsv1.Deployment, i int32) 
 		Spec: *dep.Spec.Template.Spec.DeepCopy(),
 	}
 	pod.Spec.RestartPolicy = corev1.RestartPolicyAlways
-	// A NodePort Service targeting this pod publishes its port on 0.0.0.0.
-	// A host port can only be bound by one process, so only instance 0
-	// carries the nodePort publish; higher replicas stay reachable as
-	// Ingress backends by DNS. This is the single-node NodePort reality:
-	// one backing listener per port.
-	if i == 0 {
-		pod = s.withNodePortPublish(pod)
-	}
 	return pod
+}
+
+// instanceRenderPod is the instance pod as its units are rendered. A NodePort
+// Service targeting the pod publishes its port on 0.0.0.0; a host port can
+// only be bound by one process, so only instance 0 carries the nodePort
+// publish, and higher replicas stay reachable as Ingress backends by DNS.
+// As in Kubernetes, where kube-proxy implements nodePorts, the publish is
+// never part of the stored pod spec: it exists only in the rendered unit.
+func (s *Server) instanceRenderPod(pod *corev1.Pod, i int32) *corev1.Pod {
+	if i != 0 {
+		return pod
+	}
+	return s.withNodePortPublish(pod.DeepCopy())
 }
 
 // withNodePortPublish appends, for each NodePort Service targeting pod, an
@@ -6398,6 +6404,7 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		fmt.Printf("deployment instance quadlet %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 		return false
 	}
+	resolved = s.instanceRenderPod(resolved, i)
 	files, err := podQuadletFiles(instanceName, resolved, s.config.ConfigDir, s.matchingServiceAliases(dep.Namespace, resolved.Labels), s.podPVCMap(dep.Namespace, dep.Spec.Template.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(dep.Namespace, &resolved.Spec))
 	if err != nil {
 		fmt.Printf("deployment instance quadlet %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
