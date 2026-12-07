@@ -59,6 +59,8 @@ func TestTCPBackendAddressesFollowIngressBackendRules(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	markPodReady(t, st, "default", "mail-0")
+	markPodReady(t, st, "default", "mail-host")
 	st.UpdatePodPhase("default", "mail-terminal", corev1.PodFailed, "")
 
 	got := s.tcpBackendAddresses("default", "mail", 0, "smtp")

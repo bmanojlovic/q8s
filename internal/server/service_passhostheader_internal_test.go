@@ -81,6 +81,7 @@ func TestSelectorServicePassHostHeader(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	markPodReady(t, st, "default", "web-0")
 	if _, err := st.CreateService(&corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", Annotations: map[string]string{
 			annServicePassHostHeader: "false",

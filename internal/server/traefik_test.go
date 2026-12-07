@@ -1068,7 +1068,7 @@ spec:
 }
 
 func TestIngressRouteTCPRenderingAndPodChurn(t *testing.T) {
-	ts, dir := ingressTestServer(t)
+	ts, dir, st, srv := ingressTestEnv(t)
 
 	resp := post(t, ts.URL+"/api/v1/namespaces/default/services", map[string]interface{}{
 		"apiVersion": "v1", "kind": "Service",
@@ -1092,6 +1092,8 @@ func TestIngressRouteTCPRenderingAndPodChurn(t *testing.T) {
 		ingressRouteTCPObject("default", "smtp", spec))
 	assertStatus(t, resp, http.StatusCreated)
 	resp.Body.Close()
+
+	markPodReadyAndRegenerate(t, srv, st, "default", "mail-0")
 
 	want := `tcp:
   routers:
@@ -1117,11 +1119,13 @@ func TestIngressRouteTCPRenderingAndPodChurn(t *testing.T) {
 		t.Fatalf("rendered TCP file:\n%s\nwant:\n%s", got, want)
 	}
 
-	// A new matching pod is added to the servers; deleting it removes it again.
+	// A new matching pod is added to the servers once ready; deleting it
+	// removes it again.
 	postPodWithPort(t, ts.URL, "default", "mail-1", map[string]string{"app": "mail"}, 2525, 0)
+	markPodReadyAndRegenerate(t, srv, st, "default", "mail-1")
 	cfg := readTraefikFile(t, dir, "tcp_default_smtp.yaml")
 	if !strings.Contains(cfg, "address: mail-0.default:2525") || !strings.Contains(cfg, "address: mail-1.default:2525") {
-		t.Fatalf("pod create did not regenerate the TCP file:\n%s", cfg)
+		t.Fatalf("pod ready did not regenerate the TCP file:\n%s", cfg)
 	}
 	resp = do(t, http.MethodDelete, ts.URL+"/api/v1/namespaces/default/pods/mail-1", nil)
 	assertStatus(t, resp, http.StatusOK)

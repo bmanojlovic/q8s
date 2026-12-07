@@ -586,19 +586,24 @@ func TestSyncUnitMatcher(t *testing.T) {
 }
 
 func TestChangedNamespacesForBackends(t *testing.T) {
-	pod := func(ns, name string, phase corev1.PodPhase) *corev1.Pod {
-		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}, Status: corev1.PodStatus{Phase: phase}}
+	// A servable pod is Running with Ready=True, as the sync loop writes it.
+	pod := func(ns, name string, phase corev1.PodPhase, ready bool) *corev1.Pod {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}, Status: corev1.PodStatus{Phase: phase}}
+		if ready {
+			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		}
+		return p
 	}
-	// At boot the store still has the phases written at shutdown.
+	// At boot the store still has the status written at shutdown.
 	before := servablePods([]*corev1.Pod{
-		pod("mail", "stalwart-0", corev1.PodFailed),
-		pod("default", "traefik-0", corev1.PodRunning),
-		pod("web", "app-0", corev1.PodRunning),
+		pod("mail", "stalwart-0", corev1.PodFailed, false),
+		pod("default", "traefik-0", corev1.PodRunning, true),
+		pod("web", "app-0", corev1.PodRunning, true),
 	})
 	after := servablePods([]*corev1.Pod{
-		pod("mail", "stalwart-0", corev1.PodRunning),
-		pod("default", "traefik-0", corev1.PodRunning),
-		pod("web", "app-0", corev1.PodSucceeded),
+		pod("mail", "stalwart-0", corev1.PodRunning, true),
+		pod("default", "traefik-0", corev1.PodRunning, true),
+		pod("web", "app-0", corev1.PodSucceeded, false),
 	})
 	got := changedNamespaces(before, after)
 	if len(got) != 2 || got[0] != "mail" || got[1] != "web" {

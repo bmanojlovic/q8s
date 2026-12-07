@@ -210,6 +210,7 @@ func TestForwardAuthRenderingResolvesServiceBackend(t *testing.T) {
 	if _, err := st.CreatePod(forwardAuthTestPod("demo", "auth-0", "auth", 8080)); err != nil {
 		t.Fatal(err)
 	}
+	markPodReady(t, st, "demo", "auth-0")
 
 	mw := &traefik.Middleware{
 		ObjectMeta: metav1.ObjectMeta{Name: "demo-auth", Namespace: "demo"},
@@ -250,6 +251,7 @@ func TestForwardAuthRerendersWhenBackingPodChanges(t *testing.T) {
 	if _, err := st.CreatePod(forwardAuthTestPod("demo", "auth-0", "auth", 8080)); err != nil {
 		t.Fatal(err)
 	}
+	markPodReady(t, st, "demo", "auth-0")
 	mw := &traefik.Middleware{
 		ObjectMeta: metav1.ObjectMeta{Name: "demo-auth", Namespace: "demo"},
 		Spec: traefik.MiddlewareSpec{ForwardAuth: &traefik.ForwardAuth{
@@ -279,6 +281,7 @@ func TestForwardAuthRerendersWhenBackingPodChanges(t *testing.T) {
 	if _, err := st.CreatePod(forwardAuthTestPod("demo", "auth-1", "auth", 9090)); err != nil {
 		t.Fatal(err)
 	}
+	markPodReady(t, st, "demo", "auth-1")
 	s.regenerateMiddlewareConfigs("demo")
 	assertAddress("http://auth-1.demo:9090/ingress/validate_session")
 }

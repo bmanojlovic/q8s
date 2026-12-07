@@ -292,6 +292,12 @@ func buildService(svc *corev1.Service, clusterIP string, pods []*corev1.Pod, sub
 	return out
 }
 
+// PodReady is the endpoint readiness rule, as for Kubernetes Endpoints: a
+// Running pod with Ready=True. Service DNAT and Ingress backends both use it.
+func PodReady(pod *corev1.Pod) bool {
+	return podReady(pod)
+}
+
 // podReady is the endpoint readiness rule: a Running pod with Ready=True.
 func podReady(pod *corev1.Pod) bool {
 	if pod == nil || pod.Status.Phase != corev1.PodRunning {

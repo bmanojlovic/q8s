@@ -2216,7 +2216,7 @@ func podmanStateToPhase(state string, exitCode int) corev1.PodPhase {
 func servablePods(pods []*corev1.Pod) map[string]map[string]bool {
 	out := make(map[string]map[string]bool)
 	for _, p := range pods {
-		if p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
+		if !svcnet.PodReady(p) {
 			continue
 		}
 		if out[p.Namespace] == nil {

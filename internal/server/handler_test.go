@@ -3445,14 +3445,23 @@ func TestPatchCannotRenameAcrossNamespace(t *testing.T) {
 
 // ingressTestServer builds a server with a TraefikDir and returns its URL.
 func ingressTestServer(t *testing.T) (*httptest.Server, string) {
+	ts, traefikDir, _, _ := ingressTestEnv(t)
+	return ts, traefikDir
+}
+
+// ingressTestEnv is ingressTestServer plus the store and server, for tests
+// that write pod status directly and then trigger the sync loop's ingress
+// regeneration.
+func ingressTestEnv(t *testing.T) (*httptest.Server, string, *store.Store, *server.Server) {
 	t.Helper()
 	traefikDir := t.TempDir()
 	// QuadletDir must be set: deployment instance pods are only
 	// materialized when quadlet generation runs.
 	quadletDir := t.TempDir()
 	certPEM, keyPEM := genTestCert(t)
+	st := store.New()
 	srv, err := server.New(server.Config{
-		Store:      store.New(),
+		Store:      st,
 		CertPEM:    certPEM,
 		KeyPEM:     keyPEM,
 		TraefikDir: traefikDir,
@@ -3464,7 +3473,7 @@ func ingressTestServer(t *testing.T) (*httptest.Server, string) {
 	}
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
-	return ts, traefikDir
+	return ts, traefikDir, st, srv
 }
 
 func postPodWithPort(t *testing.T, url, ns, name string, labels map[string]string, containerPort, hostPort int32) {
@@ -3502,7 +3511,7 @@ func readTraefikConfig(t *testing.T, dir, ns, name string) string {
 // distinct hostPorts are ignored on pods that are not hostNetwork, exactly
 // like k8s Endpoints.
 func TestIngressEndpointsFromSelectorPods(t *testing.T) {
-	ts, traefikDir := ingressTestServer(t)
+	ts, traefikDir, st, srv := ingressTestEnv(t)
 
 	// Three standalone pods, same labels, distinct hostPorts to be ignored.
 	for i, hp := range []int32{20001, 20002, 20003} {
@@ -3528,6 +3537,12 @@ func TestIngressEndpointsFromSelectorPods(t *testing.T) {
 	assertStatus(t, resp, http.StatusCreated)
 	resp.Body.Close()
 
+	// The sync loop marks pods ready as they start, then regenerates.
+	for i := 0; i < 3; i++ {
+		markPodReady(t, st, "default", fmt.Sprintf("web-%d", i))
+	}
+	srv.RegenerateIngressConfigs("default")
+
 	cfg := readTraefikConfig(t, traefikDir, "default", "web")
 	for _, want := range []string{
 		`- url: "http://web-0.default:8080"`,
@@ -3551,7 +3566,7 @@ func TestIngressEndpointsFromSelectorPods(t *testing.T) {
 // Kubernetes, so the pod is a backend on the host address. A non-hostNetwork
 // pod is addressed by DNS.
 func TestIngressHostNetworkPodWithoutHostPortGetsDefault(t *testing.T) {
-	ts, traefikDir := ingressTestServer(t)
+	ts, traefikDir, st, srv := ingressTestEnv(t)
 
 	postPodWithPort(t, ts.URL, "default", "pub", map[string]string{"app": "web"}, 8080, 20010)
 	// containerPort only — no hostPort.
@@ -3586,6 +3601,9 @@ func TestIngressHostNetworkPodWithoutHostPortGetsDefault(t *testing.T) {
 		ingressBody("default", "web", "example.com", "web", 80))
 	assertStatus(t, resp, http.StatusCreated)
 	resp.Body.Close()
+
+	markPodReadyAndRegenerate(t, srv, st, "default", "pub")
+	markPodReadyAndRegenerate(t, srv, st, "default", "dark")
 
 	cfg := readTraefikConfig(t, traefikDir, "default", "web")
 	if !strings.Contains(cfg, `http://pub.default:8080`) {
@@ -3622,7 +3640,7 @@ func TestIngressFallbackWithoutService(t *testing.T) {
 // deleting one) rewrites the Traefik config, so the servers list tracks
 // reality the way Endpoints do.
 func TestIngressRegeneratesOnPodChurn(t *testing.T) {
-	ts, traefikDir := ingressTestServer(t)
+	ts, traefikDir, st, srv := ingressTestEnv(t)
 
 	svc := map[string]interface{}{
 		"apiVersion": "v1", "kind": "Service",
@@ -3647,17 +3665,19 @@ func TestIngressRegeneratesOnPodChurn(t *testing.T) {
 		t.Errorf("expected fallback before pods exist:\n%s", cfg)
 	}
 
-	// Create a matching pod -> config picks up its DNS backend.
+	// Create a matching pod and mark it ready as the sync loop would -> config
+	// picks up its DNS backend.
 	postPodWithPort(t, ts.URL, "default", "web-0", map[string]string{"app": "web"}, 8080, 20077)
+	markPodReadyAndRegenerate(t, srv, st, "default", "web-0")
 	cfg = readTraefikConfig(t, traefikDir, "default", "web")
 	if !strings.Contains(cfg, "http://web-0.default:8080") {
-		t.Errorf("pod create did not regenerate config:\n%s", cfg)
+		t.Errorf("pod ready did not regenerate config:\n%s", cfg)
 	}
 	if strings.Contains(cfg, "127.0.0.1:20077") {
 		t.Errorf("hostPort leaked into backend after pod create:\n%s", cfg)
 	}
 
-	// Delete it -> back to fallback.
+	// Delete it -> back to fallback. The delete handler regenerates on its own.
 	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/namespaces/default/pods/web-0", nil)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -3675,10 +3695,55 @@ func TestIngressRegeneratesOnPodChurn(t *testing.T) {
 	}
 }
 
+// TestIngressBackendRequiresReadyCondition: the Ingress backend rule is the
+// same as the Endpoints rule, not just "a pod exists". A Running pod whose
+// Ready condition is False (its container exited and waits to restart) is not
+// a backend; it becomes one again when Ready flips back to True.
+func TestIngressBackendRequiresReadyCondition(t *testing.T) {
+	ts, traefikDir, st, srv := ingressTestEnv(t)
+
+	postPodWithPort(t, ts.URL, "default", "web-0", map[string]string{"app": "web"}, 8080, 0)
+	svc := map[string]interface{}{
+		"apiVersion": "v1", "kind": "Service",
+		"metadata": map[string]interface{}{"name": "web", "namespace": "default"},
+		"spec": map[string]interface{}{
+			"selector": map[string]string{"app": "web"},
+			"ports":    []interface{}{map[string]interface{}{"port": 80, "targetPort": 8080}},
+		},
+	}
+	resp := post(t, ts.URL+"/api/v1/namespaces/default/services", svc)
+	assertStatus(t, resp, http.StatusCreated)
+	resp.Body.Close()
+
+	resp = post(t, ts.URL+"/apis/networking.k8s.io/v1/namespaces/default/ingresses",
+		ingressBody("default", "web", "example.com", "web", 80))
+	assertStatus(t, resp, http.StatusCreated)
+	resp.Body.Close()
+
+	// Running but not Ready: no backend, so the fallback stays.
+	setPodReady(t, st, "default", "web-0", false)
+	srv.RegenerateIngressConfigs("default")
+	cfg := readTraefikConfig(t, traefikDir, "default", "web")
+	if strings.Contains(cfg, "://web-0") {
+		t.Errorf("Running pod with Ready=False used as backend:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, "localhost:80") {
+		t.Errorf("expected fallback while the pod is not ready:\n%s", cfg)
+	}
+
+	// Ready again: the pod is a backend.
+	setPodReady(t, st, "default", "web-0", true)
+	srv.RegenerateIngressConfigs("default")
+	cfg = readTraefikConfig(t, traefikDir, "default", "web")
+	if !strings.Contains(cfg, `- url: "http://web-0.default:8080"`) {
+		t.Errorf("Ready pod missing from backends:\n%s", cfg)
+	}
+}
+
 // TestIngressNamedTargetPort: a string targetPort resolves through the
 // container port name, not just numbers.
 func TestIngressNamedTargetPort(t *testing.T) {
-	ts, traefikDir := ingressTestServer(t)
+	ts, traefikDir, st, srv := ingressTestEnv(t)
 
 	body := map[string]interface{}{
 		"apiVersion": "v1", "kind": "Pod",
@@ -3713,6 +3778,8 @@ func TestIngressNamedTargetPort(t *testing.T) {
 		ingressBody("default", "web", "example.com", "web", 80))
 	assertStatus(t, resp, http.StatusCreated)
 	resp.Body.Close()
+
+	markPodReadyAndRegenerate(t, srv, st, "default", "named")
 
 	cfg := readTraefikConfig(t, traefikDir, "default", "web")
 	if !strings.Contains(cfg, "http://named.default:8080") {
@@ -3780,7 +3847,7 @@ func countTraefikServers(t *testing.T, dir, ns, name string) (int, []string) {
 // one Ingress, and a Traefik servers list with one DNS URL per replica,
 // <pod>.<ns>:<containerPort>, with no host publish involved.
 func TestDeploymentReplicasLoadBalancedThroughTraefik(t *testing.T) {
-	ts, traefikDir := ingressTestServer(t)
+	ts, traefikDir, st, srv := ingressTestEnv(t)
 
 	postDeployment(t, ts.URL, "default", "web", 3, map[string]string{"app": "web"})
 
@@ -3800,6 +3867,8 @@ func TestDeploymentReplicasLoadBalancedThroughTraefik(t *testing.T) {
 		ingressBody("default", "web", "example.com", "web", 80))
 	assertStatus(t, resp, http.StatusCreated)
 	resp.Body.Close()
+
+	markDeploymentPodsReady(t, st, srv, "default", "web", 3)
 
 	n, urls := countTraefikServers(t, traefikDir, "default", "web")
 	if n != 3 {
@@ -3827,8 +3896,9 @@ func TestDeploymentReplicasLoadBalancedThroughTraefik(t *testing.T) {
 		t.Fatalf("expected 1 server after scale-down, got %d", n)
 	}
 
-	// Scale back to 3: three distinct servers again (freed ports reused).
+	// Scale back to 3: the new replicas become backends once they are ready.
 	patchDeploymentScale(t, ts.URL, "default", "web", 3)
+	markDeploymentPodsReady(t, st, srv, "default", "web", 3)
 	n, urls = countTraefikServers(t, traefikDir, "default", "web")
 	if n != 3 {
 		t.Fatalf("expected 3 servers after scale-up, got %d: %v", n, urls)
@@ -5179,7 +5249,7 @@ func TestUnchangedDeploymentReapplyDoesNotRewrite(t *testing.T) {
 // pod with the same hostIP and hostPort is dialed by its cluster DNS name
 // instead (tic-090e).
 func TestIngressBackendHonorsHostIPOnlyOnHostNetwork(t *testing.T) {
-	ts, traefikDir := ingressTestServer(t)
+	ts, traefikDir, st, srv := ingressTestEnv(t)
 
 	for _, p := range []struct {
 		name        string
@@ -5225,6 +5295,11 @@ func TestIngressBackendHonorsHostIPOnlyOnHostNetwork(t *testing.T) {
 		ingressBody("default", "mail", "mail.example.com", "mail", 80))
 	assertStatus(t, resp, http.StatusCreated)
 	resp.Body.Close()
+
+	for _, name := range []string{"own-ip", "wildcard", "podnet"} {
+		markPodReady(t, st, "default", name)
+	}
+	srv.RegenerateIngressConfigs("default")
 
 	cfg := readTraefikConfig(t, traefikDir, "default", "mail")
 	for _, want := range []string{

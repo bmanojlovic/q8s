@@ -53,6 +53,7 @@ func TestIngressBackendServersDNSForDeployment(t *testing.T) {
 	if _, err := st.CreatePod(pod); err != nil {
 		t.Fatal(err)
 	}
+	markPodReady(t, st, pod.Namespace, pod.Name)
 	if _, err := st.CreateService(webService("default")); err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +96,7 @@ func TestIngressBackendServersNonHostNetworkIgnoresHostPort(t *testing.T) {
 	if _, err := st.CreatePod(pod); err != nil {
 		t.Fatal(err)
 	}
+	markPodReady(t, st, pod.Namespace, pod.Name)
 	if _, err := st.CreateService(webService("default")); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +126,7 @@ func TestIngressBackendServersHostNetworkWithoutHostPort(t *testing.T) {
 	if _, err := st.CreatePod(pod); err != nil {
 		t.Fatal(err)
 	}
+	markPodReady(t, st, pod.Namespace, pod.Name)
 	if _, err := st.CreateService(webService("default")); err != nil {
 		t.Fatal(err)
 	}
@@ -151,6 +154,7 @@ func TestReconcileIngressConfigsRewritesStaleFiles(t *testing.T) {
 	if _, err := st.CreatePod(pod); err != nil {
 		t.Fatal(err)
 	}
+	markPodReady(t, st, pod.Namespace, pod.Name)
 	if _, err := st.CreateService(webService("default")); err != nil {
 		t.Fatal(err)
 	}

@@ -7793,10 +7793,11 @@ func (s *Server) serviceBackendTargets(ns, svcName string, svcPort int32, portNa
 		if !matchesEqualitySelector(pod.Labels, svc.Spec.Selector) {
 			continue
 		}
-		// Endpoints-like liveness: terminal pods no longer have a listener
-		// behind their port, so they leave the rotation (their published
-		// port only binds while the container runs anyway).
-		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+		// As Kubernetes Endpoints: only a Running pod with Ready=True is a
+		// backend. A terminal pod, a pod whose container exited and is
+		// waiting to restart (CrashLoopBackOff) and a pod not yet ready
+		// leave the rotation, the same rule the Service DNAT uses.
+		if !svcnet.PodReady(pod) {
 			continue
 		}
 		for _, c := range pod.Spec.Containers {
