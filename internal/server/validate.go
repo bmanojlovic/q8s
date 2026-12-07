@@ -793,6 +793,7 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec, values ...podSpecVa
 			validation.fieldPath = "spec"
 		}
 	}
+	defaultPodSpec(spec, !strings.HasPrefix(kind, "job") && !strings.HasPrefix(kind, "cronjob"))
 	defaultHostNetworkHostPorts(spec)
 	if err := validateHostNetworkHostPorts(validation.fieldPath, spec); err != nil {
 		return err

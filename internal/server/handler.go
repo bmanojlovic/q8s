@@ -1060,12 +1060,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			return
 		}
 		s.warnNodeSelectorNotEnforced(w, &pod.Spec)
-		// k8s defaulting: an unset restartPolicy is Always. Without this,
-		// empty reached the quadlet generator, whose defensive Never
-		// handling would strand the pod after a clean exit 0.
-		if pod.Spec.RestartPolicy == "" {
-			pod.Spec.RestartPolicy = corev1.RestartPolicyAlways
-		}
+		defaultPod(&pod)
 		if err := validateName("namespace", pod.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -1206,9 +1201,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		// The fixed pod address belongs to the pod, not to a patch body.
 		patched.Status.PodIP = pod.Status.PodIP
 		patched.Status.PodIPs = pod.Status.PodIPs
-		if patched.Spec.RestartPolicy == "" {
-			patched.Spec.RestartPolicy = corev1.RestartPolicyAlways
-		}
+		defaultPod(&patched)
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
 			return
 		}
@@ -1635,6 +1628,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 		if !s.objectIdentityMatchesURL(w, &svc, ns, "") {
 			return
 		}
+		defaultService(&svc)
 		if err := validateName("namespace", svc.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -1700,6 +1694,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 		if !s.objectIdentityMatchesURL(w, &updated, ns, name) {
 			return
 		}
+		defaultService(&updated)
 		if err := validateName("namespace", updated.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -1763,6 +1758,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
 			return
 		}
+		defaultService(&patched)
 		if err := validateName("namespace", patched.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -2959,6 +2955,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		if !s.objectIdentityMatchesURL(w, &dep, ns, "") {
 			return
 		}
+		defaultDeployment(&dep)
 		s.warnNodeSelectorNotEnforced(w, &dep.Spec.Template.Spec)
 		if err := validateName("namespace", dep.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
@@ -3023,6 +3020,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		if !s.objectIdentityMatchesURL(w, &dep, ns, name) {
 			return
 		}
+		defaultDeployment(&dep)
 		s.warnNodeSelectorNotEnforced(w, &dep.Spec.Template.Spec)
 		if err := validateName("namespace", dep.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
@@ -3117,6 +3115,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
 			return
 		}
+		defaultDeployment(&patched)
 		s.warnNodeSelectorNotEnforced(w, &patched.Spec.Template.Spec)
 		if err := validateName("namespace", patched.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
@@ -3253,6 +3252,7 @@ func (s *Server) handleDeploymentScale(w http.ResponseWriter, r *http.Request, n
 				dep.Spec.Replicas = patch.Spec.Replicas
 			}
 		}
+		defaultDeployment(dep)
 		if err := validatePodAnnotations("deployment", &dep.Spec.Template.Spec, dep.Spec.Template.Labels, dep.Spec.Template.Annotations, deploymentReplicas(dep)); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
@@ -3678,6 +3678,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		if !s.objectIdentityMatchesURL(w, &job, ns, "") {
 			return
 		}
+		defaultJob(&job)
 		if err := validateName("namespace", job.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -3739,6 +3740,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		if !s.objectIdentityMatchesURL(w, &job, ns, name) {
 			return
 		}
+		defaultJob(&job)
 		if err := validateName("namespace", job.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -3780,6 +3782,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		// labels added at create time cannot be removed by a PUT.
 		ensureJobPodIdentity(&job)
 		ensureJobPodIdentity(existing)
+		defaultJob(existing)
 		// A Job's pod template is immutable, as in Kubernetes. Only
 		// metadata (labels, annotations) can change through a PUT.
 		if !equality.Semantic.DeepEqual(job.Spec.Template, existing.Spec.Template) {
@@ -3841,6 +3844,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
 			return
 		}
+		defaultJob(&patched)
 		if err := validateName("namespace", patched.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -3971,6 +3975,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 		if !s.objectIdentityMatchesURL(w, &cj, ns, "") {
 			return
 		}
+		defaultCronJob(&cj)
 		if err := validateName("namespace", cj.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -4027,6 +4032,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 		if !s.objectIdentityMatchesURL(w, &cj, ns, name) {
 			return
 		}
+		defaultCronJob(&cj)
 		if err := validateName("namespace", cj.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
@@ -4120,6 +4126,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
 			return
 		}
+		defaultCronJob(&patched)
 		if err := validateName("namespace", patched.Namespace); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return

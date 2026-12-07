@@ -149,6 +149,7 @@ func (s *Server) daemonSetsWithStatus(ns string) []*appsv1.DaemonSet {
 // validateDaemonSetWrite runs every check a Deployment write runs, on the
 // Deployment the DaemonSet converts to.
 func (s *Server) validateDaemonSetWrite(w http.ResponseWriter, r *http.Request, dep *appsv1.Deployment) bool {
+	defaultDaemonSet(dep)
 	if err := validateName("namespace", dep.Namespace); err != nil {
 		s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 		return false
