@@ -205,8 +205,23 @@ func patchSet(cur interface{}, segs []string, value interface{}, add bool) (inte
 			return append(c, value), nil
 		}
 		i, err := strconv.Atoi(seg)
+		if len(segs) == 1 && add && err == nil && i == len(c) {
+			// RFC 6902: add at index len(array) appends.
+			return append(c, value), nil
+		}
 		if err != nil || i < 0 || i >= len(c) {
 			return nil, fmt.Errorf("no array element %q", seg)
+		}
+		if len(segs) == 1 {
+			if add {
+				// RFC 6902: add at an index inserts before that element.
+				out := make([]interface{}, 0, len(c)+1)
+				out = append(out, c[:i]...)
+				out = append(out, value)
+				return append(out, c[i:]...), nil
+			}
+			c[i] = value
+			return c, nil
 		}
 		newChild, err := patchSet(c[i], segs[1:], value, add)
 		if err != nil {

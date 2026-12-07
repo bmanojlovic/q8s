@@ -75,3 +75,35 @@ func TestApplyJSONPatchEscapedKeys(t *testing.T) {
 		t.Fatalf("unexpected data: %v", data)
 	}
 }
+
+// TestApplyJSONPatchArrayElement: replace of a whole array element (what
+// Terraform sends for /rules/0 of a ClusterRole) and add at an index, which
+// inserts, as RFC 6902 and the Kubernetes API server do.
+func TestApplyJSONPatchArrayElement(t *testing.T) {
+	doc := map[string]interface{}{
+		"rules": []interface{}{
+			map[string]interface{}{"verbs": []interface{}{"get"}},
+			map[string]interface{}{"verbs": []interface{}{"list"}},
+		},
+	}
+	patch := []map[string]interface{}{
+		{"op": "replace", "path": "/rules/0", "value": map[string]interface{}{"verbs": []interface{}{"get", "patch"}}},
+		{"op": "add", "path": "/rules/1", "value": "inserted"},
+		{"op": "add", "path": "/rules/3", "value": "appended"},
+	}
+	if err := applyJSONPatch(doc, patch); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	want := []interface{}{
+		map[string]interface{}{"verbs": []interface{}{"get", "patch"}},
+		"inserted",
+		map[string]interface{}{"verbs": []interface{}{"list"}},
+		"appended",
+	}
+	if !reflect.DeepEqual(doc["rules"], want) {
+		t.Fatalf("rules = %v", doc["rules"])
+	}
+	if err := applyJSONPatch(doc, []map[string]interface{}{{"op": "replace", "path": "/rules/9", "value": "x"}}); err == nil {
+		t.Fatal("replace past the end must fail")
+	}
+}
