@@ -191,6 +191,10 @@ func (s *Server) handleRBACAllNamespaced(w http.ResponseWriter, r *http.Request,
 // --- Roles ---
 
 func (s *Server) handleRoles(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
@@ -232,6 +236,16 @@ func (s *Server) handleRoles(w http.ResponseWriter, r *http.Request, ns, name st
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			if _, err := s.config.Store.GetRole(ns, role.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"role %q already exists in namespace %q", role.Name, ns)
+				return
+			}
+			s.dryRunCreated(&role)
+			encode(w, &role, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateRole(&role)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -260,6 +274,16 @@ func (s *Server) handleRoles(w http.ResponseWriter, r *http.Request, ns, name st
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			existing, err := s.config.Store.GetRole(ns, name)
+			if err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			s.dryRunUpdated(&role, existing)
+			encode(w, &role, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateRole(&role)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
@@ -282,6 +306,11 @@ func (s *Server) handleRoles(w http.ResponseWriter, r *http.Request, ns, name st
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&patched, existing)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateRole(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -294,6 +323,10 @@ func (s *Server) handleRoles(w http.ResponseWriter, r *http.Request, ns, name st
 			return
 		}
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.Roles(ns)))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -305,6 +338,14 @@ func (s *Server) handleRoles(w http.ResponseWriter, r *http.Request, ns, name st
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "Role", ns, n, s.config.Store.DeleteRole)
 				})
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetRole(ns, name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.deleteKindWithPropagation(policy, "Role", ns, name, s.config.Store.DeleteRole); err != nil {
@@ -320,6 +361,10 @@ func (s *Server) handleRoles(w http.ResponseWriter, r *http.Request, ns, name st
 // --- RoleBindings ---
 
 func (s *Server) handleRoleBindings(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
@@ -361,6 +406,16 @@ func (s *Server) handleRoleBindings(w http.ResponseWriter, r *http.Request, ns, 
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			if _, err := s.config.Store.GetRoleBinding(ns, rb.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"rolebinding %q already exists in namespace %q", rb.Name, ns)
+				return
+			}
+			s.dryRunCreated(&rb)
+			encode(w, &rb, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateRoleBinding(&rb)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -394,6 +449,11 @@ func (s *Server) handleRoleBindings(w http.ResponseWriter, r *http.Request, ns, 
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&rb, existing)
+			encode(w, &rb, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateRoleBinding(&rb)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
@@ -416,6 +476,11 @@ func (s *Server) handleRoleBindings(w http.ResponseWriter, r *http.Request, ns, 
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&patched, existing)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateRoleBinding(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -428,6 +493,10 @@ func (s *Server) handleRoleBindings(w http.ResponseWriter, r *http.Request, ns, 
 			return
 		}
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.RoleBindings(ns)))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -439,6 +508,14 @@ func (s *Server) handleRoleBindings(w http.ResponseWriter, r *http.Request, ns, 
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "RoleBinding", ns, n, s.config.Store.DeleteRoleBinding)
 				})
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetRoleBinding(ns, name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.deleteKindWithPropagation(policy, "RoleBinding", ns, name, s.config.Store.DeleteRoleBinding); err != nil {
@@ -454,6 +531,10 @@ func (s *Server) handleRoleBindings(w http.ResponseWriter, r *http.Request, ns, 
 // --- ClusterRoles ---
 
 func (s *Server) handleClusterRoles(w http.ResponseWriter, r *http.Request) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	name := strings.Trim(strings.TrimPrefix(r.URL.Path, "/apis/"+rbacAPIVersion+"/clusterroles"), "/")
 	switch r.Method {
 	case http.MethodGet:
@@ -481,6 +562,9 @@ func (s *Server) handleClusterRoles(w http.ResponseWriter, r *http.Request) {
 		}
 		cr.APIVersion = rbacAPIVersion
 		cr.Kind = "ClusterRole"
+		if cr.Name == "" && cr.GenerateName != "" {
+			cr.SetName(generateObjectName(cr.GenerateName))
+		}
 		if err := validateName("name", cr.Name); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
@@ -491,6 +575,16 @@ func (s *Server) handleClusterRoles(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := validateClusterRole(&cr); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetClusterRole(cr.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"clusterroles.rbac.authorization.k8s.io %q already exists", cr.Name)
+				return
+			}
+			s.dryRunCreated(&cr)
+			encode(w, &cr, http.StatusCreated)
 			return
 		}
 		created, err := s.config.Store.CreateClusterRole(&cr)
@@ -525,6 +619,16 @@ func (s *Server) handleClusterRoles(w http.ResponseWriter, r *http.Request) {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			existing, err := s.config.Store.GetClusterRole(name)
+			if err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			s.dryRunUpdated(&cr, existing)
+			encode(w, &cr, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateClusterRole(&cr)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
@@ -551,6 +655,11 @@ func (s *Server) handleClusterRoles(w http.ResponseWriter, r *http.Request) {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&patched, existing)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateClusterRole(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -559,6 +668,10 @@ func (s *Server) handleClusterRoles(w http.ResponseWriter, r *http.Request) {
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.AllClusterRoles()))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -574,6 +687,14 @@ func (s *Server) handleClusterRoles(w http.ResponseWriter, r *http.Request) {
 			s.respondStatus(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "clusterroles.rbac.authorization.k8s.io %q is read-only", name)
 			return
 		}
+		if dry {
+			if _, err := s.config.Store.GetClusterRole(name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
+			return
+		}
 		if err := s.config.Store.DeleteClusterRole(name); err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
@@ -587,6 +708,10 @@ func (s *Server) handleClusterRoles(w http.ResponseWriter, r *http.Request) {
 // --- ClusterRoleBindings ---
 
 func (s *Server) handleClusterRoleBindings(w http.ResponseWriter, r *http.Request) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	name := strings.Trim(strings.TrimPrefix(r.URL.Path, "/apis/"+rbacAPIVersion+"/clusterrolebindings"), "/")
 	switch r.Method {
 	case http.MethodGet:
@@ -614,12 +739,25 @@ func (s *Server) handleClusterRoleBindings(w http.ResponseWriter, r *http.Reques
 		}
 		crb.APIVersion = rbacAPIVersion
 		crb.Kind = "ClusterRoleBinding"
+		if crb.Name == "" && crb.GenerateName != "" {
+			crb.SetName(generateObjectName(crb.GenerateName))
+		}
 		if err := validateName("name", crb.Name); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
 		if err := validateClusterRoleBinding(&crb, nil); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetClusterRoleBinding(crb.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"clusterrolebindings.rbac.authorization.k8s.io %q already exists", crb.Name)
+				return
+			}
+			s.dryRunCreated(&crb)
+			encode(w, &crb, http.StatusCreated)
 			return
 		}
 		created, err := s.config.Store.CreateClusterRoleBinding(&crb)
@@ -651,6 +789,11 @@ func (s *Server) handleClusterRoleBindings(w http.ResponseWriter, r *http.Reques
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&crb, existing)
+			encode(w, &crb, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateClusterRoleBinding(&crb)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
@@ -673,6 +816,11 @@ func (s *Server) handleClusterRoleBindings(w http.ResponseWriter, r *http.Reques
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&patched, existing)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateClusterRoleBinding(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -681,6 +829,10 @@ func (s *Server) handleClusterRoleBindings(w http.ResponseWriter, r *http.Reques
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.AllClusterRoleBindings()))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -690,6 +842,14 @@ func (s *Server) handleClusterRoleBindings(w http.ResponseWriter, r *http.Reques
 					return names
 				},
 				func(n string) error { return s.config.Store.DeleteClusterRoleBinding(n) })
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetClusterRoleBinding(name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.config.Store.DeleteClusterRoleBinding(name); err != nil {

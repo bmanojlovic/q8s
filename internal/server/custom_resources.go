@@ -275,6 +275,10 @@ func (s *Server) getCustomResource(w http.ResponseWriter, r *http.Request, def *
 }
 
 func (s *Server) createCustomResource(w http.ResponseWriter, r *http.Request, def *crstore.Definition, version *crstore.Version, namespace string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	body, ok := s.readBody(w, r)
 	if !ok {
 		return
@@ -312,6 +316,16 @@ func (s *Server) createCustomResource(w http.ResponseWriter, r *http.Request, de
 			return
 		}
 	}
+	if dry {
+		created, err := s.config.CRStore.PreviewCreateObject(def.Group, def.Plural, &obj)
+		if err != nil {
+			s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
+			return
+		}
+		normalizeCustomObject(created, def.Group, version.Name, def.Kind)
+		writeJSON(w, http.StatusCreated, created)
+		return
+	}
 	created, err := s.config.CRStore.CreateObject(def.Group, def.Plural, &obj)
 	if err != nil {
 		s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
@@ -322,6 +336,10 @@ func (s *Server) createCustomResource(w http.ResponseWriter, r *http.Request, de
 }
 
 func (s *Server) updateCustomResource(w http.ResponseWriter, r *http.Request, def *crstore.Definition, version *crstore.Version, namespace, name string, statusOnly bool) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	existing, err := s.config.CRStore.GetObject(def.Group, def.Plural, namespace, name)
 	if err != nil {
 		s.respondCustomError(w, err, http.StatusNotFound, "NotFound")
@@ -358,7 +376,18 @@ func (s *Server) updateCustomResource(w http.ResponseWriter, r *http.Request, de
 	if expected == "" {
 		expected = existing.GetResourceVersion()
 	}
-	updated, err := s.config.CRStore.UpdateObject(def.Group, def.Plural, &obj, crstore.UpdateOptions{ExpectedRV: expected, StatusOnly: statusOnly, StatusSubresource: version.StatusSubresource})
+	opts := crstore.UpdateOptions{ExpectedRV: expected, StatusOnly: statusOnly, StatusSubresource: version.StatusSubresource}
+	if dry {
+		updated, err := s.config.CRStore.PreviewUpdateObject(def.Group, def.Plural, &obj, opts)
+		if err != nil {
+			s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
+			return
+		}
+		normalizeCustomObject(updated, def.Group, version.Name, def.Kind)
+		writeJSON(w, http.StatusOK, updated)
+		return
+	}
+	updated, err := s.config.CRStore.UpdateObject(def.Group, def.Plural, &obj, opts)
 	if err != nil {
 		s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
 		return
@@ -368,6 +397,10 @@ func (s *Server) updateCustomResource(w http.ResponseWriter, r *http.Request, de
 }
 
 func (s *Server) patchCustomResource(w http.ResponseWriter, r *http.Request, def *crstore.Definition, version *crstore.Version, namespace, name string, statusOnly bool) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	existing, err := s.config.CRStore.GetObject(def.Group, def.Plural, namespace, name)
 	if err != nil {
 		s.respondCustomError(w, err, http.StatusNotFound, "NotFound")
@@ -394,7 +427,18 @@ func (s *Server) patchCustomResource(w http.ResponseWriter, r *http.Request, def
 	if expected == "" {
 		expected = existing.GetResourceVersion()
 	}
-	updated, err := s.config.CRStore.UpdateObject(def.Group, def.Plural, patched, crstore.UpdateOptions{ExpectedRV: expected, StatusOnly: statusOnly, StatusSubresource: version.StatusSubresource})
+	opts := crstore.UpdateOptions{ExpectedRV: expected, StatusOnly: statusOnly, StatusSubresource: version.StatusSubresource}
+	if dry {
+		updated, err := s.config.CRStore.PreviewUpdateObject(def.Group, def.Plural, patched, opts)
+		if err != nil {
+			s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
+			return
+		}
+		normalizeCustomObject(updated, def.Group, version.Name, def.Kind)
+		writeJSON(w, http.StatusOK, updated)
+		return
+	}
+	updated, err := s.config.CRStore.UpdateObject(def.Group, def.Plural, patched, opts)
 	if err != nil {
 		s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
 		return
@@ -404,6 +448,20 @@ func (s *Server) patchCustomResource(w http.ResponseWriter, r *http.Request, def
 }
 
 func (s *Server) deleteCustomResource(w http.ResponseWriter, r *http.Request, def *crstore.Definition, version *crstore.Version, namespace, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
+	if dry {
+		deleted, err := s.config.CRStore.PreviewDeleteObject(def.Group, def.Plural, namespace, name)
+		if err != nil {
+			s.respondCustomError(w, err, http.StatusNotFound, "NotFound")
+			return
+		}
+		normalizeCustomObject(deleted, def.Group, version.Name, def.Kind)
+		writeJSON(w, http.StatusOK, deleted)
+		return
+	}
 	deleted, err := s.config.CRStore.DeleteObject(def.Group, def.Plural, namespace, name)
 	if err != nil {
 		s.respondCustomError(w, err, http.StatusNotFound, "NotFound")

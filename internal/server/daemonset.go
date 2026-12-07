@@ -245,6 +245,11 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 		defer release()
 	}
 
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
+
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
@@ -283,6 +288,16 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 		}
 		unlock := s.lockObject("Deployment", ns, dep.Name)
 		defer unlock()
+		if dry {
+			if _, gerr := s.config.Store.GetDeployment(dep.Namespace, dep.Name); gerr == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"a DaemonSet or Deployment named %q already exists in namespace %q; a DaemonSet and a Deployment cannot share a name", dep.Name, dep.Namespace)
+				return
+			}
+			s.dryRunDeploymentCreated(dep)
+			encode(w, s.withDaemonSetStatus(dep), http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateDeployment(dep)
 		if err != nil {
 			if _, gerr := s.config.Store.GetDeployment(dep.Namespace, dep.Name); gerr == nil {
@@ -318,6 +333,11 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 		existing, err := s.config.Store.GetDeployment(ns, name)
 		if err != nil || !isDaemonSetDeployment(existing) {
 			s.respondStatus(w, http.StatusNotFound, "NotFound", "daemonset %q not found in namespace %q", name, ns)
+			return
+		}
+		if dry {
+			s.dryRunDeploymentUpdated(dep, existing)
+			encode(w, s.withDaemonSetStatus(dep), http.StatusOK)
 			return
 		}
 		oldR := deploymentReplicas(existing)
@@ -381,6 +401,11 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 		if !s.validateDaemonSetWrite(w, r, patched) {
 			return
 		}
+		if dry {
+			s.dryRunDeploymentUpdated(patched, dep)
+			encode(w, s.withDaemonSetStatus(patched), http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateDeployment(patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -391,10 +416,6 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 		s.svcProxyChanged()
 		encode(w, s.withDaemonSetStatus(updated), http.StatusOK)
 	case http.MethodDelete:
-		dry, ok := s.dryRunWrite(w, r)
-		if !ok {
-			return
-		}
 		policy, ok := s.deletePropagation(w, r)
 		if !ok {
 			return

@@ -344,6 +344,10 @@ func (s *Server) handleNodeGet(w http.ResponseWriter, r *http.Request) {
 // change to a built-in label or to spec/status is refused with 422, and a PUT
 // carrying a stale resourceVersion is refused with 409.
 func (s *Server) handleNodeWrite(w http.ResponseWriter, r *http.Request, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	unlock := s.lockObject("Node", "", name)
 	defer unlock()
 
@@ -487,6 +491,10 @@ func (s *Server) handleNodeWrite(w http.ResponseWriter, r *http.Request, name st
 	}
 	if err := validateAnnotations("metadata.annotations", desired.Annotations); err != nil {
 		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+		return
+	}
+	if dry {
+		encode(w, desired, http.StatusOK)
 		return
 	}
 	if s.config.Store == nil {

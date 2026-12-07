@@ -319,10 +319,7 @@ data:
   a: b
 `)
 		defer resp.Body.Close()
-		assertStatus(t, resp, http.StatusBadRequest)
-		if msg := statusMessage(t, resp); !strings.Contains(msg, "dryRun is") {
-			t.Fatalf("message = %q", msg)
-		}
+		assertStatus(t, resp, http.StatusCreated)
 		resp = get(t, ts.URL+"/api/v1/namespaces/default/configmaps/applied")
 		assertStatus(t, resp, http.StatusNotFound)
 		resp.Body.Close()

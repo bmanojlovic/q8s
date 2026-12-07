@@ -47,6 +47,10 @@ func unmarshalTraefikStrict(data []byte, obj interface{}) error {
 // --- Middleware API ---
 
 func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
@@ -91,6 +95,16 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 		if s.rejectHostAccess(w, r, "Middleware", ns, mw.Name, forwardAuthHostAccessReasons(&mw)) {
 			return
 		}
+		if dry {
+			if _, err := s.config.Store.GetMiddleware(ns, mw.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"middleware %q already exists in namespace %q", mw.Name, ns)
+				return
+			}
+			s.dryRunCreated(&mw)
+			encode(w, &mw, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateMiddleware(&mw)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -121,6 +135,16 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 			return
 		}
 		if s.rejectHostAccess(w, r, "Middleware", ns, mw.Name, forwardAuthHostAccessReasons(&mw)) {
+			return
+		}
+		if dry {
+			existing, err := s.config.Store.GetMiddleware(ns, name)
+			if err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			s.dryRunUpdated(&mw, existing)
+			encode(w, &mw, http.StatusOK)
 			return
 		}
 		updated, err := s.config.Store.UpdateMiddleware(&mw)
@@ -154,6 +178,11 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 		if s.rejectHostAccess(w, r, "Middleware", ns, mw.Name, forwardAuthHostAccessReasons(mw)) {
 			return
 		}
+		if dry {
+			s.dryRunUpdated(mw, existing)
+			encode(w, mw, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateMiddleware(mw)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -167,6 +196,10 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 			return
 		}
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.Middlewares(ns)))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -178,6 +211,14 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "Middleware", ns, n, s.deleteMiddlewareByName)
 				})
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetMiddleware(ns, name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.deleteKindWithPropagation(policy, "Middleware", ns, name, s.deleteMiddlewareByName); err != nil {
@@ -193,6 +234,10 @@ func (s *Server) handleMiddlewares(w http.ResponseWriter, r *http.Request, ns, n
 // --- TLSOption API ---
 
 func (s *Server) handleTLSOptions(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
@@ -234,6 +279,16 @@ func (s *Server) handleTLSOptions(w http.ResponseWriter, r *http.Request, ns, na
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			if _, err := s.config.Store.GetTLSOption(ns, opt.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"tlsoption %q already exists in namespace %q", opt.Name, ns)
+				return
+			}
+			s.dryRunCreated(&opt)
+			encode(w, &opt, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateTLSOption(&opt)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -261,6 +316,16 @@ func (s *Server) handleTLSOptions(w http.ResponseWriter, r *http.Request, ns, na
 		}
 		if err := validateTLSOption(&opt); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if dry {
+			existing, err := s.config.Store.GetTLSOption(ns, name)
+			if err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			s.dryRunUpdated(&opt, existing)
+			encode(w, &opt, http.StatusOK)
 			return
 		}
 		updated, err := s.config.Store.UpdateTLSOption(&opt)
@@ -291,6 +356,11 @@ func (s *Server) handleTLSOptions(w http.ResponseWriter, r *http.Request, ns, na
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(opt, existing)
+			encode(w, opt, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateTLSOption(opt)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -304,6 +374,10 @@ func (s *Server) handleTLSOptions(w http.ResponseWriter, r *http.Request, ns, na
 			return
 		}
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.TLSOptions(ns)))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -315,6 +389,14 @@ func (s *Server) handleTLSOptions(w http.ResponseWriter, r *http.Request, ns, na
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "TLSOption", ns, n, s.deleteTLSOptionByName)
 				})
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetTLSOption(ns, name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.deleteKindWithPropagation(policy, "TLSOption", ns, name, s.deleteTLSOptionByName); err != nil {
@@ -330,6 +412,10 @@ func (s *Server) handleTLSOptions(w http.ResponseWriter, r *http.Request, ns, na
 // --- IngressRouteTCP API ---
 
 func (s *Server) handleIngressRouteTCPs(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
@@ -375,6 +461,16 @@ func (s *Server) handleIngressRouteTCPs(w http.ResponseWriter, r *http.Request, 
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
+		if dry {
+			if _, err := s.config.Store.GetIngressRouteTCP(ns, irt.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"ingressroutetcp %q already exists in namespace %q", irt.Name, ns)
+				return
+			}
+			s.dryRunCreated(&irt)
+			encode(w, &irt, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateIngressRouteTCP(&irt)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -406,6 +502,16 @@ func (s *Server) handleIngressRouteTCPs(w http.ResponseWriter, r *http.Request, 
 		}
 		if err := s.ingressRouteTCPConflict(&irt); err != nil {
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
+			return
+		}
+		if dry {
+			existing, err := s.config.Store.GetIngressRouteTCP(ns, name)
+			if err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			s.dryRunUpdated(&irt, existing)
+			encode(w, &irt, http.StatusOK)
 			return
 		}
 		updated, err := s.config.Store.UpdateIngressRouteTCP(&irt)
@@ -440,6 +546,11 @@ func (s *Server) handleIngressRouteTCPs(w http.ResponseWriter, r *http.Request, 
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(irt, existing)
+			encode(w, irt, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateIngressRouteTCP(irt)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -453,6 +564,10 @@ func (s *Server) handleIngressRouteTCPs(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.IngressRouteTCPs(ns)))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -464,6 +579,14 @@ func (s *Server) handleIngressRouteTCPs(w http.ResponseWriter, r *http.Request, 
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "IngressRouteTCP", ns, n, s.deleteIngressRouteTCPByName)
 				})
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetIngressRouteTCP(ns, name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.deleteKindWithPropagation(policy, "IngressRouteTCP", ns, name, s.deleteIngressRouteTCPByName); err != nil {

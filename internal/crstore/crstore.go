@@ -712,6 +712,124 @@ func (s *Store) DeleteCRD(name string) (*unstructured.Unstructured, error) {
 	return deletedCRD.DeepCopy(), nil
 }
 
+// PreviewCreateCRD computes the CRD a create would store, including its
+// server-assigned status, without establishing it or touching the store.
+func (s *Store) PreviewCreateCRD(obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	def, err := ValidateCRD(obj)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	name := obj.GetName()
+	if _, ok := s.crds[name]; ok {
+		return nil, fmt.Errorf("%w: customresourcedefinitions %q already exists", ErrAlreadyExists, name)
+	}
+	if current := s.byGroupPlural[def.Group+"/"+def.Plural]; current != nil {
+		return nil, fmt.Errorf("%w: a CustomResourceDefinition for %s/%s already exists (%s)", ErrAlreadyExists, def.Group, def.Plural, current.Name)
+	}
+	if current := s.byGroupKind[def.Group+"/"+def.Kind]; current != nil {
+		return nil, fmt.Errorf("%w: a CustomResourceDefinition for kind %s in group %s already exists (%s)", ErrAlreadyExists, def.Kind, def.Group, current.Name)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	created := obj.DeepCopy()
+	setTypeMeta(created, "apiextensions.k8s.io/v1", "CustomResourceDefinition")
+	setMetadataString(created, "creationTimestamp", now)
+	setMetadataString(created, "uid", string(types.UID(newUID())))
+	setMetadataInt(created, "generation", 1)
+	setMetadataString(created, "resourceVersion", strconv.Itoa(s.rv+1))
+	setCRDStatus(created, def, now)
+	return created, nil
+}
+
+// PreviewUpdateCRD computes the CRD an update would store without writing it.
+func (s *Store) PreviewUpdateCRD(obj *unstructured.Unstructured, expectedRV string) (*unstructured.Unstructured, error) {
+	def, err := ValidateCRD(obj)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	name := obj.GetName()
+	existing, ok := s.crds[name]
+	if !ok {
+		return nil, fmt.Errorf("%w: customresourcedefinitions %q not found", ErrNotFound, name)
+	}
+	if expectedRV != "" && existing.GetResourceVersion() != expectedRV {
+		return nil, fmt.Errorf("%w: Operation cannot be fulfilled on customresourcedefinitions.apiextensions.k8s.io %q: the object has been modified; please apply your changes to the latest version and try again", ErrConflict, name)
+	}
+	if old := s.defs[name]; old != nil {
+		if old.Group != def.Group || old.Plural != def.Plural || old.Kind != def.Kind {
+			return nil, fmt.Errorf("%w: spec.group, spec.names.plural and spec.names.kind are immutable", ErrInvalid)
+		}
+		if old.Scope != def.Scope {
+			return nil, fmt.Errorf("%w: spec.scope: Invalid value: %q: field is immutable", ErrInvalid, def.Scope)
+		}
+	}
+	updated := obj.DeepCopy()
+	setTypeMeta(updated, "apiextensions.k8s.io/v1", "CustomResourceDefinition")
+	updated.SetUID(existing.GetUID())
+	setMetadataString(updated, "creationTimestamp", existing.GetCreationTimestamp().UTC().Format(time.RFC3339))
+	if status, ok := existing.Object["status"]; ok {
+		updated.Object["status"] = deepCopyJSON(status)
+	} else {
+		delete(updated.Object, "status")
+	}
+	specChanged := !jsonValueEqual(nestedValue(existing.Object, "spec"), nestedValue(updated.Object, "spec"))
+	if serverObjectUnchanged(existing, updated) {
+		return existing.DeepCopy(), nil
+	}
+	generation := int64(1)
+	if n, ok := metadataInt(existing.Object, "generation"); ok {
+		generation = n
+	}
+	if specChanged {
+		generation++
+	}
+	setMetadataInt(updated, "generation", generation)
+	setMetadataString(updated, "resourceVersion", strconv.Itoa(s.rv+1))
+	return updated, nil
+}
+
+// PreviewUpdateCRDStatus computes the CRD a status write would store without
+// writing it.
+func (s *Store) PreviewUpdateCRDStatus(name string, status map[string]interface{}, expectedRV string) (*unstructured.Unstructured, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	existing, ok := s.crds[name]
+	if !ok {
+		return nil, fmt.Errorf("%w: customresourcedefinitions %q not found", ErrNotFound, name)
+	}
+	if expectedRV != "" && existing.GetResourceVersion() != expectedRV {
+		return nil, fmt.Errorf("%w: Operation cannot be fulfilled on customresourcedefinitions.apiextensions.k8s.io %q: the object has been modified; please apply your changes to the latest version and try again", ErrConflict, name)
+	}
+	updated := existing.DeepCopy()
+	if status == nil {
+		delete(updated.Object, "status")
+	} else {
+		updated.Object["status"] = status
+	}
+	if serverObjectUnchanged(existing, updated) {
+		return existing.DeepCopy(), nil
+	}
+	setMetadataString(updated, "resourceVersion", strconv.Itoa(s.rv+1))
+	return updated, nil
+}
+
+// PreviewDeleteCRD computes the CRD a delete would return without removing it
+// or any of its objects.
+func (s *Store) PreviewDeleteCRD(name string) (*unstructured.Unstructured, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	existing, ok := s.crds[name]
+	if !ok {
+		return nil, fmt.Errorf("%w: customresourcedefinitions %q not found", ErrNotFound, name)
+	}
+	deleted := existing.DeepCopy()
+	setMetadataString(deleted, "resourceVersion", strconv.Itoa(s.rv+1))
+	return deleted, nil
+}
+
 // ListObjects returns deep copies of every object of group/plural in namespace.
 // An empty namespace lists across all namespaces.
 func (s *Store) ListObjects(group, plural, namespace string) []*unstructured.Unstructured {
@@ -920,6 +1038,106 @@ func (s *Store) DeleteObject(group, plural, namespace, name string) (*unstructur
 	delete(s.objects, key)
 	s.appendEventLocked("DELETED", deleted, newRV, group, plural, namespace)
 	return deleted.DeepCopy(), nil
+}
+
+// PreviewCreateObject computes the object a create would store, including
+// server-assigned metadata, without changing the store, the resource version,
+// the watch or the persisted files.
+func (s *Store) PreviewCreateObject(group, plural string, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	namespace := s.storageNamespaceLocked(group, plural, obj.GetNamespace())
+	key := objectKey{group: group, plural: plural, namespace: namespace, name: obj.GetName()}
+	if _, ok := s.objects[key]; ok {
+		return nil, fmt.Errorf("%w: %s %q already exists", ErrAlreadyExists, plural, obj.GetName())
+	}
+	created := obj.DeepCopy()
+	created.SetNamespace(namespace)
+	setMetadataString(created, "uid", string(types.UID(newUID())))
+	setMetadataString(created, "creationTimestamp", time.Now().UTC().Format(time.RFC3339))
+	setMetadataInt(created, "generation", 1)
+	setMetadataString(created, "resourceVersion", strconv.Itoa(s.rv+1))
+	return created, nil
+}
+
+// PreviewUpdateObject computes the object an update would store, including
+// server-owned fields and the generation bump, without writing anything.
+func (s *Store) PreviewUpdateObject(group, plural string, obj *unstructured.Unstructured, opts UpdateOptions) (*unstructured.Unstructured, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	namespace := s.storageNamespaceLocked(group, plural, obj.GetNamespace())
+	key := objectKey{group: group, plural: plural, namespace: namespace, name: obj.GetName()}
+	existing, ok := s.objects[key]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s %q not found", ErrNotFound, plural, obj.GetName())
+	}
+	if opts.ExpectedRV != "" && existing.GetResourceVersion() != opts.ExpectedRV {
+		return nil, fmt.Errorf("%w: Operation cannot be fulfilled on %s %q: the object has been modified; please apply your changes to the latest version and try again", ErrConflict, plural, obj.GetName())
+	}
+
+	var updated *unstructured.Unstructured
+	specChanged := false
+	if opts.StatusOnly {
+		updated = existing.DeepCopy()
+		if status, ok := obj.Object["status"]; ok {
+			updated.Object["status"] = deepCopyJSON(status)
+		} else {
+			delete(updated.Object, "status")
+		}
+	} else {
+		updated = obj.DeepCopy()
+		updated.SetName(existing.GetName())
+		updated.SetNamespace(existing.GetNamespace())
+		updated.SetUID(existing.GetUID())
+		setMetadataString(updated, "creationTimestamp", existing.GetCreationTimestamp().UTC().Format(time.RFC3339))
+		if opts.StatusSubresource {
+			if status, ok := existing.Object["status"]; ok {
+				updated.Object["status"] = deepCopyJSON(status)
+			} else {
+				delete(updated.Object, "status")
+			}
+		}
+		if ts := existing.GetDeletionTimestamp(); ts != nil {
+			setMetadataString(updated, "deletionTimestamp", ts.UTC().Format(time.RFC3339))
+		}
+		specChanged = !jsonValueEqual(generationContent(existing.Object), generationContent(updated.Object))
+	}
+
+	if existing.GetDeletionTimestamp() != nil && len(updated.GetFinalizers()) == 0 {
+		setMetadataString(updated, "resourceVersion", strconv.Itoa(s.rv+1))
+		return updated.DeepCopy(), nil
+	}
+	if serverObjectUnchanged(existing, updated) {
+		return existing.DeepCopy(), nil
+	}
+	if specChanged {
+		generation := int64(1)
+		if n, ok := metadataInt(existing.Object, "generation"); ok {
+			generation = n
+		}
+		setMetadataInt(updated, "generation", generation+1)
+	}
+	setMetadataString(updated, "resourceVersion", strconv.Itoa(s.rv+1))
+	return updated.DeepCopy(), nil
+}
+
+// PreviewDeleteObject computes the object a delete would return, including a
+// deletionTimestamp when finalizers keep it around, without deleting it.
+func (s *Store) PreviewDeleteObject(group, plural, namespace, name string) (*unstructured.Unstructured, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	namespace = s.storageNamespaceLocked(group, plural, namespace)
+	key := objectKey{group: group, plural: plural, namespace: namespace, name: name}
+	existing, ok := s.objects[key]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s %q not found", ErrNotFound, plural, name)
+	}
+	deleted := existing.DeepCopy()
+	if len(existing.GetFinalizers()) > 0 && existing.GetDeletionTimestamp() == nil {
+		setMetadataString(deleted, "deletionTimestamp", time.Now().UTC().Format(time.RFC3339))
+	}
+	setMetadataString(deleted, "resourceVersion", strconv.Itoa(s.rv+1))
+	return deleted, nil
 }
 
 // DeleteNamespace removes every custom resource in namespace. A namespace

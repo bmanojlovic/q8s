@@ -57,8 +57,11 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request, next http.H
 			"server-side apply is not supported on subresource %q", attrs.Subresource)
 		return
 	}
-	if _, ok := r.URL.Query()["dryRun"]; ok && !(attrs.IsResourceRequest && attrs.APIGroup == "" && attrs.Resource == "services") {
-		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "dryRun is not supported")
+	if _, ok := s.dryRunWrite(w, r); !ok {
+		// Only the literal value All is accepted. A dry-run apply is served
+		// by the same create-or-patch path below: the dispatched request
+		// keeps the dryRun query, so the resource handler answers with the
+		// would-be object and stores nothing.
 		return
 	}
 

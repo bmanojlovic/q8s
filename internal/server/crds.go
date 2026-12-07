@@ -189,8 +189,21 @@ func (s *Server) getCRD(w http.ResponseWriter, r *http.Request, name string) {
 }
 
 func (s *Server) createCRD(w http.ResponseWriter, r *http.Request) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	obj, ok := s.decodeCRDBody(w, r)
 	if !ok {
+		return
+	}
+	if dry {
+		created, err := s.config.CRStore.PreviewCreateCRD(obj)
+		if err != nil {
+			s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
+			return
+		}
+		writeJSON(w, http.StatusCreated, created)
 		return
 	}
 	created, err := s.config.CRStore.CreateCRD(obj)
@@ -202,6 +215,10 @@ func (s *Server) createCRD(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) updateCRD(w http.ResponseWriter, r *http.Request, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	if s.isEmbeddedCRD(name) {
 		s.respondStatus(w, http.StatusForbidden, "Forbidden", "customresourcedefinitions %q is read-only", name)
 		return
@@ -226,6 +243,15 @@ func (s *Server) updateCRD(w http.ResponseWriter, r *http.Request, name string) 
 	if expected == "" {
 		expected = existing.GetResourceVersion()
 	}
+	if dry {
+		updated, err := s.config.CRStore.PreviewUpdateCRD(obj, expected)
+		if err != nil {
+			s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+		return
+	}
 	updated, err := s.config.CRStore.UpdateCRD(obj, expected)
 	if err != nil {
 		s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
@@ -235,6 +261,10 @@ func (s *Server) updateCRD(w http.ResponseWriter, r *http.Request, name string) 
 }
 
 func (s *Server) patchCRD(w http.ResponseWriter, r *http.Request, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	if s.isEmbeddedCRD(name) {
 		s.respondStatus(w, http.StatusForbidden, "Forbidden", "customresourcedefinitions %q is read-only", name)
 		return
@@ -256,6 +286,15 @@ func (s *Server) patchCRD(w http.ResponseWriter, r *http.Request, name string) {
 	if expected == "" {
 		expected = existing.GetResourceVersion()
 	}
+	if dry {
+		updated, err := s.config.CRStore.PreviewUpdateCRD(patched, expected)
+		if err != nil {
+			s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+		return
+	}
 	updated, err := s.config.CRStore.UpdateCRD(patched, expected)
 	if err != nil {
 		s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
@@ -265,6 +304,10 @@ func (s *Server) patchCRD(w http.ResponseWriter, r *http.Request, name string) {
 }
 
 func (s *Server) updateCRDStatus(w http.ResponseWriter, r *http.Request, name string, patch bool) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	if s.isEmbeddedCRD(name) {
 		s.respondStatus(w, http.StatusForbidden, "Forbidden", "customresourcedefinitions %q is read-only", name)
 		return
@@ -293,6 +336,15 @@ func (s *Server) updateCRDStatus(w http.ResponseWriter, r *http.Request, name st
 	if expected == "" {
 		expected = existing.GetResourceVersion()
 	}
+	if dry {
+		updated, err := s.config.CRStore.PreviewUpdateCRDStatus(name, status, expected)
+		if err != nil {
+			s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+		return
+	}
 	updated, err := s.config.CRStore.UpdateCRDStatus(name, status, expected)
 	if err != nil {
 		s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")
@@ -302,8 +354,21 @@ func (s *Server) updateCRDStatus(w http.ResponseWriter, r *http.Request, name st
 }
 
 func (s *Server) deleteCRD(w http.ResponseWriter, r *http.Request, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	if s.isEmbeddedCRD(name) {
 		s.respondStatus(w, http.StatusForbidden, "Forbidden", "customresourcedefinitions %q is read-only", name)
+		return
+	}
+	if dry {
+		deleted, err := s.config.CRStore.PreviewDeleteCRD(name)
+		if err != nil {
+			s.respondCustomError(w, err, http.StatusNotFound, "NotFound")
+			return
+		}
+		writeJSON(w, http.StatusOK, deleted)
 		return
 	}
 	deleted, err := s.config.CRStore.DeleteCRD(name)

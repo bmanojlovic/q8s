@@ -128,7 +128,7 @@ func TestDryRunCollectionDeleteKeepsStore(t *testing.T) {
 	}
 }
 
-func TestDryRunRejectedOutsidePods(t *testing.T) {
+func TestDryRunConfigMapCreateDoesNotStoreOrWriteFiles(t *testing.T) {
 	st := store.New()
 	configDir := filepath.Join(t.TempDir(), "configmaps")
 	srv := newTestServerWithConfigDir(t, st, configDir)
@@ -142,13 +142,25 @@ func TestDryRunRejectedOutsidePods(t *testing.T) {
 		"data":       map[string]interface{}{"key": "value"},
 	}
 	resp := post(t, ts.URL+"/api/v1/namespaces/default/configmaps?dryRun=All", body)
-	assertStatus(t, resp, http.StatusBadRequest)
+	assertStatus(t, resp, http.StatusCreated)
+	created := decodeBody(t, resp)
+	assertKind(t, created, "ConfigMap")
+	metadata, _ := created["metadata"].(map[string]interface{})
+	if metadata["name"] != "example" {
+		t.Fatalf("metadata.name = %v", metadata["name"])
+	}
+
+	resp = get(t, ts.URL+"/api/v1/namespaces/default/configmaps/example")
+	assertStatus(t, resp, http.StatusNotFound)
 	resp.Body.Close()
 
 	if _, err := st.GetConfigMap("default", "example"); err == nil {
-		t.Fatal("rejected dry-run stored the configmap")
+		t.Fatal("dry-run stored the configmap")
 	}
 	if _, err := os.Stat(filepath.Join(configDir, "default", "example")); !os.IsNotExist(err) {
-		t.Fatalf("rejected dry-run wrote ConfigMap files: %v", err)
+		t.Fatalf("dry-run wrote ConfigMap files: %v", err)
+	}
+	if events := st.AllEvents(); len(events) != 0 {
+		t.Fatalf("dry-run recorded events: %+v", events)
 	}
 }

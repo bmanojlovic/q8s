@@ -291,6 +291,42 @@ func (s *Server) dryRunUpdated(obj, existing metav1.Object) {
 	}
 }
 
+// dryRunDeploymentCreated stamps a to-be-created Deployment the way
+// Store.CreateDeployment does: metadata plus generation 1.
+func (s *Server) dryRunDeploymentCreated(dep *appsv1.Deployment) {
+	s.dryRunCreated(dep)
+	if dep.Generation == 0 {
+		dep.Generation = 1
+	}
+}
+
+// dryRunDeploymentUpdated stamps a to-be-updated Deployment the way
+// Store.UpdateDeployment does: metadata plus a generation bumped only when the
+// spec changed.
+func (s *Server) dryRunDeploymentUpdated(dep, existing *appsv1.Deployment) {
+	s.dryRunUpdated(dep, existing)
+	if dep.Generation == 0 {
+		dep.Generation = existing.Generation
+	}
+	if !reflect.DeepEqual(dep.Spec, existing.Spec) {
+		dep.Generation = existing.Generation + 1
+	}
+}
+
+// dryRunPVCDefaults applies the defaults Store.CreatePVC applies to a new
+// claim, so a dry-run response reports the same storage class, volume name and
+// bound phase as a real create.
+func dryRunPVCDefaults(pvc *corev1.PersistentVolumeClaim) {
+	if pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName == "" {
+		class := quadlet.StorageClassStandard
+		pvc.Spec.StorageClassName = &class
+	}
+	pvc.Status.Phase = corev1.ClaimBound
+	if *pvc.Spec.StorageClassName != quadlet.StorageClassHostPath {
+		pvc.Spec.VolumeName = quadlet.PVCVolumeName(pvc.Namespace, pvc.Name)
+	}
+}
+
 // watchItem constrains a watch-eligible resource to a pointer type whose
 // element is Item, satisfying both runtime.Object (for encoding) and
 // metav1.Object (for reading name/namespace/resourceVersion when diffing).
@@ -1652,8 +1688,13 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 					"service %q already exists in namespace %q", svc.Name, ns)
 				return
 			}
-			s.dryRunCreated(&svc)
-			encode(w, &svc, http.StatusCreated)
+			prepared := svc.DeepCopy()
+			if err := s.prepareServiceNodePorts(prepared); err != nil {
+				s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
+				return
+			}
+			s.dryRunCreated(prepared)
+			encode(w, prepared, http.StatusCreated)
 			return
 		}
 		if err := s.prepareServiceNodePorts(&svc); err != nil {
@@ -1711,8 +1752,13 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 			return
 		}
 		if dry {
-			s.dryRunUpdated(&updated, svc)
-			encode(w, &updated, http.StatusOK)
+			prepared := updated.DeepCopy()
+			if err := s.prepareServiceNodePorts(prepared); err != nil {
+				s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
+				return
+			}
+			s.dryRunUpdated(prepared, svc)
+			encode(w, prepared, http.StatusOK)
 			return
 		}
 		s.updateService(w, ns, name, svc, &updated)
@@ -1775,8 +1821,13 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 			return
 		}
 		if dry {
-			s.dryRunUpdated(&patched, svc)
-			encode(w, &patched, http.StatusOK)
+			prepared := patched.DeepCopy()
+			if err := s.prepareServiceNodePorts(prepared); err != nil {
+				s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
+				return
+			}
+			s.dryRunUpdated(prepared, svc)
+			encode(w, prepared, http.StatusOK)
 			return
 		}
 		s.updateService(w, ns, name, svc, &patched)
@@ -1878,6 +1929,10 @@ func (s *Server) updateService(w http.ResponseWriter, ns, name string, previous,
 // --- PVCs ---
 
 func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	if r.Method != http.MethodGet {
 		release, ok := s.beginNamespacedWrite(w, ns, r.Method == http.MethodPost)
 		if !ok {
@@ -1931,6 +1986,17 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		unlock := s.lockObject("PersistentVolumeClaim", ns, pvc.Name)
 		defer unlock()
+		if dry {
+			if _, err := s.config.Store.GetPVC(ns, pvc.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"persistentvolumeclaim %q already exists in namespace %q", pvc.Name, ns)
+				return
+			}
+			dryRunPVCDefaults(&pvc)
+			s.dryRunCreated(&pvc)
+			encode(w, &pvc, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreatePVC(&pvc)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -1995,6 +2061,11 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 		if s.rejectHostAccess(w, r, "PersistentVolumeClaim", ns, patched.Name, pvcHostAccessReasons(&patched)) {
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&patched, pvc)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		if preparePVCUpdate(pvc, &patched) {
 			// Dropping the protection finalizer is an explicit request to
 			// finish the delete, even if a user appeared in between.
@@ -2046,6 +2117,11 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 		if s.rejectHostAccess(w, r, "PersistentVolumeClaim", ns, pvc.Name, pvcHostAccessReasons(&pvc)) {
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&pvc, existing)
+			encode(w, &pvc, http.StatusOK)
+			return
+		}
 		if preparePVCUpdate(existing, &pvc) {
 			// Dropping the protection finalizer is an explicit request to
 			// finish the delete, even if a user appeared in between.
@@ -2070,6 +2146,10 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 			return
 		}
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.PVCs(ns)))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -2081,6 +2161,14 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "PersistentVolumeClaim", ns, n, s.deletePVCByName)
 				})
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetPVC(ns, name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.deleteKindWithPropagation(policy, "PersistentVolumeClaim", ns, name, s.deletePVCByName); err != nil {
@@ -2104,6 +2192,10 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 // --- ConfigMaps ---
 
 func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	if r.Method != http.MethodGet {
 		release, ok := s.beginNamespacedWrite(w, ns, r.Method == http.MethodPost)
 		if !ok {
@@ -2162,6 +2254,16 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 		}
 		unlock := s.lockObject("ConfigMap", ns, cm.Name)
 		defer unlock()
+		if dry {
+			if _, err := s.config.Store.GetConfigMap(ns, cm.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"configmap %q already exists in namespace %q", cm.Name, ns)
+				return
+			}
+			s.dryRunCreated(&cm)
+			encode(w, &cm, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateConfigMap(&cm)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -2204,6 +2306,16 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 		}
 		if err := validateConfigMapSize(&cm); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if dry {
+			existing, err := s.config.Store.GetConfigMap(ns, name)
+			if err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			s.dryRunUpdated(&cm, existing)
+			encode(w, &cm, http.StatusOK)
 			return
 		}
 		updated, err := s.config.Store.UpdateConfigMap(&cm)
@@ -2278,6 +2390,11 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&patched, cm)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateConfigMap(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -2294,6 +2411,10 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 			return
 		}
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.ConfigMaps(ns)))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -2305,6 +2426,14 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "ConfigMap", ns, n, s.deleteConfigMapByName)
 				})
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetConfigMap(ns, name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.deleteKindWithPropagation(policy, "ConfigMap", ns, name, s.deleteConfigMapByName); err != nil {
@@ -2320,6 +2449,10 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 // --- Secrets ---
 
 func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	if r.Method != http.MethodGet {
 		release, ok := s.beginNamespacedWrite(w, ns, r.Method == http.MethodPost)
 		if !ok {
@@ -2379,6 +2512,16 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		normalizeSecret(&secret)
 		unlock := s.lockObject("Secret", ns, secret.Name)
 		defer unlock()
+		if dry {
+			if _, err := s.config.Store.GetSecret(ns, secret.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"secret %q already exists in namespace %q", secret.Name, ns)
+				return
+			}
+			s.dryRunCreated(&secret)
+			encode(w, &secret, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateSecret(&secret)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -2440,6 +2583,11 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		if secret.Type != existingType {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid",
 				"Secret %q is invalid: type: Invalid value: %q: field is immutable", name, secret.Type)
+			return
+		}
+		if dry {
+			s.dryRunUpdated(&secret, existing)
+			encode(w, &secret, http.StatusOK)
 			return
 		}
 		updated, err := s.config.Store.UpdateSecret(&secret)
@@ -2519,6 +2667,11 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 			return
 		}
 		normalizeSecret(&patched)
+		if dry {
+			s.dryRunUpdated(&patched, sec)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateSecret(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -2536,6 +2689,10 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 			return
 		}
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.Secrets(ns)))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -2547,6 +2704,14 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "Secret", ns, n, s.deleteSecretByName)
 				})
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetSecret(ns, name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.deleteKindWithPropagation(policy, "Secret", ns, name, s.deleteSecretByName); err != nil {
@@ -2565,6 +2730,10 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 // token Secrets for them: a ServiceAccount is only the identity a pod's
 // credential request is checked against.
 func (s *Server) handleServiceAccounts(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
@@ -2606,6 +2775,16 @@ func (s *Server) handleServiceAccounts(w http.ResponseWriter, r *http.Request, n
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			if _, err := s.config.Store.GetServiceAccount(ns, sa.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"serviceaccount %q already exists in namespace %q", sa.Name, ns)
+				return
+			}
+			s.dryRunCreated(&sa)
+			encode(w, &sa, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateServiceAccount(&sa)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -2632,6 +2811,16 @@ func (s *Server) handleServiceAccounts(w http.ResponseWriter, r *http.Request, n
 		}
 		if err := validateLabels("metadata.labels", sa.Labels); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if dry {
+			existing, err := s.config.Store.GetServiceAccount(ns, name)
+			if err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			s.dryRunUpdated(&sa, existing)
+			encode(w, &sa, http.StatusOK)
 			return
 		}
 		updated, err := s.config.Store.UpdateServiceAccount(&sa)
@@ -2692,6 +2881,11 @@ func (s *Server) handleServiceAccounts(w http.ResponseWriter, r *http.Request, n
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&patched, sa)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateServiceAccount(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -2704,6 +2898,10 @@ func (s *Server) handleServiceAccounts(w http.ResponseWriter, r *http.Request, n
 			return
 		}
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.ServiceAccounts(ns)))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -2715,6 +2913,14 @@ func (s *Server) handleServiceAccounts(w http.ResponseWriter, r *http.Request, n
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "ServiceAccount", ns, n, s.config.Store.DeleteServiceAccount)
 				})
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetServiceAccount(ns, name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.deleteKindWithPropagation(policy, "ServiceAccount", ns, name, s.config.Store.DeleteServiceAccount); err != nil {
@@ -2919,6 +3125,11 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		defer release()
 	}
 
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
+
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
@@ -2989,6 +3200,21 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		}
 		unlock := s.lockObject("Deployment", ns, dep.Name)
 		defer unlock()
+		if dry {
+			if existing, gerr := s.config.Store.GetDeployment(dep.Namespace, dep.Name); gerr == nil {
+				if isDaemonSetDeployment(existing) {
+					s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+						"a DaemonSet named %q already exists in namespace %q; a DaemonSet and a Deployment cannot share a name", dep.Name, dep.Namespace)
+					return
+				}
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"deployment %q already exists in namespace %q", dep.Name, dep.Namespace)
+				return
+			}
+			s.dryRunDeploymentCreated(&dep)
+			encode(w, &dep, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateDeployment(&dep)
 		if err != nil {
 			if existing, gerr := s.config.Store.GetDeployment(dep.Namespace, dep.Name); gerr == nil && isDaemonSetDeployment(existing) {
@@ -3055,6 +3281,11 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		existing, err := s.config.Store.GetDeployment(ns, name)
 		if err != nil || isDaemonSetDeployment(existing) {
 			s.respondStatus(w, http.StatusNotFound, "NotFound", "deployment %q not found in namespace %q", name, ns)
+			return
+		}
+		if dry {
+			s.dryRunDeploymentUpdated(&dep, existing)
+			encode(w, &dep, http.StatusOK)
 			return
 		}
 		oldR := deploymentReplicas(existing)
@@ -3147,6 +3378,11 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		if s.rejectServiceAccountEscalation(w, r, "deployments", ns, patched.Name, &patched.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
+		if dry {
+			s.dryRunDeploymentUpdated(&patched, dep)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateDeployment(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -3157,10 +3393,6 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		s.svcProxyChanged()
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
-		dry, ok := s.dryRunWrite(w, r)
-		if !ok {
-			return
-		}
 		policy, ok := s.deletePropagation(w, r)
 		if !ok {
 			return
@@ -3203,6 +3435,10 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 }
 
 func (s *Server) handleDeploymentScale(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	if r.Method != http.MethodGet {
 		release, ok := s.beginNamespacedWrite(w, ns, false)
 		if !ok {
@@ -3233,6 +3469,7 @@ func (s *Server) handleDeploymentScale(w http.ResponseWriter, r *http.Request, n
 	case http.MethodGet:
 		scaleResp(dep)
 	case http.MethodPatch, http.MethodPut:
+		original := dep.DeepCopy()
 		oldR := deploymentReplicas(dep)
 		body, ok := s.readBody(w, r)
 		if !ok {
@@ -3259,6 +3496,11 @@ func (s *Server) handleDeploymentScale(w http.ResponseWriter, r *http.Request, n
 		}
 		if err := s.deploymentHostPortConflict(dep); err != nil {
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
+			return
+		}
+		if dry {
+			s.dryRunUpdated(dep, original)
+			scaleResp(dep)
 			return
 		}
 		updated, err := s.config.Store.UpdateDeployment(dep)
@@ -3346,6 +3588,10 @@ func (s *Server) handleNamespaceGet(w http.ResponseWriter, r *http.Request, name
 // cluster-scoped, so an apply that finds the object must still be able to
 // update its labels and annotations.
 func (s *Server) handleNamespacePatch(w http.ResponseWriter, r *http.Request, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	unlock := s.lockObject("Namespace", "", name)
 	defer unlock()
 	ns, err := s.config.Store.GetNamespace(name)
@@ -3392,6 +3638,11 @@ func (s *Server) handleNamespacePatch(w http.ResponseWriter, r *http.Request, na
 		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 		return
 	}
+	if dry {
+		s.dryRunUpdated(&patched, ns)
+		encode(w, &patched, http.StatusOK)
+		return
+	}
 	updated, err := s.config.Store.UpdateNamespace(&patched)
 	if err != nil {
 		s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -3401,12 +3652,19 @@ func (s *Server) handleNamespacePatch(w http.ResponseWriter, r *http.Request, na
 }
 
 func (s *Server) handleNamespaceCreate(w http.ResponseWriter, r *http.Request) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	var ns corev1.Namespace
 	if !s.decodeOrRespond(w, r, &ns) {
 		return
 	}
 	ns.APIVersion = "v1"
 	ns.Kind = "Namespace"
+	if ns.Name == "" && ns.GenerateName != "" {
+		ns.SetName(generateObjectName(ns.GenerateName))
+	}
 	if err := validateName("name", ns.Name); err != nil {
 		s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 		return
@@ -3417,6 +3675,16 @@ func (s *Server) handleNamespaceCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	unlock := s.lockObject("Namespace", "", ns.Name)
 	defer unlock()
+	if dry {
+		if _, err := s.config.Store.GetNamespace(ns.Name); err == nil {
+			s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+				"namespaces %q already exists", ns.Name)
+			return
+		}
+		s.dryRunCreated(&ns)
+		encode(w, &ns, http.StatusCreated)
+		return
+	}
 	created, err := s.config.Store.CreateNamespace(&ns)
 	if err != nil {
 		s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -3639,6 +3907,10 @@ func (s *Server) handleBatchClusterList(w http.ResponseWriter, r *http.Request, 
 // --- Jobs ---
 
 func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	if s.rejectCronRunJobWrite(w, r, ns, name) {
 		return
 	}
@@ -3714,6 +3986,16 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		delete(job.Annotations, quadlet.AnnotationPodIP)
 		unlock := s.lockObject("Job", ns, job.Name)
 		defer unlock()
+		if dry {
+			if _, err := s.config.Store.GetJob(ns, job.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"job %q already exists in namespace %q", job.Name, ns)
+				return
+			}
+			s.dryRunCreated(&job)
+			encode(w, &job, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateJob(&job)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -3796,6 +4078,11 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		// resource cannot change either.
 		job.Status = existing.Status
 		preserveJobPodIPAnnotation(existing, &job)
+		if dry {
+			s.dryRunUpdated(&job, existing)
+			encode(w, &job, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateJob(&job)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
@@ -3877,6 +4164,11 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		ensureJobPodIdentity(&patched)
 		preserveJobPodIPAnnotation(job, &patched)
+		if dry {
+			s.dryRunUpdated(&patched, job)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateJob(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -3891,10 +4183,6 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
-		dry, ok := s.dryRunWrite(w, r)
-		if !ok {
-			return
-		}
 		policy, ok := s.deletePropagation(w, r)
 		if !ok {
 			return
@@ -3938,6 +4226,10 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 // --- CronJobs ---
 
 func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	if r.Method != http.MethodGet {
 		release, ok := s.beginNamespacedWrite(w, ns, r.Method == http.MethodPost)
 		if !ok {
@@ -4012,6 +4304,16 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 		}
 		unlock := s.lockObject("CronJob", ns, cj.Name)
 		defer unlock()
+		if dry {
+			if _, err := s.config.Store.GetCronJob(ns, cj.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"cronjob %q already exists in namespace %q", cj.Name, ns)
+				return
+			}
+			s.dryRunCreated(&cj)
+			encode(w, &cj, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateCronJob(&cj)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -4077,6 +4379,11 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 		}
 		// Status is server-owned: a PUT on the main resource cannot change it.
 		cj.Status = existing.Status
+		if dry {
+			s.dryRunUpdated(&cj, existing)
+			encode(w, &cj, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateCronJob(&cj)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -4161,6 +4468,11 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 		if s.rejectServiceAccountEscalation(w, r, "cronjobs", ns, patched.Name, &patched.Spec.JobTemplate.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&patched, cj)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateCronJob(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -4169,10 +4481,6 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 		s.generateCronJobQuadlets(updated)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
-		dry, ok := s.dryRunWrite(w, r)
-		if !ok {
-			return
-		}
 		policy, ok := s.deletePropagation(w, r)
 		if !ok {
 			return
@@ -4242,6 +4550,10 @@ func (s *Server) handleNetworkingClusterList(w http.ResponseWriter, r *http.Requ
 // --- Ingresses ---
 
 func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, name string) {
+	dry, ok := s.dryRunWrite(w, r)
+	if !ok {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
@@ -4283,6 +4595,16 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			if _, err := s.config.Store.GetIngress(ns, ing.Name); err == nil {
+				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
+					"ingress %q already exists in namespace %q", ing.Name, ns)
+				return
+			}
+			s.dryRunCreated(&ing)
+			encode(w, &ing, http.StatusCreated)
+			return
+		}
 		created, err := s.config.Store.CreateIngress(&ing)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
@@ -4310,6 +4632,16 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 		}
 		if err := validateIngress(&ing); err != nil {
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
+			return
+		}
+		if dry {
+			existing, err := s.config.Store.GetIngress(ns, name)
+			if err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			s.dryRunUpdated(&ing, existing)
+			encode(w, &ing, http.StatusOK)
 			return
 		}
 		updated, err := s.config.Store.UpdateIngress(&ing)
@@ -4371,6 +4703,11 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
+		if dry {
+			s.dryRunUpdated(&patched, ing)
+			encode(w, &patched, http.StatusOK)
+			return
+		}
 		updated, err := s.config.Store.UpdateIngress(&patched)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
@@ -4384,6 +4721,10 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 			return
 		}
 		if name == "" {
+			if dry {
+				s.respondDryRunDeleteCollection(w, len(s.config.Store.Ingresses(ns)))
+				return
+			}
 			s.deleteCollection(w,
 				func() []string {
 					var names []string
@@ -4395,6 +4736,14 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 				func(n string) error {
 					return s.deleteKindWithPropagation(policy, "Ingress", ns, n, s.deleteIngressByName)
 				})
+			return
+		}
+		if dry {
+			if _, err := s.config.Store.GetIngress(ns, name); err != nil {
+				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
+				return
+			}
+			encode(w, &metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: "Success"}, http.StatusOK)
 			return
 		}
 		if err := s.deleteKindWithPropagation(policy, "Ingress", ns, name, s.deleteIngressByName); err != nil {
