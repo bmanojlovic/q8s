@@ -285,7 +285,10 @@ func (s *Server) respondDryRunDeleteCollection(w http.ResponseWriter, count int)
 // preserving the UID and creation timestamp of existing.
 func (s *Server) dryRunUpdated(obj, existing metav1.Object) {
 	obj.SetUID(existing.GetUID())
-	obj.SetResourceVersion(s.rv())
+	// A dry run persists nothing, so the object keeps the resourceVersion it
+	// has, as in Kubernetes. Answering with the store's current version made
+	// kubectl diff report a change on an unchanged object.
+	obj.SetResourceVersion(existing.GetResourceVersion())
 	if created := obj.GetCreationTimestamp(); created.IsZero() {
 		obj.SetCreationTimestamp(existing.GetCreationTimestamp())
 	}

@@ -787,7 +787,7 @@ func (s *Store) PreviewUpdateCRD(obj *unstructured.Unstructured, expectedRV stri
 		generation++
 	}
 	setMetadataInt(updated, "generation", generation)
-	setMetadataString(updated, "resourceVersion", strconv.Itoa(s.rv+1))
+	setMetadataString(updated, "resourceVersion", existing.GetResourceVersion())
 	return updated, nil
 }
 
@@ -812,7 +812,7 @@ func (s *Store) PreviewUpdateCRDStatus(name string, status map[string]interface{
 	if serverObjectUnchanged(existing, updated) {
 		return existing.DeepCopy(), nil
 	}
-	setMetadataString(updated, "resourceVersion", strconv.Itoa(s.rv+1))
+	setMetadataString(updated, "resourceVersion", existing.GetResourceVersion())
 	return updated, nil
 }
 
@@ -826,7 +826,7 @@ func (s *Store) PreviewDeleteCRD(name string) (*unstructured.Unstructured, error
 		return nil, fmt.Errorf("%w: customresourcedefinitions %q not found", ErrNotFound, name)
 	}
 	deleted := existing.DeepCopy()
-	setMetadataString(deleted, "resourceVersion", strconv.Itoa(s.rv+1))
+	setMetadataString(deleted, "resourceVersion", existing.GetResourceVersion())
 	return deleted, nil
 }
 
@@ -1104,7 +1104,7 @@ func (s *Store) PreviewUpdateObject(group, plural string, obj *unstructured.Unst
 	}
 
 	if existing.GetDeletionTimestamp() != nil && len(updated.GetFinalizers()) == 0 {
-		setMetadataString(updated, "resourceVersion", strconv.Itoa(s.rv+1))
+		setMetadataString(updated, "resourceVersion", existing.GetResourceVersion())
 		return updated.DeepCopy(), nil
 	}
 	if serverObjectUnchanged(existing, updated) {
@@ -1117,7 +1117,7 @@ func (s *Store) PreviewUpdateObject(group, plural string, obj *unstructured.Unst
 		}
 		setMetadataInt(updated, "generation", generation+1)
 	}
-	setMetadataString(updated, "resourceVersion", strconv.Itoa(s.rv+1))
+	setMetadataString(updated, "resourceVersion", existing.GetResourceVersion())
 	return updated.DeepCopy(), nil
 }
 
@@ -1136,7 +1136,7 @@ func (s *Store) PreviewDeleteObject(group, plural, namespace, name string) (*uns
 	if len(existing.GetFinalizers()) > 0 && existing.GetDeletionTimestamp() == nil {
 		setMetadataString(deleted, "deletionTimestamp", time.Now().UTC().Format(time.RFC3339))
 	}
-	setMetadataString(deleted, "resourceVersion", strconv.Itoa(s.rv+1))
+	setMetadataString(deleted, "resourceVersion", existing.GetResourceVersion())
 	return deleted, nil
 }
 

@@ -592,3 +592,40 @@ func TestDryRunNodeMetadata(t *testing.T) {
 		t.Fatalf("dry-run node patch changed resourceVersion: %d -> %d", storedRV, got)
 	}
 }
+
+// TestDryRunUnchangedObjectKeepsResourceVersion: kubectl diff on an object
+// that would not change must see no difference. A dry run persists nothing,
+// so the response keeps the stored resourceVersion even after other writes
+// moved the store's version on.
+func TestDryRunUnchangedObjectKeepsResourceVersion(t *testing.T) {
+	ts, _ := newTestServer(t)
+	cmURL := ts.URL + "/api/v1/namespaces/default/configmaps/same"
+	resp := post(t, ts.URL+"/api/v1/namespaces/default/configmaps", map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{"name": "same", "namespace": "default"},
+		"data":     map[string]interface{}{"k": "v"},
+	})
+	assertStatus(t, resp, http.StatusCreated)
+	resp.Body.Close()
+	// Another write moves the store's resourceVersion past this object's.
+	resp = post(t, ts.URL+"/api/v1/namespaces/default/configmaps", map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{"name": "other", "namespace": "default"},
+	})
+	assertStatus(t, resp, http.StatusCreated)
+	resp.Body.Close()
+
+	live := decodeBody(t, get(t, cmURL))
+	liveRV := live["metadata"].(map[string]interface{})["resourceVersion"]
+
+	for name, resp := range map[string]*http.Response{
+		"strategic patch": strategicPatch(t, cmURL+dryRunEnabled, map[string]interface{}{"data": map[string]interface{}{"k": "v"}}),
+		"apply":           applyPatch(t, cmURL+dryRunEnabled, "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: same\n  namespace: default\ndata:\n  k: v\n"),
+	} {
+		assertStatus(t, resp, http.StatusOK)
+		got := decodeBody(t, resp)["metadata"].(map[string]interface{})["resourceVersion"]
+		if got != liveRV {
+			t.Errorf("%s dry run resourceVersion = %v, want the live %v", name, got, liveRV)
+		}
+	}
+}
