@@ -55,6 +55,10 @@ type snapshot struct {
 	ClusterRoleBindings []*rbacv1.ClusterRoleBinding    `json:"clusterRoleBindings,omitempty"`
 	NodeLabels          map[string]string               `json:"nodeLabels,omitempty"`
 	NodeAnnotations     map[string]string               `json:"nodeAnnotations,omitempty"`
+	// ClusterIPMigrated records that the v0.17 ClusterIP migration of
+	// Services stored headless by older q8s has run, so it never runs again
+	// and needs no marker on the Services themselves.
+	ClusterIPMigrated bool `json:"clusterIPMigrated,omitempty"`
 }
 
 // Store is an in-memory store for k8s resources.
@@ -116,6 +120,9 @@ type Store struct {
 	// these values.
 	nodeLabels      map[string]string
 	nodeAnnotations map[string]string
+
+	// clusterIPMigrated mirrors snapshot.ClusterIPMigrated.
+	clusterIPMigrated bool
 
 	// runStarts remembers, in memory only, when each container's current
 	// run started (ns/pod/container). By the time a restart is recorded the
@@ -395,8 +402,9 @@ func invalidClusterIP(format string, args ...interface{}) error {
 	return &invalidClusterIPError{message: fmt.Sprintf(format, args...)}
 }
 
-// ClusterIP annotations q8s keeps on a Service to remember how the address was
-// chosen. They are visible through the API and survive a restart.
+// ClusterIP annotations older q8s versions kept on a Service to remember how
+// the address was chosen. The migration reads them once and then removes them
+// from every Service; q8s no longer writes them.
 const (
 	// AnnotationClusterIPMigrated marks a Service whose ClusterIP was assigned
 	// by the v0.17 migration of a headless Service that older q8s versions
@@ -641,6 +649,7 @@ func (s *Store) installSnapshotLocked(snap *snapshot) {
 	s.clusterRoleBindings = clusterRoleBindings
 	s.nodeLabels = copyStringMap(snap.NodeLabels)
 	s.nodeAnnotations = copyStringMap(snap.NodeAnnotations)
+	s.clusterIPMigrated = snap.ClusterIPMigrated
 	s.ensureDefaultNamespace()
 	if snap.ResourceVer > s.resourceVer {
 		s.resourceVer = snap.ResourceVer
@@ -1167,6 +1176,7 @@ func (s *Store) snapshot() snapshot {
 	}
 	snap.NodeLabels = copyStringMap(s.nodeLabels)
 	snap.NodeAnnotations = copyStringMap(s.nodeAnnotations)
+	snap.ClusterIPMigrated = s.clusterIPMigrated
 	return snap
 }
 
@@ -3146,7 +3156,6 @@ func (s *Store) UpdateService(svc *corev1.Service) (*corev1.Service, error) {
 			svc.CreationTimestamp = existing.CreationTimestamp
 		}
 		defaultServiceFields(svc)
-		preserveClusterIPAnnotations(existing, svc)
 		if err := s.updateServiceClusterIPLocked(existing, svc); err != nil {
 			return false, err
 		}
@@ -3168,13 +3177,16 @@ func (s *Store) UpdateService(svc *corev1.Service) (*corev1.Service, error) {
 // MigrateServiceClusterIPs assigns a ClusterIP to every stored Service that
 // older q8s versions forced to clusterIP: None. A Service whose user asked for
 // None carries AnnotationClusterIPRequestedNone and stays headless. The
-// migration is idempotent: an assigned Service is no longer None, and gets
-// AnnotationClusterIPMigrated for the record. It returns how many Services it
-// changed.
+// migration runs once: when it completes it removes both marker
+// annotations from every Service and records itself in the store, so later
+// starts do nothing. It returns how many Services it gave an address.
 func (s *Store) MigrateServiceClusterIPs() (int, error) {
 	migrated := 0
 	var migrateErr error
 	err := s.mutate(func() (bool, error) {
+		if s.clusterIPMigrated {
+			return false, nil
+		}
 		keys := make([]types.NamespacedName, 0, len(s.services))
 		for key := range s.services {
 			keys = append(keys, key)
@@ -3208,11 +3220,29 @@ func (s *Store) MigrateServiceClusterIPs() (int, error) {
 				break
 			}
 			setClusterIP(svc, ip)
-			setClusterIPAnnotation(svc, AnnotationClusterIPMigrated, "true")
 			svc.ResourceVersion = s.incRV()
 			migrated++
 			changed = true
 		}
+		if migrateErr != nil {
+			return changed, nil
+		}
+		// The migration is done: drop the markers older q8s versions left on
+		// Services (clients such as Terraform see them as drift) and record
+		// it in the store instead.
+		for _, key := range keys {
+			svc := s.services[key]
+			_, hadMigrated := svc.Annotations[AnnotationClusterIPMigrated]
+			_, hadNone := svc.Annotations[AnnotationClusterIPRequestedNone]
+			if !hadMigrated && !hadNone {
+				continue
+			}
+			deleteClusterIPAnnotation(svc, AnnotationClusterIPMigrated)
+			deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
+			svc.ResourceVersion = s.incRV()
+		}
+		s.clusterIPMigrated = true
+		changed = true
 		return changed, nil
 	})
 	if err != nil {
@@ -3236,18 +3266,15 @@ func (s *Store) createServiceClusterIPLocked(svc *corev1.Service) error {
 			return err
 		}
 		setClusterIP(svc, ip)
-		deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
 		return nil
 	case corev1.ClusterIPNone:
 		setClusterIP(svc, corev1.ClusterIPNone)
-		setClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone, "true")
 		return nil
 	default:
 		if err := s.validateRequestedClusterIPLocked(requested); err != nil {
 			return err
 		}
 		setClusterIP(svc, requested)
-		deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
 		return nil
 	}
 }
@@ -3273,7 +3300,6 @@ func (s *Store) updateServiceClusterIPLocked(existing, svc *corev1.Service) erro
 				return err
 			}
 			setClusterIP(svc, ip)
-			deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
 			return nil
 		}
 		setClusterIP(svc, existingIP)
@@ -3282,21 +3308,16 @@ func (s *Store) updateServiceClusterIPLocked(existing, svc *corev1.Service) erro
 	if existingIP == "" {
 		if requested == corev1.ClusterIPNone {
 			setClusterIP(svc, corev1.ClusterIPNone)
-			setClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone, "true")
 			return nil
 		}
 		if err := s.validateRequestedClusterIPLocked(requested); err != nil {
 			return err
 		}
 		setClusterIP(svc, requested)
-		deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
 		return nil
 	}
 	if requested == existingIP {
 		setClusterIP(svc, existingIP)
-		if existingIP != corev1.ClusterIPNone {
-			deleteClusterIPAnnotation(svc, AnnotationClusterIPRequestedNone)
-		}
 		return nil
 	}
 	return invalidClusterIP("spec.clusterIP: Invalid value: %q: field is immutable", requested)
@@ -3405,13 +3426,6 @@ func clearClusterIP(svc *corev1.Service) {
 	svc.Spec.ClusterIPs = nil
 }
 
-func setClusterIPAnnotation(svc *corev1.Service, key, value string) {
-	if svc.Annotations == nil {
-		svc.Annotations = make(map[string]string)
-	}
-	svc.Annotations[key] = value
-}
-
 func deleteClusterIPAnnotation(svc *corev1.Service, key string) {
 	if svc.Annotations == nil {
 		return
@@ -3419,23 +3433,6 @@ func deleteClusterIPAnnotation(svc *corev1.Service, key string) {
 	delete(svc.Annotations, key)
 	if len(svc.Annotations) == 0 {
 		svc.Annotations = nil
-	}
-}
-
-// preserveClusterIPAnnotations carries q8s's allocation markers over an update
-// that does not repeat them. A client that PUTs an object read before the
-// migration must not silently turn a user-requested headless Service into a
-// migratable one on the next start.
-func preserveClusterIPAnnotations(existing, svc *corev1.Service) {
-	for _, key := range []string{AnnotationClusterIPMigrated, AnnotationClusterIPRequestedNone} {
-		if value, ok := existing.Annotations[key]; ok {
-			if svc.Annotations == nil {
-				svc.Annotations = make(map[string]string)
-			}
-			if _, ok := svc.Annotations[key]; !ok {
-				svc.Annotations[key] = value
-			}
-		}
 	}
 }
 

@@ -114,8 +114,8 @@ func TestClusterIPNoneAndExternalName(t *testing.T) {
 	if len(created.Spec.ClusterIPs) != 1 || created.Spec.ClusterIPs[0] != corev1.ClusterIPNone {
 		t.Errorf("headless clusterIPs = %v, want [None]", created.Spec.ClusterIPs)
 	}
-	if created.Annotations[store.AnnotationClusterIPRequestedNone] != "true" {
-		t.Errorf("headless annotations = %v, want the requested-None marker", created.Annotations)
+	if len(created.Annotations) != 0 {
+		t.Errorf("headless annotations = %v, want none (q8s writes no markers)", created.Annotations)
 	}
 
 	external := serviceObject("external")
@@ -201,8 +201,8 @@ func TestClusterIPUpdateOmittedKeepsStoredAddress(t *testing.T) {
 	if updated.Spec.ClusterIP != corev1.ClusterIPNone {
 		t.Errorf("headless clusterIP after update = %q, want None", updated.Spec.ClusterIP)
 	}
-	if updated.Annotations[store.AnnotationClusterIPRequestedNone] != "true" {
-		t.Errorf("headless annotations after update = %v, want the requested-None marker", updated.Annotations)
+	if len(updated.Annotations) != 0 {
+		t.Errorf("headless annotations after update = %v, want none", updated.Annotations)
 	}
 }
 
@@ -285,12 +285,15 @@ func TestClusterIPMigration(t *testing.T) {
 	if old.Spec.ClusterIP != "192.0.2.2" {
 		t.Errorf("migrated clusterIP = %q, want 192.0.2.2", old.Spec.ClusterIP)
 	}
-	if old.Annotations[store.AnnotationClusterIPMigrated] != "true" {
-		t.Errorf("migrated annotations = %v, want the migrated marker", old.Annotations)
+	if len(old.Annotations) != 0 {
+		t.Errorf("migrated annotations = %v, want none", old.Annotations)
 	}
 	headless, _ := st.GetService("default", "headless")
 	if headless.Spec.ClusterIP != corev1.ClusterIPNone {
 		t.Errorf("explicit headless clusterIP = %q, want None (not migrated)", headless.Spec.ClusterIP)
+	}
+	if len(headless.Annotations) != 0 {
+		t.Errorf("headless annotations after migration = %v, want the marker removed", headless.Annotations)
 	}
 	external, _ := st.GetService("default", "external")
 	if external.Spec.ClusterIP != "" {
@@ -304,5 +307,26 @@ func TestClusterIPMigration(t *testing.T) {
 	}
 	if got := serviceClusterIP(t, st, "old"); got != "192.0.2.2" {
 		t.Errorf("clusterIP after second migration = %q, want 192.0.2.2", got)
+	}
+
+	// A headless Service created after the migration carries no marker. The
+	// migration is recorded in the store, so a restart leaves it headless.
+	fresh := serviceObject("fresh-headless")
+	fresh.Spec.ClusterIP = corev1.ClusterIPNone
+	createService(t, st, fresh)
+	st.Close()
+	st3, err := store.Load(file)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	t.Cleanup(st3.Close)
+	if err := st3.SetServiceCIDR(testServiceCIDR); err != nil {
+		t.Fatal(err)
+	}
+	if migrated, err := st3.MigrateServiceClusterIPs(); err != nil || migrated != 0 {
+		t.Fatalf("migration after reload = %d, %v; want 0, nil", migrated, err)
+	}
+	if got := serviceClusterIP(t, st3, "fresh-headless"); got != corev1.ClusterIPNone {
+		t.Errorf("headless Service created after the migration = %q after reload, want None", got)
 	}
 }
