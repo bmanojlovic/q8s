@@ -22,7 +22,6 @@ import (
 	"q8s/internal/quadlet"
 )
 
-
 func (s *Server) handleAPIRoot(w http.ResponseWriter, r *http.Request) {
 	port := s.config.Port
 	if port == 0 {

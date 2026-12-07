@@ -197,7 +197,7 @@ func TestOpenForClientValidation(t *testing.T) {
 	nested := map[string]interface{}{"type": "object", "properties": map[string]interface{}{
 		"spec": map[string]interface{}{"type": "object", "required": []interface{}{"a"},
 			"x-kubernetes-preserve-unknown-fields": true,
-			"properties": map[string]interface{}{"a": map[string]interface{}{"type": "string"}}},
+			"properties":                           map[string]interface{}{"a": map[string]interface{}{"type": "string"}}},
 		"status": map[string]interface{}{"type": "object", "properties": map[string]interface{}{"b": map[string]interface{}{"type": "string"}}},
 	}}
 	if OpenForClientValidation(nested) {
