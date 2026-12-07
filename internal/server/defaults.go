@@ -1,9 +1,12 @@
 package server
 
 import (
+	"fmt"
+
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
@@ -186,5 +189,87 @@ func defaultCronJob(cj *batchv1.CronJob) {
 	}
 	if cj.Spec.FailedJobsHistoryLimit == nil {
 		cj.Spec.FailedJobsHistoryLimit = defaultPtr(int32(1))
+	}
+}
+
+// DefaultStoredObjects applies the API defaults to every stored object once,
+// at startup. kube-apiserver defaults on read as well as on write, so objects
+// stored before a default existed still come back defaulted; clients such as
+// Terraform rely on it (a JSON Patch replace of a defaulted member). q8s
+// defaults on write, so this pass brings objects stored by an older q8s up to
+// date. Defaults never change a rendered unit or a template hash, so it
+// restarts nothing. It runs before ReconcileQuadlets and makes no podman or
+// systemd call.
+func (s *Server) DefaultStoredObjects() {
+	st := s.config.Store
+	if st == nil {
+		return
+	}
+	n := 0
+	for _, svc := range st.AllServices() {
+		updated := svc.DeepCopy()
+		defaultService(updated)
+		if !equality.Semantic.DeepEqual(svc.Spec, updated.Spec) {
+			if _, err := st.UpdateService(updated); err != nil {
+				fmt.Printf("defaults: service %s/%s: %v\n", svc.Namespace, svc.Name, err)
+				continue
+			}
+			n++
+		}
+	}
+	for _, dep := range st.AllDeployments() {
+		updated := dep.DeepCopy()
+		if isDaemonSetDeployment(dep) {
+			defaultDaemonSet(updated)
+		} else {
+			defaultDeployment(updated)
+		}
+		if !equality.Semantic.DeepEqual(dep.Spec, updated.Spec) {
+			if _, err := st.UpdateDeployment(updated); err != nil {
+				fmt.Printf("defaults: deployment %s/%s: %v\n", dep.Namespace, dep.Name, err)
+				continue
+			}
+			n++
+		}
+	}
+	for _, pod := range st.AllPods() {
+		if isDeploymentOwned(pod) {
+			// Instances get the defaulted template from the Deployment.
+			continue
+		}
+		updated := pod.DeepCopy()
+		defaultPod(updated)
+		if !equality.Semantic.DeepEqual(pod.Spec, updated.Spec) {
+			if _, err := st.UpdatePod(updated); err != nil {
+				fmt.Printf("defaults: pod %s/%s: %v\n", pod.Namespace, pod.Name, err)
+				continue
+			}
+			n++
+		}
+	}
+	for _, job := range st.AllJobs() {
+		updated := job.DeepCopy()
+		defaultJob(updated)
+		if !equality.Semantic.DeepEqual(job.Spec, updated.Spec) {
+			if _, err := st.UpdateJob(updated); err != nil {
+				fmt.Printf("defaults: job %s/%s: %v\n", job.Namespace, job.Name, err)
+				continue
+			}
+			n++
+		}
+	}
+	for _, cj := range st.AllCronJobs() {
+		updated := cj.DeepCopy()
+		defaultCronJob(updated)
+		if !equality.Semantic.DeepEqual(cj.Spec, updated.Spec) {
+			if _, err := st.UpdateCronJob(updated); err != nil {
+				fmt.Printf("defaults: cronjob %s/%s: %v\n", cj.Namespace, cj.Name, err)
+				continue
+			}
+			n++
+		}
+	}
+	if n > 0 {
+		fmt.Printf("defaults: applied API defaults to %d stored objects\n", n)
 	}
 }

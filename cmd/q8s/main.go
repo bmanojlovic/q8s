@@ -772,6 +772,7 @@ func cmdServe() {
 	// and restarts an active unit once. A running pod keeps the address the
 	// store observed for it, so an upgrade does not move it.
 	srv.AllocatePodIPs()
+	srv.DefaultStoredObjects()
 	srv.ReconcileQuadlets()
 	// This pass retries workloads held back by a missing PVC or by a missing
 	// Secret/ConfigMap reference; both are marked on the stored object.
