@@ -222,8 +222,12 @@ content changed is restarted. Applies are debounced (200 ms) and serialized.
 Rootless hosts apply with `podman unshare --rootless-netns nft -f -` after turning off
 `net.bridge.bridge-nf-call-iptables` and `bridge-nf-call-ip6tables` in that
 network namespace; rootful hosts use `nft -f -` and leave the host sysctls
-alone. The nft table is not reapplied when its rendered text is unchanged and
-the table still exists, so the periodic pass is cheap. A rootless network
+alone. A rootful apply also sets `hairpin_mode=1` on every port of the
+namespace network's bridge, so a pod reaches its own Service through the
+bridge when bridge netfilter is enabled. A bridge or port that does not exist
+yet is skipped; the next apply retries. The nft table is not reapplied when
+its rendered text is unchanged and the table still exists, so the periodic
+pass is cheap. A rootless network
 namespace that does not exist yet (no container running) is skipped silently.
 
 On a rootless host q8s also listens in the host network namespace for every TCP
@@ -258,10 +262,6 @@ Service data plane limitations:
   access is not implemented because namespace networks are isolated.
 - `sessionAffinity: ClientIP` is ignored; backends are chosen randomly.
 - `type: ExternalName` is not part of the data plane. It stays Traefik-only.
-- Rootful hairpin (a pod reaching its own Service through the host netns) is
-  not supported yet; the rootful path leaves the host bridge sysctls alone and
-  does not set `hairpin on` on pod veths. Rootless hairpin works through the
-  masquerade rule.
 - The aardvark file exists only while the namespace network has a running
   container. When it is absent, applying DNS records is skipped and a later
   pod hook or sync pass retries.

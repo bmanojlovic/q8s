@@ -308,6 +308,8 @@ type fakeRunner struct {
 	applyErr  error
 	applyErrs []error
 	sysctlErr error
+	bridgeOut string
+	bridgeErr error
 }
 
 func (f *fakeRunner) Run(_ context.Context, command Command) ([]byte, error) {
@@ -315,6 +317,8 @@ func (f *fakeRunner) Run(_ context.Context, command Command) ([]byte, error) {
 	switch {
 	case len(command.Args) >= 4 && command.Args[0] == "unshare" && command.Args[2] == "sh":
 		return nil, f.sysctlErr
+	case isPodmanNetworkInspect(command):
+		return []byte(f.bridgeOut), f.bridgeErr
 	case hasNftArg(command, "list"):
 		return nil, f.listErr
 	case hasNftArg(command, "-f"):
@@ -326,6 +330,11 @@ func (f *fakeRunner) Run(_ context.Context, command Command) ([]byte, error) {
 		return nil, f.applyErr
 	}
 	return nil, nil
+}
+
+func isPodmanNetworkInspect(command Command) bool {
+	return command.Name == "podman" && len(command.Args) >= 2 &&
+		command.Args[0] == "network" && command.Args[1] == "inspect"
 }
 
 func hasNftArg(command Command, want string) bool {

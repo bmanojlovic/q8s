@@ -41,6 +41,9 @@ type ApplierConfig struct {
 	Signal func(pid int) error
 	// Logf receives non-fatal messages. Nil discards them.
 	Logf func(format string, args ...interface{})
+	// SysClassNet is the sysfs class/net directory used for bridge hairpin
+	// ports. Empty uses /sys/class/net; tests point it at a temporary tree.
+	SysClassNet string
 }
 
 // SetNetnsRecreatedHook sets the callback run when a rootless apply finds the
@@ -58,6 +61,7 @@ func (a *Applier) SetNetnsRecreatedHook(fn func()) {
 type Applier struct {
 	rootless    bool
 	aardvarkDir string
+	sysClassNet string
 	runner      Runner
 	signal      func(pid int) error
 	logf        func(format string, args ...interface{})
@@ -71,6 +75,9 @@ type Applier struct {
 	// rootless netns, which means the netns was recreated and everything
 	// holding a socket inside it is gone.
 	netnsRecreated func()
+	// bridges caches the bridge name of a namespace network for full applies,
+	// so the periodic sync pass does not run podman for every namespace.
+	bridges map[string]string
 }
 
 // NewApplier builds an Applier and fills in the production defaults.
@@ -78,12 +85,16 @@ func NewApplier(cfg ApplierConfig) *Applier {
 	applier := &Applier{
 		rootless:    cfg.Rootless,
 		aardvarkDir: cfg.AardvarkDir,
+		sysClassNet: cfg.SysClassNet,
 		runner:      cfg.Runner,
 		signal:      cfg.Signal,
 		logf:        cfg.Logf,
 	}
 	if applier.aardvarkDir == "" {
 		applier.aardvarkDir = DefaultAardvarkDir(cfg.Rootless)
+	}
+	if applier.sysClassNet == "" {
+		applier.sysClassNet = "/sys/class/net"
 	}
 	if applier.runner == nil {
 		applier.runner = execRunner{}
@@ -133,7 +144,125 @@ func (a *Applier) apply(ctx context.Context, plan *Plan, namespace string) error
 	if err := a.applyRules(ctx, plan); err != nil {
 		return err
 	}
+	if err := a.applyHairpin(ctx, plan, namespace); err != nil {
+		return err
+	}
 	return a.applyDNS(ctx, plan, namespace)
+}
+
+// applyHairpin makes a pod reach its own Service through the namespace bridge
+// rootful. With bridge netfilter enabled the DNATed packet has to leave the
+// bridge through the port it arrived on, which a Linux bridge only does when
+// hairpin_mode is set on that port. Rootless disables bridge netfilter in its
+// own netns instead and never touches a bridge here.
+func (a *Applier) applyHairpin(ctx context.Context, plan *Plan, namespace string) error {
+	if a.rootless {
+		return nil
+	}
+	if namespace != "" {
+		return a.setNamespaceHairpin(ctx, namespace, true)
+	}
+	for _, name := range plan.NamespaceNames() {
+		if err := a.setNamespaceHairpin(ctx, name, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setNamespaceHairpin sets hairpin_mode on the ports of one namespace's
+// bridge. fresh ignores the bridge cache; a scoped apply always looks the
+// bridge up, while a full apply reuses the name from an earlier one.
+func (a *Applier) setNamespaceHairpin(ctx context.Context, namespace string, fresh bool) error {
+	bridge := ""
+	if !fresh {
+		bridge = a.bridges[namespace]
+	}
+	if bridge == "" {
+		name, err := a.namespaceBridge(ctx, namespace)
+		if err != nil {
+			// The network may not exist yet (no pod has started in the
+			// namespace). A later apply retries; this is never fatal.
+			if a.logf != nil {
+				a.logf("service network: bridge for namespace %s: %v", namespace, err)
+			}
+			return nil
+		}
+		if name == "" {
+			return nil
+		}
+		if a.bridges == nil {
+			a.bridges = make(map[string]string)
+		}
+		a.bridges[namespace] = name
+		bridge = name
+	}
+	missing, err := a.setBridgeHairpin(bridge)
+	if err != nil {
+		return fmt.Errorf("set hairpin mode on bridge %s: %w", bridge, err)
+	}
+	if missing {
+		// The namespace network was re-created with another bridge name.
+		// Forget the cached name and look it up on the next apply.
+		delete(a.bridges, namespace)
+	}
+	return nil
+}
+
+// namespaceBridge asks podman for the bridge interface of q8s-<namespace>.
+func (a *Applier) namespaceBridge(ctx context.Context, namespace string) (string, error) {
+	network := "q8s-" + namespace
+	out, err := a.run(ctx, Command{
+		Name: "podman",
+		Args: []string{"network", "inspect", network, "--format", "{{.NetworkInterface}}"},
+	})
+	if err != nil {
+		return "", err
+	}
+	bridge := strings.TrimSpace(string(out))
+	if bridge == "" {
+		return "", nil
+	}
+	if bridge == "." || bridge == ".." || strings.ContainsAny(bridge, "/\\ \t\n") {
+		return "", fmt.Errorf("podman reported invalid bridge name %q for network %s", bridge, network)
+	}
+	return bridge, nil
+}
+
+// setBridgeHairpin sets hairpin_mode=1 on every existing port of bridge. It
+// reports whether the bridge directory is missing, and never treats a missing
+// bridge or a missing hairpin_mode file as an error: the namespace may have no
+// pods yet.
+func (a *Applier) setBridgeHairpin(bridge string) (bool, error) {
+	brif := filepath.Join(a.sysClassNet, bridge, "brif")
+	entries, err := os.ReadDir(brif)
+	if os.IsNotExist(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", brif, err)
+	}
+	for _, entry := range entries {
+		path := filepath.Join(brif, entry.Name(), "hairpin_mode")
+		current, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("read %s: %w", path, err)
+		}
+		if strings.TrimSpace(string(current)) == "1" {
+			continue
+		}
+		if err := os.WriteFile(path, []byte("1"), 0); err != nil {
+			if os.IsNotExist(err) {
+				// The port disappeared between the read and the write.
+				continue
+			}
+			return false, fmt.Errorf("write %s: %w", path, err)
+		}
+	}
+	return false, nil
 }
 
 var errMissingRootlessNetns = errors.New("rootless network namespace does not exist")

@@ -266,8 +266,10 @@ text and the last written DNS content, applies only on change, and also
 reapplies when `nft list table inet q8s` shows the table disappeared (typically
 because the rootless netns was recreated). Rootless uses
 `podman unshare --rootless-netns nft -f -` and disables the bridge netfilter
-sysctls in that netns once; rootful uses `nft -f -` and leaves the host
-sysctls untouched. No rootless netns yet means no containers are running, so
+sysctls in that netns once; rootful uses `nft -f -`, leaves the host sysctls
+untouched, and sets `hairpin_mode=1` on every port of each q8s namespace
+bridge so a pod reaches its own Service through the bridge. No rootless netns
+yet means no containers are running, so
 the apply is skipped and the first post hook or sync pass retries.
 
 Headless Services (`clusterIP: None`) are not in the data plane and keep their

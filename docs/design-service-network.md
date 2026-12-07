@@ -97,8 +97,9 @@ One table owned by q8s, replaced atomically on every apply (`nft -f -` with
 - In the rootless netns, `net.bridge.bridge-nf-call-iptables=0` (and ip6),
   so traffic between pods of one bridge is not run through netfilter at L2
   (with it on, hairpin needs `hairpin on` per veth). The sysctl is per netns;
-  rootful it is left alone on the host (rootful uses the hairpin-per-veth
-  path through hook post instead). Cost: a backend sees the gateway address
+  rootful leaves the host sysctls alone and instead sets `hairpin_mode=1` on
+  every port of each q8s namespace bridge, so a pod reaches its own Service
+  through the bridge. Cost: a backend sees the gateway address
   as client for Service traffic (like kube-proxy masquerade-all); traffic
   that comes through Traefik keeps X-Forwarded-For.
 - TCP and UDP. `sessionAffinity: ClientIP` is ignored in this step
@@ -106,7 +107,10 @@ One table owned by q8s, replaced atomically on every apply (`nft -f -` with
 - Applying: rootless `podman unshare --rootless-netns nft -f -`, rootful
   `nft -f -`. `nft` comes with netavark (package dependency); `q8s doctor`
   checks it. If the rootless netns does not exist yet (no container running)
-  there is nothing to apply; the first `hook post` applies.
+  there is nothing to apply; the first `hook post` applies. A rootful apply
+  also looks up the namespace network's bridge (`podman network inspect`
+  `NetworkInterface`) and sets `hairpin_mode=1` on each of its existing
+  ports; a missing bridge or `hairpin_mode` file is skipped, never an error.
 
 ### When the state is applied
 
