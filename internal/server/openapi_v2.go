@@ -8,6 +8,7 @@ import (
 	openapi_v2 "github.com/google/gnostic-models/openapiv2"
 	"google.golang.org/protobuf/proto"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	"q8s/internal/openapiv2"
 )
@@ -97,7 +98,13 @@ func (c *openapiV2Cache) build(crds []*unstructured.Unstructured) error {
 				continue
 			}
 			newDefinitions := make(map[string]map[string]interface{}, 2)
-			if err := openapiv2.Add(newDefinitions, group, version.Name, kind, version.Schema, true); err != nil {
+			schema := version.Schema
+			withTypeMeta := true
+			if schema != nil {
+				schema = runtimeDeepCopyJSON(schema)
+				withTypeMeta = !openapiv2.OpenForClientValidation(schema)
+			}
+			if err := openapiv2.Add(newDefinitions, group, version.Name, kind, schema, withTypeMeta); err != nil {
 				return err
 			}
 			for defName, definition := range newDefinitions {
@@ -129,6 +136,12 @@ func (c *openapiV2Cache) build(crds []*unstructured.Unstructured) error {
 	}
 	c.proto, c.protoErr = proto.Marshal(doc)
 	return nil
+}
+
+// runtimeDeepCopyJSON copies a decoded JSON schema so pruning it for
+// publication never changes the stored CRD.
+func runtimeDeepCopyJSON(in map[string]interface{}) map[string]interface{} {
+	return runtime.DeepCopyJSON(in)
 }
 
 // crdEstablished reports whether a CRD has the Established condition set to

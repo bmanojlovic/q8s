@@ -132,3 +132,34 @@ func SanitizeSchema(value interface{}) {
 		}
 	}
 }
+
+// OpenForClientValidation prepares a CRD schema for clients that validate
+// against Swagger 2.0 (kubectl's client-side validation). Those clients do
+// not know x-kubernetes-preserve-unknown-fields and reject every member that
+// is not listed in properties, so a node that preserves unknown fields is
+// published as an open object without properties or required, as the
+// Kubernetes API server does. It reports whether the root itself is open; the
+// caller must then not add apiVersion/kind/metadata properties to it.
+func OpenForClientValidation(schema map[string]interface{}) bool {
+	openNode(schema)
+	preserve, _ := schema["x-kubernetes-preserve-unknown-fields"].(bool)
+	return preserve
+}
+
+func openNode(value interface{}) {
+	switch v := value.(type) {
+	case map[string]interface{}:
+		if preserve, _ := v["x-kubernetes-preserve-unknown-fields"].(bool); preserve {
+			delete(v, "properties")
+			delete(v, "required")
+			delete(v, "additionalProperties")
+		}
+		for _, child := range v {
+			openNode(child)
+		}
+	case []interface{}:
+		for _, child := range v {
+			openNode(child)
+		}
+	}
+}

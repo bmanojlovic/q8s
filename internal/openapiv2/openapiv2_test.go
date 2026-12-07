@@ -183,3 +183,35 @@ func keys(defs map[string]map[string]interface{}) []string {
 	}
 	return out
 }
+
+func TestOpenForClientValidation(t *testing.T) {
+	root := map[string]interface{}{"type": "object", "x-kubernetes-preserve-unknown-fields": true,
+		"properties": map[string]interface{}{"spec": map[string]interface{}{"type": "object"}}}
+	if !OpenForClientValidation(root) {
+		t.Fatal("root with preserve-unknown-fields must be reported open")
+	}
+	if _, ok := root["properties"]; ok {
+		t.Fatalf("open root kept properties: %v", root)
+	}
+
+	nested := map[string]interface{}{"type": "object", "properties": map[string]interface{}{
+		"spec": map[string]interface{}{"type": "object", "required": []interface{}{"a"},
+			"x-kubernetes-preserve-unknown-fields": true,
+			"properties": map[string]interface{}{"a": map[string]interface{}{"type": "string"}}},
+		"status": map[string]interface{}{"type": "object", "properties": map[string]interface{}{"b": map[string]interface{}{"type": "string"}}},
+	}}
+	if OpenForClientValidation(nested) {
+		t.Fatal("a closed root must not be reported open")
+	}
+	props := nested["properties"].(map[string]interface{})
+	spec := props["spec"].(map[string]interface{})
+	if _, ok := spec["properties"]; ok {
+		t.Fatalf("open spec kept properties: %v", spec)
+	}
+	if _, ok := spec["required"]; ok {
+		t.Fatalf("open spec kept required: %v", spec)
+	}
+	if _, ok := props["status"].(map[string]interface{})["properties"]; !ok {
+		t.Fatal("a closed node lost its properties")
+	}
+}

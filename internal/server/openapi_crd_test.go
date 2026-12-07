@@ -47,9 +47,15 @@ func openAPITestCRD() *unstructured.Unstructured {
 						"openAPIV3Schema": map[string]interface{}{
 							"type": "object",
 							"properties": map[string]interface{}{
-								"spec": map[string]interface{}{
+								"extra": map[string]interface{}{
 									"type":                                 "object",
 									"x-kubernetes-preserve-unknown-fields": true,
+									"properties": map[string]interface{}{
+										"hidden": map[string]interface{}{"type": "string"},
+									},
+								},
+								"spec": map[string]interface{}{
+									"type": "object",
 									"properties": map[string]interface{}{
 										"mode": map[string]interface{}{
 											"type":     "string",
@@ -188,6 +194,12 @@ func TestOpenAPIV2IncludesInstalledCRD(t *testing.T) {
 		if !strings.Contains(string(raw), wanted) {
 			t.Errorf("%s was dropped: %s", wanted, raw)
 		}
+	}
+	// A node that preserves unknown fields is published open, as Kubernetes
+	// does: kubectl's client-side validation would otherwise reject every
+	// member it does not list.
+	if strings.Contains(string(raw), `"hidden"`) {
+		t.Errorf("properties of a preserve-unknown-fields node were published: %s", raw)
 	}
 
 	list := document.Definitions[openAPITestList]
