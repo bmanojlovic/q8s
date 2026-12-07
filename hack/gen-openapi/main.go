@@ -86,6 +86,7 @@ var servedGVKs = []gvk{
 	{Group: "storage.k8s.io", Version: "v1", Kind: "StorageClass"},
 	{Group: "autoscaling", Version: "v1", Kind: "Scale"},
 	{Group: "coordination.k8s.io", Version: "v1", Kind: "Lease"},
+	{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"},
 }
 
 // extraDefinitions are schemas clients request without a kind match. Status
