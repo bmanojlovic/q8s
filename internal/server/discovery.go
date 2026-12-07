@@ -14,9 +14,7 @@ import (
 	"sync"
 	"time"
 
-	openapi_v2 "github.com/google/gnostic-models/openapiv2"
 	"golang.org/x/sys/unix"
-	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/version"
@@ -24,24 +22,6 @@ import (
 	"q8s/internal/quadlet"
 )
 
-// openapiV2Proto holds the lazily-computed protobuf encoding of openapiV2Schema.
-var (
-	openapiV2ProtoOnce  sync.Once
-	openapiV2ProtoBytes []byte
-	openapiV2ProtoErr   error
-)
-
-func getOpenapiV2Proto() ([]byte, error) {
-	openapiV2ProtoOnce.Do(func() {
-		doc, err := openapi_v2.ParseDocument([]byte(openapiV2Schema))
-		if err != nil {
-			openapiV2ProtoErr = err
-			return
-		}
-		openapiV2ProtoBytes, openapiV2ProtoErr = proto.Marshal(doc)
-	})
-	return openapiV2ProtoBytes, openapiV2ProtoErr
-}
 
 func (s *Server) handleAPIRoot(w http.ResponseWriter, r *http.Request) {
 	port := s.config.Port
@@ -511,7 +491,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 // so kubectl doesn't need --validate=false.
 func (s *Server) handleOpenAPIv2(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.Header.Get("Accept"), "protobuf") {
-		pb, err := getOpenapiV2Proto()
+		pb, err := s.openapiV2Document(true)
 		if err != nil {
 			http.Error(w, "openapi proto: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -520,8 +500,13 @@ func (s *Server) handleOpenAPIv2(w http.ResponseWriter, r *http.Request) {
 		w.Write(pb)
 		return
 	}
+	data, err := s.openapiV2Document(false)
+	if err != nil {
+		http.Error(w, "openapi: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(openapiV2Schema))
+	w.Write(data)
 }
 
 // handleOpenAPIv3 returns 404 so kubectl falls back to the v2 endpoint.

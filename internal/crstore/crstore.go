@@ -188,6 +188,10 @@ type Store struct {
 	// dir is the crs directory, or "" for an in-memory store (tests).
 	dir string
 	rv  int
+	// crdRevision changes whenever a CRD is created, updated or deleted. It
+	// lets the server cache the merged OpenAPI document without rebuilding it
+	// on every custom resource write.
+	crdRevision int
 
 	crds    map[string]*unstructured.Unstructured
 	defs    map[string]*Definition
@@ -388,6 +392,24 @@ func (s *Store) ResourceVersionString() string {
 	return strconv.Itoa(s.ResourceVersion())
 }
 
+// CRDRevision returns a counter that changes whenever a CRD is created,
+// updated or deleted.
+func (s *Store) CRDRevision() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.crdRevision
+}
+
+// CRDSnapshot returns the current CRD revision together with deep copies of
+// every user CRD, sorted by name. Reading both under one lock means a caller
+// that caches data derived from the CRDs gets a revision that matches the
+// returned objects.
+func (s *Store) CRDSnapshot() (int, []*unstructured.Unstructured) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.crdRevision, s.listCRDsLocked()
+}
+
 // Definitions returns the parsed definitions of every user CRD, sorted by
 // CRD name.
 func (s *Store) Definitions() []*Definition {
@@ -470,6 +492,10 @@ func (s *Store) Groups() []string {
 func (s *Store) ListCRDs() []*unstructured.Unstructured {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.listCRDsLocked()
+}
+
+func (s *Store) listCRDsLocked() []*unstructured.Unstructured {
 	names := make([]string, 0, len(s.crds))
 	for name := range s.crds {
 		names = append(names, name)
@@ -527,6 +553,7 @@ func (s *Store) CreateCRD(obj *unstructured.Unstructured) (*unstructured.Unstruc
 	s.persistRV()
 	s.crds[name] = created
 	s.defs[name] = def
+	s.crdRevision++
 	s.reindexLocked()
 	s.appendEventLocked("ADDED", created, newRV, crdGroup, crdPlural, "")
 	return created.DeepCopy(), nil
@@ -590,6 +617,7 @@ func (s *Store) UpdateCRD(obj *unstructured.Unstructured, expectedRV string) (*u
 	s.persistRV()
 	s.crds[name] = updated
 	s.defs[name] = def
+	s.crdRevision++
 	s.reindexLocked()
 	s.appendEventLocked("MODIFIED", updated, newRV, crdGroup, crdPlural, "")
 	return updated.DeepCopy(), nil
@@ -623,6 +651,7 @@ func (s *Store) UpdateCRDStatus(name string, status map[string]interface{}, expe
 	s.rv = newRV
 	s.persistRV()
 	s.crds[name] = updated
+	s.crdRevision++
 	s.appendEventLocked("MODIFIED", updated, newRV, crdGroup, crdPlural, "")
 	return updated.DeepCopy(), nil
 }
@@ -668,6 +697,7 @@ func (s *Store) DeleteCRD(name string) (*unstructured.Unstructured, error) {
 	}
 	delete(s.crds, name)
 	delete(s.defs, name)
+	s.crdRevision++
 	s.reindexLocked()
 	s.rv++
 	deletedCRD := existing.DeepCopy()

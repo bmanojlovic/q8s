@@ -81,11 +81,16 @@ the names changed, and run the generator with `-crds`.
 The trimmed document has real definitions, so kubectl client-side
 validation now enforces the upstream schemas instead of accepting any
 object shape. The protobuf representation of the same document is generated
-lazily from the embedded JSON for clients that request
-`application/com.github.proto-openapi.spec.v2.v1.0+protobuf`.
+from the JSON for clients that request
+`application/com.github.proto-openapi.spec.v2.v1.0+protobuf` and is cached
+with it.
 
-User CustomResourceDefinitions created through the API are not added to the
-embedded `/openapi/v2` document, and `/openapi/v3` stays 404 so kubectl falls
-back to v2. `kubectl create`, `kubectl apply` and `kubectl get` still work for
-custom resources because discovery lists them and kubectl sends objects whose
-schema it does not know. `kubectl explain` has no schema for them.
+Installed CustomResourceDefinitions are added to `/openapi/v2` at request time
+from their served versions' schemas, so clients such as Terraform's
+`kubernetes_manifest` and `kubectl explain` can resolve those kinds. The
+definitions use the Kubernetes naming (reversed group, version, kind), include
+the `<Kind>List` definition with `x-kubernetes-group-version-kind`, and publish
+an object that preserves unknown fields for a served version without a schema.
+The merged document and its protobuf are cached and rebuilt only when the CRD
+store changes. `/openapi/v3` is not served and stays 404 so kubectl falls back
+to v2.

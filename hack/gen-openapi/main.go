@@ -35,6 +35,8 @@ import (
 	"strings"
 
 	"sigs.k8s.io/yaml"
+
+	"q8s/internal/openapiv2"
 )
 
 // openapiVersion is reported in the generated document's info section. It
@@ -327,33 +329,13 @@ func addCRDDefinitions(trimmed, crdYAML []byte) ([]byte, error) {
 		}
 		group := nestedString(obj, "spec", "group")
 		kind := nestedString(obj, "spec", "names", "kind")
-		version, schema := crdVersionSchema(obj)
+		version, schema := firstServedSchema(obj)
 		if group == "" || kind == "" || version == "" || schema == nil {
 			return nil, fmt.Errorf("CRD %s has no group, kind, version or schema", nestedString(obj, "metadata", "name"))
 		}
-		definition := fmt.Sprintf("io.traefik.%s.%s", version, kind)
-		sanitizeSwaggerSchema(schema)
-		schema["x-kubernetes-group-version-kind"] = []interface{}{map[string]interface{}{
-			"group": group, "version": version, "kind": kind,
-		}}
-		doc.Definitions[definition] = schema
-
-		list := map[string]interface{}{
-			"type": "object",
-			"x-kubernetes-group-version-kind": []interface{}{map[string]interface{}{
-				"group": group, "version": version, "kind": kind + "List",
-			}},
-			"properties": map[string]interface{}{
-				"apiVersion": map[string]interface{}{"type": "string"},
-				"kind":       map[string]interface{}{"type": "string"},
-				"metadata":   map[string]interface{}{"type": "object"},
-				"items": map[string]interface{}{
-					"type":  "array",
-					"items": map[string]interface{}{"$ref": "#/definitions/" + definition},
-				},
-			},
+		if err := openapiv2.Add(doc.Definitions, group, version, kind, schema, false); err != nil {
+			return nil, fmt.Errorf("add CRD %s: %w", nestedString(obj, "metadata", "name"), err)
 		}
-		doc.Definitions[definition+"List"] = list
 	}
 	return json.Marshal(doc)
 }
@@ -383,41 +365,12 @@ func addCRDDefinitionsFromList(trimmed, crdListJSON []byte) ([]byte, error) {
 	return addCRDDefinitions(trimmed, stream)
 }
 
-// sanitizeSwaggerSchema removes OpenAPI v3 schema-composition keywords that
-// Swagger 2.0 (and gnostic's validator) reject. The CRD schema is otherwise
-// kept as-is; x-kubernetes-int-or-string still tells clients about the
-// integer-or-string shape of fields such as a Service port.
-func sanitizeSwaggerSchema(value interface{}) {
-	switch node := value.(type) {
-	case map[string]interface{}:
-		for _, key := range []string{"anyOf", "oneOf", "allOf", "not", "nullable"} {
-			delete(node, key)
-		}
-		for _, child := range node {
-			sanitizeSwaggerSchema(child)
-		}
-	case []interface{}:
-		for _, child := range node {
-			sanitizeSwaggerSchema(child)
-		}
-	}
-}
-
-// crdVersionSchema returns the first served version name and its
+// firstServedSchema returns the first served version name and its
 // openAPIV3Schema from a decoded CRD.
-func crdVersionSchema(obj map[string]interface{}) (string, map[string]interface{}) {
-	spec, _ := obj["spec"].(map[string]interface{})
-	versions, _ := spec["versions"].([]interface{})
-	for _, raw := range versions {
-		version, ok := raw.(map[string]interface{})
-		if !ok || version["served"] == false {
-			continue
-		}
-		name, _ := version["name"].(string)
-		schema, _ := version["schema"].(map[string]interface{})
-		openAPI, _ := schema["openAPIV3Schema"].(map[string]interface{})
-		if name != "" && openAPI != nil {
-			return name, openAPI
+func firstServedSchema(obj map[string]interface{}) (string, map[string]interface{}) {
+	for _, version := range openapiv2.ServedVersions(obj) {
+		if version.Name != "" && version.Schema != nil {
+			return version.Name, version.Schema
 		}
 	}
 	return "", nil

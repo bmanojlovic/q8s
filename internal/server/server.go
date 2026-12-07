@@ -123,6 +123,9 @@ type Server struct {
 	disableUnitHook  func(name string) error
 	// disk caches the short-lived disk pressure check for write requests.
 	disk diskPressureCache
+	// openapi caches /openapi/v2 merged with the installed CRDs. It is keyed
+	// on the CRD store revision so custom resource writes do not rebuild it.
+	openapi openapiV2Cache
 	// node holds the synthetic node's stable boot time and resourceVersion.
 	node nodeState
 	// podCIDR caches node.spec.podCIDR, refreshed when a namespace network is
