@@ -3,8 +3,6 @@ package server
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha1"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -497,9 +495,7 @@ func (s *Server) servePodStream(w http.ResponseWriter, r *http.Request, stream p
 	defer conn.Close()
 
 	// WebSocket handshake.
-	h := sha1.New()
-	h.Write([]byte(key + wsGUID))
-	accept := base64.StdEncoding.EncodeToString(h.Sum(nil))
+	accept := wsAcceptKey(key)
 
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
 		"Upgrade: websocket\r\n" +

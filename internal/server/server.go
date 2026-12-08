@@ -148,6 +148,9 @@ type Server struct {
 	hostLoopbackWarn sync.Once
 	// svcProxy owns the rootless Service proxy listeners and helper lifecycle.
 	svcProxy svcProxyState
+	// leases is the in-memory coordination.k8s.io/v1 Lease store. Leases are
+	// deliberately not persisted; see leases.go.
+	leases leaseStore
 }
 
 // maxRequestBodyBytes caps request bodies (same order of magnitude as real
@@ -199,7 +202,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.Manager != nil {
 		s.network.ops = podmanNetworkOps{manager: cfg.Manager}
 	}
-	s.handler = auth.Handler(s.authorizeMiddleware(s.diskGuardMiddleware(s.applyMiddleware(s.mux))))
+	s.handler = auth.Handler(s.authorizeMiddleware(s.diskGuardMiddleware(s.applyMiddleware(s.watchWebSocketMiddleware(s.mux)))))
 
 	s.setupRoutes()
 
@@ -543,6 +546,8 @@ func (s *Server) setupRoutes() {
 	// coordination.k8s.io API group (node lease for kubectl describe node)
 	s.mux.HandleFunc("/apis/coordination.k8s.io", s.handleCoordinationRoot)
 	s.mux.HandleFunc("/apis/coordination.k8s.io/v1", s.handleCoordinationV1)
+	s.mux.HandleFunc("/apis/coordination.k8s.io/v1/leases", s.handleLeaseCluster)
+	s.mux.HandleFunc("/apis/coordination.k8s.io/v1/leases/", s.handleLeaseCluster)
 	s.mux.HandleFunc("/apis/coordination.k8s.io/v1/namespaces/", s.handleLease)
 
 	// storage.k8s.io API group (kubectl get storageclasses)
