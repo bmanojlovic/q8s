@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -50,13 +52,17 @@ type InstallConfig struct {
 	// added to a container that requests one. A nil map keeps the existing
 	// value.
 	Devices map[string]string
-	// RegenerateCerts forces certificate regeneration even if they already exist.
-	RegenerateCerts bool
+	// RotateCA replaces the CA, the server key pair and the admin client key
+	// pair. Every issued kubeconfig becomes invalid.
+	RotateCA bool
+	// ReissueServerCert forces a new server certificate from the existing CA
+	// even when its SANs and expiry would not require one.
+	ReissueServerCert bool
 }
 
 // PersistentConfig is the install-time configuration persisted to config.json.
-// It survives cert regeneration and is the source of truth for port, server URL,
-// and certificate SANs.
+// It survives certificate re-issue and CA rotation and is the source of truth
+// for port, server URL, and certificate SANs.
 type PersistentConfig struct {
 	Name          string   `json:"name"`
 	Port          int      `json:"port"`
@@ -185,56 +191,297 @@ func installBinary(dst string) error {
 	return os.Rename(tmp, dst)
 }
 
-// certsNeedRegen decides whether TLS certs must be regenerated: always when
-// they don't exist or --regenerate-certs was passed; when the merged SAN
-// list differs from what was previously persisted; when any existing cert
-// fails to parse (truncated or corrupt file); or when the server cert
-// expires within certRenewWindow. Unchanged SANs on re-run must not mint a
-// fresh identity — but neither may `q8s install` keep saying "skipping
-// generation" while every client gets opaque TLS errors on an expired cert.
-func certsNeedRegen(dataDir string, certsExist, force bool, merged, existing PersistentConfig) bool {
-	if !certsExist || force {
-		return true
-	}
-	if !sameStrings(merged.ExtraSANIPs, existing.ExtraSANIPs) ||
-		!sameStrings(merged.ExtraSANDNS, existing.ExtraSANDNS) {
-		return true
-	}
-	notAfter, err := certExpiry(filepath.Join(dataDir, "certs", "server.crt"))
-	if err != nil {
-		return true // unreadable/unparseable cert: safest is to regenerate
-	}
-	if remaining := time.Until(notAfter); remaining < certRenewWindow {
-		fmt.Printf("Server certificate expires in %s — regenerating.\n", remaining.Round(time.Hour))
-		return true
-	}
-	return false
-}
-
 // certRenewWindow is how close to expiry a certificate must be before
-// `q8s install` regenerates it.
+// `q8s install` re-issues it.
 const certRenewWindow = 30 * 24 * time.Hour
 
-// certExpiry parses a PEM certificate file and returns its NotAfter.
-func certExpiry(path string) (time.Time, error) {
+// certValidity is the lifetime of a leaf certificate q8s issues. A re-issued
+// certificate is shorter when the CA expires sooner.
+const certValidity = 365 * 24 * time.Hour
+
+// HostContainersInternal is the DNS name podman gives the host inside its
+// networks. The server certificate always carries it, so clients that connect
+// to https://host.containers.internal:<port> can verify the server even when
+// they ignore a kubeconfig tls-server-name.
+const HostContainersInternal = "host.containers.internal"
+
+// certInstallOptions are the certificate-relevant inputs of an install.
+type certInstallOptions struct {
+	Rootful           bool
+	RotateCA          bool
+	ReissueServerCert bool
+	HostGatewayIP     string
+	ExtraSANIPs       []net.IP
+	ExtraSANDNS       []string
+}
+
+// requiredServerSANs returns the SANs the server certificate must always
+// contain: the configured extras plus the computed defaults. The defaults are
+// not persisted in config.json.
+func requiredServerSANs(rootful bool, hostGatewayIP string, extraIPs []net.IP, extraDNS []string) ([]net.IP, []string) {
+	ips := appendIPs(nil, extraIPs)
+	dns := appendStrings(nil, extraDNS)
+	dns = appendStrings(dns, []string{HostContainersInternal})
+	if !rootful {
+		if ip := net.ParseIP(hostGatewayIP); ip != nil {
+			ips = appendIPs(ips, []net.IP{ip})
+		}
+	}
+	return ips, dns
+}
+
+// serverSANs returns the complete SAN set for a newly issued server
+// certificate: the required set plus the local addresses and names.
+func serverSANs(rootful bool, hostGatewayIP string, extraIPs []net.IP, extraDNS []string) ([]net.IP, []string) {
+	requiredIPs, requiredDNS := requiredServerSANs(rootful, hostGatewayIP, extraIPs, extraDNS)
+	return appendIPs(localIPs(), requiredIPs), appendStrings(localDNSNames(), requiredDNS)
+}
+
+// ensureCerts makes dataDir/certs contain a usable certificate set. Routine
+// runs re-issue only the certificates that need it and keep ca.crt, ca.key and
+// every private key. Only --rotate-ca (or an unusable CA) creates a new CA.
+// The boolean result reports whether an existing certificate was replaced, so
+// the caller can restart the API server.
+func ensureCerts(dataDir string, opts certInstallOptions) (bool, error) {
+	certDir := filepath.Join(dataDir, "certs")
+	allIPs, allDNS := serverSANs(opts.Rootful, opts.HostGatewayIP, opts.ExtraSANIPs, opts.ExtraSANDNS)
+
+	fresh := !anyCertsPresent(dataDir)
+	if opts.RotateCA {
+		c, err := generateCerts(allIPs, allDNS)
+		if err != nil {
+			return false, fmt.Errorf("failed to generate certs: %w", err)
+		}
+		if err := writeCerts(dataDir, c); err != nil {
+			return false, fmt.Errorf("failed to write certs: %w", err)
+		}
+		if err := SaveRevokedCertificates(RevokedPath(dataDir), RevokedCertificates{}); err != nil {
+			return false, fmt.Errorf("failed to reset %s: %w", RevokedPath(dataDir), err)
+		}
+		if fresh {
+			fmt.Println("Generated TLS certificates.")
+			return false, nil
+		}
+		fmt.Println("Rotated the q8s CA and generated new server and admin client keys and certificates.")
+		printCARotationNotice()
+		return true, nil
+	}
+
+	if fresh {
+		c, err := generateCerts(allIPs, allDNS)
+		if err != nil {
+			return false, fmt.Errorf("failed to generate certs: %w", err)
+		}
+		if err := writeCerts(dataDir, c); err != nil {
+			return false, fmt.Errorf("failed to write certs: %w", err)
+		}
+		fmt.Println("Generated TLS certificates.")
+		return false, nil
+	}
+
+	caCert, caKey, err := loadCA(certDir)
+	if err != nil {
+		return regenerateAllCerts(dataDir, allIPs, allDNS, err)
+	}
+	serverKey, err := loadPrivateKey(filepath.Join(certDir, "server.key"), "server key")
+	if err != nil {
+		return regenerateAllCerts(dataDir, allIPs, allDNS, err)
+	}
+	clientKey, err := loadPrivateKey(filepath.Join(certDir, "client.key"), "admin client key")
+	if err != nil {
+		return regenerateAllCerts(dataDir, allIPs, allDNS, err)
+	}
+
+	if remaining := time.Until(caCert.NotAfter); remaining < certRenewWindow {
+		fmt.Printf("Warning: the q8s CA certificate expires in %s. Re-issued certificates cannot outlive it; run 'q8s install --rotate-ca' to replace the CA.\n", remaining.Round(time.Hour))
+	}
+
+	var serverReasons []string
+	if opts.ReissueServerCert {
+		serverReasons = append(serverReasons, "requested")
+	}
+	serverCert, err := loadCertificate(filepath.Join(certDir, "server.crt"), "server certificate")
+	if err != nil {
+		serverReasons = append(serverReasons, "certificate unreadable")
+	} else {
+		if remaining := time.Until(serverCert.NotAfter); remaining < certRenewWindow {
+			serverReasons = append(serverReasons, fmt.Sprintf("expires in %s", remaining.Round(time.Hour)))
+		}
+		if !sameSANSet(serverCert, allIPs, allDNS) {
+			serverReasons = append(serverReasons, "SANs changed")
+		}
+	}
+
+	clientReissue := false
+	clientCert, err := loadCertificate(filepath.Join(certDir, "client.crt"), "admin client certificate")
+	if err != nil || time.Until(clientCert.NotAfter) < certRenewWindow {
+		clientReissue = true
+	}
+
+	if len(serverReasons) == 0 && !clientReissue {
+		fmt.Println("TLS certificates are valid, nothing to re-issue.")
+		return false, nil
+	}
+
+	if len(serverReasons) > 0 {
+		certPEM, err := issueServerCert(caCert, caKey, serverKey, allIPs, allDNS, certValidity)
+		if err != nil {
+			return false, fmt.Errorf("failed to re-issue server certificate: %w", err)
+		}
+		if err := writeCertFile(certDir, "server.crt", certPEM); err != nil {
+			return false, fmt.Errorf("failed to write server certificate: %w", err)
+		}
+	}
+	if clientReissue {
+		certPEM, err := issueClientCert(caCert, caKey, clientKey, certValidity)
+		if err != nil {
+			return false, fmt.Errorf("failed to re-issue admin client certificate: %w", err)
+		}
+		if err := writeCertFile(certDir, "client.crt", certPEM); err != nil {
+			return false, fmt.Errorf("failed to write admin client certificate: %w", err)
+		}
+	}
+
+	switch {
+	case len(serverReasons) > 0 && clientReissue:
+		fmt.Printf("Re-issued server certificate (%s) and admin client certificate; CA unchanged.\n", strings.Join(serverReasons, ", "))
+	case len(serverReasons) > 0:
+		fmt.Printf("Re-issued server certificate (%s); CA and client kubeconfigs unchanged.\n", strings.Join(serverReasons, ", "))
+	default:
+		fmt.Println("Re-issued admin client certificate (expiring); CA and server certificate unchanged.")
+	}
+	return true, nil
+}
+
+// regenerateAllCerts falls back to a new CA when the existing one cannot be
+// used. It is never reached on a healthy install.
+func regenerateAllCerts(dataDir string, ips []net.IP, dns []string, reason error) (bool, error) {
+	fmt.Printf("Warning: %v; generating a new CA and all certificates instead.\n", reason)
+	c, err := generateCerts(ips, dns)
+	if err != nil {
+		return false, fmt.Errorf("failed to generate certs: %w", err)
+	}
+	if err := writeCerts(dataDir, c); err != nil {
+		return false, fmt.Errorf("failed to write certs: %w", err)
+	}
+	printCARotationNotice()
+	return true, nil
+}
+
+// printCARotationNotice explains what a new CA invalidates.
+func printCARotationNotice() {
+	fmt.Println("Every 'q8s kubeconfig --user' kubeconfig and every admin kubeconfig on other machines is now invalid and must be re-issued.")
+	fmt.Println("Every running q8s workload is restarted after q8s-api, so no process keeps the old CA.")
+}
+
+// loadCA reads ca.crt and ca.key and checks that they belong together.
+func loadCA(certDir string) (*x509.Certificate, *ecdsa.PrivateKey, error) {
+	caCert, err := loadCertificate(filepath.Join(certDir, "ca.crt"), "CA certificate")
+	if err != nil {
+		return nil, nil, err
+	}
+	caKey, err := loadPrivateKey(filepath.Join(certDir, "ca.key"), "CA key")
+	if err != nil {
+		return nil, nil, err
+	}
+	if !samePublicKey(caCert.PublicKey, &caKey.PublicKey) {
+		return nil, nil, fmt.Errorf("CA key does not match ca.crt")
+	}
+	return caCert, caKey, nil
+}
+
+func loadCertificate(path, label string) (*x509.Certificate, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return time.Time{}, err
+		return nil, fmt.Errorf("cannot read %s: %w", label, err)
 	}
+	cert, err := parseCertificatePEM(data)
+	if err != nil {
+		return nil, fmt.Errorf("cannot parse %s: %w", label, err)
+	}
+	return cert, nil
+}
+
+func loadPrivateKey(path, label string) (*ecdsa.PrivateKey, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read %s: %w", label, err)
+	}
+	key, err := parsePrivateKeyPEM(data)
+	if err != nil {
+		return nil, fmt.Errorf("cannot parse %s: %w", label, err)
+	}
+	return key, nil
+}
+
+func parseCertificatePEM(data []byte) (*x509.Certificate, error) {
 	block, _ := pem.Decode(data)
 	if block == nil {
-		return time.Time{}, fmt.Errorf("%s: no PEM block", path)
+		return nil, fmt.Errorf("no PEM block")
 	}
-	c, err := x509.ParseCertificate(block.Bytes)
+	return x509.ParseCertificate(block.Bytes)
+}
+
+func parsePrivateKeyPEM(data []byte) (*ecdsa.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, fmt.Errorf("no PEM block")
+	}
+	return x509.ParseECPrivateKey(block.Bytes)
+}
+
+func samePublicKey(a, b interface{}) bool {
+	aDER, err := x509.MarshalPKIXPublicKey(a)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("%s: %w", path, err)
+		return false
 	}
-	return c.NotAfter, nil
+	bDER, err := x509.MarshalPKIXPublicKey(b)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(aDER, bDER)
+}
+
+// sameSANSet reports whether the certificate carries exactly the required
+// SANs. An added, removed or changed SAN all mean the certificate no longer
+// matches the install configuration. Local addresses and the hostname are
+// part of the required set, so a changed host address also refreshes the
+// certificate.
+func sameSANSet(cert *x509.Certificate, ips []net.IP, dns []string) bool {
+	if len(cert.IPAddresses) != len(ips) || len(cert.DNSNames) != len(dns) {
+		return false
+	}
+	haveIP := make(map[string]bool, len(cert.IPAddresses))
+	for _, ip := range cert.IPAddresses {
+		haveIP[ip.String()] = true
+	}
+	for _, ip := range ips {
+		if !haveIP[ip.String()] {
+			return false
+		}
+	}
+	haveDNS := make(map[string]bool, len(cert.DNSNames))
+	for _, name := range cert.DNSNames {
+		haveDNS[strings.ToLower(name)] = true
+	}
+	for _, name := range dns {
+		if !haveDNS[strings.ToLower(name)] {
+			return false
+		}
+	}
+	return true
+}
+
+func writeCertFile(certDir, name string, data []byte) error {
+	if err := os.MkdirAll(certDir, 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(certDir, name), data, 0600)
 }
 
 // allCertsPresent reports whether every file q8s needs is on disk. Checking
 // only ca.crt would let a partial set (ca.crt present, server.crt missing
-// after a failed write) count as "certs exist", skip regeneration, and then
+// after a failed write) count as "certs exist", skip re-issuing, and then
 // die at `q8s serve` reading the missing file.
 func allCertsPresent(dataDir string) bool {
 	for _, name := range []string{"ca.crt", "ca.key", "server.crt", "server.key", "client.crt", "client.key"} {
@@ -245,21 +492,15 @@ func allCertsPresent(dataDir string) bool {
 	return true
 }
 
-// sameStrings reports whether two string slices contain the same set.
-func sameStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	seen := make(map[string]bool, len(a))
-	for _, s := range a {
-		seen[s] = true
-	}
-	for _, s := range b {
-		if !seen[s] {
-			return false
+// anyCertsPresent distinguishes a fresh install (no files at all) from a
+// partial certificate set that needs the full-generation fallback.
+func anyCertsPresent(dataDir string) bool {
+	for _, name := range []string{"ca.crt", "ca.key", "server.crt", "server.key", "client.crt", "client.key"} {
+		if _, err := os.Stat(filepath.Join(dataDir, "certs", name)); err == nil {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // restartService restarts q8s-api and verifies the restart actually
@@ -344,14 +585,13 @@ func Install(cfg InstallConfig) error {
 		}
 	}
 
-	// Load existing persistent config (preserves SANs across regen).
+	// Load existing persistent config (preserves SANs across re-issue).
 	existing, _ := LoadConfig(dataDir)
 	// Older installs persisted --san-dns unvalidated. Drop invalid names from
 	// the existing list itself, not only from the merge, so cleaning them up
-	// is not a SAN change: a SAN change regenerates the CA and the client
-	// identity, which would invalidate every kubeconfig for a name that was
-	// never usable. The invalid name leaves the certificate at the next real
-	// regeneration.
+	// does not keep a name that was never usable in config.json. A resulting
+	// SAN change only re-issues the server certificate; the CA and the client
+	// identity stay, so no kubeconfig is invalidated.
 	existing.ExtraSANDNS = validSANDNS(existing.ExtraSANDNS)
 
 	// Merge: new flags override, existing values fill gaps.
@@ -455,34 +695,24 @@ func Install(cfg InstallConfig) error {
 		addDNS(name)
 	}
 
-	// Generate TLS certs if they don't exist or regeneration is requested.
-	// Re-running install with an unchanged SAN list must not mint a fresh
-	// CA/client identity — callers that merge repeated kubeconfig fetches
-	// would otherwise accumulate stale, unusable entries under one context.
-	//
-	// Certs are written BEFORE config.json is persisted: config.json records
-	// the SAN list that certsNeedRegen compares against, so saving it first
-	// would make a failed cert write (disk full, permissions) permanently
-	// suppress regeneration — every later run would see "SANs unchanged"
-	// and skip, leaving the new SAN missing from the server cert forever.
-	certsExist := allCertsPresent(dataDir)
-	certsRegenerated := false
-	if certsNeedRegen(dataDir, certsExist, cfg.RegenerateCerts, pcfg, existing) {
-		c, err := generateCerts(sanIPs, pcfg.ExtraSANDNS)
-		if err != nil {
-			return fmt.Errorf("failed to generate certs: %w", err)
-		}
-		if err := writeCerts(dataDir, c); err != nil {
-			return fmt.Errorf("failed to write certs: %w", err)
-		}
-		if certsExist {
-			fmt.Println("Regenerated TLS certificates with updated SANs.")
-			certsRegenerated = true
-		} else {
-			fmt.Println("Generated TLS certificates.")
-		}
-	} else {
-		fmt.Println("TLS certificates already exist, skipping generation.")
+	// Certificates: a routine install re-issues only what changed and keeps
+	// the CA, so existing kubeconfigs stay valid. Only --rotate-ca creates a
+	// new CA. Certs are written BEFORE config.json is persisted: a failed
+	// cert write must not leave config.json recording settings the certs do
+	// not have. config.json is not used to decide re-issuing: the SANs in
+	// server.crt are authoritative, so the computed default SANs reach an
+	// existing install on the next run.
+	caBefore, _ := os.ReadFile(filepath.Join(dataDir, "certs", "ca.crt"))
+	certsRegenerated, err := ensureCerts(dataDir, certInstallOptions{
+		Rootful:           cfg.Rootful,
+		RotateCA:          cfg.RotateCA,
+		ReissueServerCert: cfg.ReissueServerCert,
+		HostGatewayIP:     pcfg.HostGatewayIP,
+		ExtraSANIPs:       sanIPs,
+		ExtraSANDNS:       pcfg.ExtraSANDNS,
+	})
+	if err != nil {
+		return err
 	}
 
 	// Persist config after certs succeeded (see above). A partial failure
@@ -515,13 +745,21 @@ func Install(cfg InstallConfig) error {
 		ensureFirewallReload()
 	}
 
-	// Restart service if certs were regenerated (so it picks up the new cert)
+	// Restart service if a certificate was replaced (so it picks up the new cert)
 	if certsRegenerated {
 		systemctlArgs := []string{"--user"}
 		if cfg.Rootful {
 			systemctlArgs = nil
 		}
 		restartService(systemctlArgs)
+		// A new CA (--rotate-ca, or a fallback after unusable CA material on
+		// an existing install) leaves every running workload holding the old
+		// one. Restart them all: a leftover that cannot talk to the API
+		// serves no purpose. q8s serve has rewritten the workload
+		// kubeconfigs by now.
+		if caAfter, _ := os.ReadFile(filepath.Join(dataDir, "certs", "ca.crt")); len(caBefore) > 0 && !bytes.Equal(caBefore, caAfter) {
+			restartWorkloadUnits(systemctlArgs)
+		}
 	}
 
 	// Print instructions
@@ -561,24 +799,13 @@ type certs struct {
 }
 
 func generateCerts(extraIPs []net.IP, extraDNS []string) (certs, error) {
-	return generateCertsValid(extraIPs, extraDNS, 365*24*time.Hour)
+	return generateCertsValid(extraIPs, extraDNS, certValidity)
 }
 
 // generateCertsValid is generateCerts with an explicit validity (tests use
 // near-expiry certificates to exercise the renewal window).
 func generateCertsValid(extraIPs []net.IP, extraDNS []string, validity time.Duration) (certs, error) {
 	var c certs
-	// Random serials and checked errors: a failed keygen must fail the
-	// install (nil-deref panics otherwise), and per-RFC 5280 serials from
-	// a CA should be unpredictable.
-	newSerial := func() *big.Int {
-		limit := new(big.Int).Lsh(big.NewInt(1), 128)
-		n, err := rand.Int(rand.Reader, limit)
-		if err != nil {
-			return big.NewInt(1)
-		}
-		return n
-	}
 	// NotBefore backdated 5 minutes so a slightly-ahead server clock
 	// doesn't reject the cert as "not yet valid" in the very first seconds.
 	notBefore := time.Now().Add(-5 * time.Minute)
@@ -589,19 +816,8 @@ func generateCertsValid(extraIPs []net.IP, extraDNS []string, validity time.Dura
 	if err != nil {
 		return c, fmt.Errorf("generate CA key: %w", err)
 	}
-	caTemplate := x509.Certificate{
-		SerialNumber: newSerial(),
-		Subject: pkix.Name{
-			Organization: []string{"q8s"},
-			CommonName:   "q8s CA",
-		},
-		NotBefore:             notBefore,
-		NotAfter:              notAfter,
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	caCertDER, err := x509.CreateCertificate(rand.Reader, &caTemplate, &caTemplate, &caPriv.PublicKey, caPriv)
+	caTemplate := caCertTemplate(newCertSerial(), notBefore, notAfter)
+	caCertDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caPriv.PublicKey, caPriv)
 	if err != nil {
 		return c, fmt.Errorf("create CA cert: %w", err)
 	}
@@ -611,20 +827,12 @@ func generateCertsValid(extraIPs []net.IP, extraDNS []string, validity time.Dura
 	if err != nil {
 		return c, fmt.Errorf("generate server key: %w", err)
 	}
-	serverTemplate := x509.Certificate{
-		SerialNumber: newSerial(),
-		Subject: pkix.Name{
-			Organization: []string{"q8s"},
-			CommonName:   "q8s-server",
-		},
-		NotBefore:   notBefore,
-		NotAfter:    notAfter,
-		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		IPAddresses: appendIPs(localIPs(), extraIPs),
-		DNSNames:    appendStrings(localDNSNames(), extraDNS),
-	}
-	serverCertDER, err := x509.CreateCertificate(rand.Reader, &serverTemplate, &caTemplate, &serverPriv.PublicKey, caPriv)
+	// host.containers.internal is a default SAN for every server certificate,
+	// even when a caller bypasses ensureCerts.
+	serverDNS := appendStrings(localDNSNames(), extraDNS)
+	serverDNS = appendStrings(serverDNS, []string{HostContainersInternal})
+	serverTemplate := serverCertTemplate(newCertSerial(), notBefore, notAfter, appendIPs(localIPs(), extraIPs), serverDNS)
+	serverCertDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, caTemplate, &serverPriv.PublicKey, caPriv)
 	if err != nil {
 		return c, fmt.Errorf("create server cert: %w", err)
 	}
@@ -634,18 +842,8 @@ func generateCertsValid(extraIPs []net.IP, extraDNS []string, validity time.Dura
 	if err != nil {
 		return c, fmt.Errorf("generate client key: %w", err)
 	}
-	clientTemplate := x509.Certificate{
-		SerialNumber: newSerial(),
-		Subject: pkix.Name{
-			Organization: []string{"q8s-user"},
-			CommonName:   "q8s-user",
-		},
-		NotBefore:   notBefore,
-		NotAfter:    notAfter,
-		KeyUsage:    x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
-	}
-	clientCertDER, err := x509.CreateCertificate(rand.Reader, &clientTemplate, &caTemplate, &clientPriv.PublicKey, caPriv)
+	clientTemplate := clientCertTemplate(newCertSerial(), notBefore, notAfter)
+	clientCertDER, err := x509.CreateCertificate(rand.Reader, clientTemplate, caTemplate, &clientPriv.PublicKey, caPriv)
 	if err != nil {
 		return c, fmt.Errorf("create client cert: %w", err)
 	}
@@ -659,6 +857,106 @@ func generateCertsValid(extraIPs []net.IP, extraDNS []string, validity time.Dura
 		clientKey:  marshalECDSA(clientPriv),
 	}
 	return c, nil
+}
+
+// newCertSerial returns an unpredictable per-RFC 5280 serial. A failed
+// keygen must fail the install (nil-deref panics otherwise).
+func newCertSerial() *big.Int {
+	limit := new(big.Int).Lsh(big.NewInt(1), 128)
+	n, err := rand.Int(rand.Reader, limit)
+	if err != nil {
+		return big.NewInt(1)
+	}
+	return n
+}
+
+func caCertTemplate(serial *big.Int, notBefore, notAfter time.Time) *x509.Certificate {
+	return &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			Organization: []string{"q8s"},
+			CommonName:   "q8s CA",
+		},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+}
+
+func serverCertTemplate(serial *big.Int, notBefore, notAfter time.Time, ips []net.IP, dns []string) *x509.Certificate {
+	return &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			Organization: []string{"q8s"},
+			CommonName:   "q8s-server",
+		},
+		NotBefore:   notBefore,
+		NotAfter:    notAfter,
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses: ips,
+		DNSNames:    dns,
+	}
+}
+
+func clientCertTemplate(serial *big.Int, notBefore, notAfter time.Time) *x509.Certificate {
+	return &x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			Organization: []string{"q8s-user"},
+			CommonName:   "q8s-user",
+		},
+		NotBefore:   notBefore,
+		NotAfter:    notAfter,
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+}
+
+// issueServerCert signs a new server certificate for serverKey with caCert.
+// The subject, key usage and EKU match generateCertsValid.
+func issueServerCert(caCert *x509.Certificate, caKey, serverKey *ecdsa.PrivateKey, ips []net.IP, dns []string, validity time.Duration) ([]byte, error) {
+	notBefore, notAfter, err := reissueWindow(caCert, validity)
+	if err != nil {
+		return nil, err
+	}
+	template := serverCertTemplate(newCertSerial(), notBefore, notAfter, ips, dns)
+	der, err := x509.CreateCertificate(rand.Reader, template, caCert, &serverKey.PublicKey, caKey)
+	if err != nil {
+		return nil, fmt.Errorf("create server certificate: %w", err)
+	}
+	return toPEMBlock("CERTIFICATE", der), nil
+}
+
+// issueClientCert signs a new admin client certificate for clientKey with
+// caCert. The subject, key usage and EKU match generateCertsValid.
+func issueClientCert(caCert *x509.Certificate, caKey, clientKey *ecdsa.PrivateKey, validity time.Duration) ([]byte, error) {
+	notBefore, notAfter, err := reissueWindow(caCert, validity)
+	if err != nil {
+		return nil, err
+	}
+	template := clientCertTemplate(newCertSerial(), notBefore, notAfter)
+	der, err := x509.CreateCertificate(rand.Reader, template, caCert, &clientKey.PublicKey, caKey)
+	if err != nil {
+		return nil, fmt.Errorf("create client certificate: %w", err)
+	}
+	return toPEMBlock("CERTIFICATE", der), nil
+}
+
+// reissueWindow returns the validity of a re-issued certificate, capped at
+// the CA's NotAfter.
+func reissueWindow(caCert *x509.Certificate, validity time.Duration) (time.Time, time.Time, error) {
+	notBefore := time.Now().Add(-5 * time.Minute)
+	notAfter := time.Now().Add(validity)
+	if notAfter.After(caCert.NotAfter) {
+		notAfter = caCert.NotAfter
+	}
+	if !notAfter.After(notBefore) {
+		return time.Time{}, time.Time{}, fmt.Errorf("CA certificate expired at %s; run 'q8s install --rotate-ca'", caCert.NotAfter.UTC().Format(time.RFC3339))
+	}
+	return notBefore, notAfter, nil
 }
 
 func toPEMBlock(typeStr string, derBytes []byte) []byte {
@@ -1035,4 +1333,44 @@ func validSANDNS(names []string) []string {
 		out = append(out, n)
 	}
 	return out
+}
+
+// restartWorkloadUnits restarts the systemd unit of every running container
+// q8s manages, found through the PODMAN_SYSTEMD_UNIT label podman puts on
+// containers started from a unit (for a multi-container pod that is each
+// member unit and, through the infra container, the -pod.service).
+func restartWorkloadUnits(systemctlArgs []string) {
+	out, err := exec.Command("podman", "ps", "--filter", "label=app.kubernetes.io/managed-by=q8s",
+		"--format", "{{index .Labels \"PODMAN_SYSTEMD_UNIT\"}}").Output()
+	if err != nil {
+		fmt.Printf("Warning: listing q8s containers failed: %v; restart the workloads manually.\n", err)
+		return
+	}
+	units := workloadUnitsToRestart(string(out))
+	failed := 0
+	for _, unit := range units {
+		if err := exec.Command("systemctl", append(append([]string{}, systemctlArgs...), "restart", unit)...).Run(); err != nil {
+			fmt.Printf("Warning: systemctl restart %s failed: %v\n", unit, err)
+			failed++
+		}
+	}
+	fmt.Printf("Restarted %d workload unit(s) for the new CA (%d failed).\n", len(units)-failed, failed)
+}
+
+// workloadUnitsToRestart turns the PODMAN_SYSTEMD_UNIT column of podman ps
+// into a sorted, de-duplicated unit list. Containers without the label (not
+// started by systemd) are skipped.
+func workloadUnitsToRestart(out string) []string {
+	seen := map[string]bool{}
+	var units []string
+	for _, line := range strings.Split(out, "\n") {
+		unit := strings.TrimSpace(line)
+		if unit == "" || unit == "<no value>" || !strings.HasSuffix(unit, ".service") || seen[unit] {
+			continue
+		}
+		seen[unit] = true
+		units = append(units, unit)
+	}
+	sort.Strings(units)
+	return units
 }

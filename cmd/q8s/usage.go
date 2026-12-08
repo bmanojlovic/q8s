@@ -16,7 +16,8 @@ Flags:
   --server <url>       Server URL for kubeconfig (default: https://localhost:{port})
   --service-cidr <cidr> IPv4 range for Service ClusterIPs (default: 172.30.0.0/16)
   --host-gateway-ip <ip> Address rootless pods use to reach the host (default: 169.254.1.2)
-  --regenerate-certs   Force certificate regeneration
+  --reissue-server-cert  Re-issue the server certificate, keeping the CA and keys
+  --rotate-ca          Replace the CA and every certificate (invalidates kubeconfigs)
   -h, --help
 `
 
@@ -125,7 +126,9 @@ Prints the ExecCredential for the service account of the pod this command
 runs in. q8s serve writes a kubeconfig that invokes it; running it outside a
 q8s pod fails.
 
-The socket is $Q8S_WORKLOAD_SOCKET, or /var/run/q8s/workload/sa.sock.
+The socket is $Q8S_WORKLOAD_SOCKET if set, else the first that exists of
+/var/run/q8s/sock/sa.sock, /var/run/q8s/workload/sock/sa.sock and
+/var/run/q8s/workload/sa.sock.
 `
 
 // command is one q8s subcommand. The table below is both the dispatcher and

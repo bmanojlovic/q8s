@@ -31,9 +31,11 @@ type Config struct {
 	SystemdDir string // systemd user unit dir for .timer/.service files
 	ConfigDir  string // base dir for ConfigMap files: {ConfigDir}/{ns}/{cm-name}/
 	TraefikDir string // Traefik dynamic config dir for Ingress routing
-	// WorkloadDir is the host directory exposed to pods that use a
-	// ServiceAccount. It is bind-mounted read-only at
-	// quadlet.WorkloadMountPath. Empty disables the feature.
+	// WorkloadDir is the host directory holding the per-namespace kubeconfigs
+	// and the credential socket for pods that use a ServiceAccount. A pod
+	// mounts only its own namespace's subdirectory and the socket directory
+	// (quadlet.WorkloadMountPath and quadlet.WorkloadSockMountPath), never the
+	// whole directory. Empty disables the feature.
 	WorkloadDir string
 	// WorkloadBinDir is the on-disk directory holding the q8s binary the
 	// pods' exec credential plugin runs (<dataDir>/workload-bin).

@@ -563,8 +563,8 @@ func TestCertificatesCheck(t *testing.T) {
 			if c.Status != tc.want {
 				t.Fatalf("status = %q, want %q (detail %q)", c.Status, tc.want, c.Detail)
 			}
-			if tc.want == StatusWarn && !strings.Contains(c.Fix, "q8s install --regenerate-certs") {
-				t.Errorf("fix %q should regenerate certs", c.Fix)
+			if tc.want == StatusWarn && !strings.Contains(c.Fix, "q8s install") {
+				t.Errorf("fix %q should point at q8s install", c.Fix)
 			}
 			if !tc.missing && !strings.Contains(c.Detail, tc.notAfter.UTC().Format(time.RFC3339)) {
 				t.Errorf("detail %q should contain not-after %q", c.Detail, tc.notAfter.UTC().Format(time.RFC3339))

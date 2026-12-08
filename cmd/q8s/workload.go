@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,13 +15,12 @@ import (
 	"q8s/pkg/install"
 )
 
-// Workload containers see the host workload directory at this path. It holds
-// the copied q8s binary, the generated kubeconfig and the credential socket.
+// Workload containers see the per-namespace part of the host workload
+// directory at this path. It holds the kubeconfig for the pod's own namespace.
 const (
 	workloadMountDir    = "/var/run/q8s/workload"
 	workloadBinaryPath  = "/var/run/q8s/bin/q8s"
-	workloadKubeconfig  = workloadMountDir + "/kubeconfig"
-	workloadServerHost  = "host.containers.internal"
+	workloadServerHost  = install.HostContainersInternal
 	workloadClusterName = "q8s"
 	workloadUserName    = "q8s-workload"
 )
@@ -38,10 +39,32 @@ func workloadBinDir(d dirs) string {
 	return filepath.Join(d.dataDir, "workload-bin")
 }
 
+// workloadTLSServerName returns the tls-server-name a workload kubeconfig
+// needs. The server certificate normally carries the host.containers.internal
+// DNS SAN, so clients can verify the workload server URL directly. Only an
+// install that has not been re-issued yet lacks that SAN; then fall back to
+// tls-server-name: localhost. The certificate is read once by the caller, not
+// per pod.
+func workloadTLSServerName(serverCertPEM []byte) string {
+	block, _ := pem.Decode(serverCertPEM)
+	if block != nil {
+		if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+			for _, name := range cert.DNSNames {
+				if name == workloadServerHost {
+					return ""
+				}
+			}
+		}
+	}
+	return "localhost"
+}
+
 // workloadKubeconfig renders the kubeconfig a pod uses. It contains no
 // secrets: authentication goes through the exec credential plugin, which
-// asks the local socket for a short-lived certificate.
-func workloadKubeconfigFor(port int, caPEM []byte, namespace ...string) ([]byte, error) {
+// asks the local socket for a short-lived certificate. tlsServerName is empty
+// when the server certificate already carries the host.containers.internal
+// SAN.
+func workloadKubeconfigFor(port int, caPEM []byte, tlsServerName string, namespace ...string) ([]byte, error) {
 	ns := ""
 	if len(namespace) > 0 {
 		ns = namespace[0]
@@ -57,7 +80,7 @@ func workloadKubeconfigFor(port int, caPEM []byte, namespace ...string) ([]byte,
 			Cluster: workloadClusterData{
 				CertificateAuthorityData: base64.StdEncoding.EncodeToString(caPEM),
 				Server:                   fmt.Sprintf("https://%s:%d", workloadServerHost, port),
-				TLSServerName:            "localhost",
+				TLSServerName:            tlsServerName,
 			},
 		}},
 		Contexts: []workloadContext{{
@@ -83,17 +106,25 @@ func workloadKubeconfigFor(port int, caPEM []byte, namespace ...string) ([]byte,
 	return yaml.Marshal(cfg)
 }
 
-// writeWorkloadFiles writes the kubeconfig into dir and the binary copy into
-// binDir (skipped when the copy is already identical, so a restart does not
-// rewrite 26 MB for nothing).
-// Both are written to a temporary file and renamed, so a running pod never
-// sees a partially written file.
-func writeWorkloadFiles(dir, binDir string, port int, caPEM []byte) error {
+// writeWorkloadFiles writes the q8s binary copy into binDir (skipped when the
+// copy is already identical, so a restart does not rewrite 26 MB for nothing)
+// and refreshes the per-namespace kubeconfigs under dir/ns. Only pods read
+// these files, and a pod mounts just its own namespace's directory, so no
+// host-wide kubeconfig is written.
+// Every file is written to a temporary file and renamed, so a running pod
+// never sees a partially written file.
+func writeWorkloadFiles(dir, binDir string, port int, caPEM []byte, tlsServerName string) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("create workload directory %s: %w", dir, err)
 	}
 	if err := os.Chmod(dir, 0755); err != nil {
 		return fmt.Errorf("chmod workload directory %s: %w", dir, err)
+	}
+	// Pod units bind-mount dir/sock. Podman does not create a missing bind
+	// source, so the directory must exist before any unit starts, not only
+	// once the credential socket goroutine is up.
+	if err := os.MkdirAll(filepath.Join(dir, "sock"), 0755); err != nil {
+		return fmt.Errorf("create workload socket directory: %w", err)
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -112,13 +143,6 @@ func writeWorkloadFiles(dir, binDir string, port int, caPEM []byte) error {
 			return fmt.Errorf("write workload q8s binary: %w", err)
 		}
 	}
-	kubeconfig, err := workloadKubeconfigFor(port, caPEM)
-	if err != nil {
-		return fmt.Errorf("render workload kubeconfig: %w", err)
-	}
-	if err := fsutil.WriteFileAtomic(filepath.Join(dir, "kubeconfig"), kubeconfig, 0644); err != nil {
-		return fmt.Errorf("write workload kubeconfig: %w", err)
-	}
 	// Per-namespace kubeconfigs written by earlier runs are refreshed too, so
 	// a changed port or CA reaches running pods without a restart.
 	nsDirs, _ := os.ReadDir(filepath.Join(dir, "ns"))
@@ -126,7 +150,7 @@ func writeWorkloadFiles(dir, binDir string, port int, caPEM []byte) error {
 		if !e.IsDir() {
 			continue
 		}
-		data, err := workloadKubeconfigFor(port, caPEM, e.Name())
+		data, err := workloadKubeconfigFor(port, caPEM, tlsServerName, e.Name())
 		if err != nil {
 			return fmt.Errorf("render workload kubeconfig for %s: %w", e.Name(), err)
 		}
@@ -157,7 +181,7 @@ type workloadCluster struct {
 type workloadClusterData struct {
 	CertificateAuthorityData string `json:"certificate-authority-data"`
 	Server                   string `json:"server"`
-	TLSServerName            string `json:"tls-server-name"`
+	TLSServerName            string `json:"tls-server-name,omitempty"`
 }
 
 type workloadContext struct {

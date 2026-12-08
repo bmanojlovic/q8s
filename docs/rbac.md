@@ -431,15 +431,18 @@ kubectl --kubeconfig alice.kubeconfig get pods -n demo
 without token Secrets. A pod that sets `serviceAccountName` gets credentials on
 demand:
 
-- q8s mounts two host directories read-only:
-  `/var/run/q8s/workload` (kubeconfig and credential socket) and
-  `/var/run/q8s/bin` (the q8s binary used as the exec credential plugin).
+- q8s mounts three host directories read-only:
+  `/var/run/q8s/workload/ns/<namespace>` (only this pod's namespace
+  kubeconfig), `/var/run/q8s/sock` (the credential socket) and
+  `/var/run/q8s/bin` (the q8s binary used as the exec credential plugin). A
+  pod sees only its own namespace's kubeconfig, so the mount cannot list the
+  namespaces that have ServiceAccount pods.
 - `KUBECONFIG` points at `/var/run/q8s/workload/ns/<namespace>/kubeconfig`,
   whose context namespace is the pod's namespace. A container that sets
   `KUBECONFIG` itself keeps its value; the volume is still mounted.
 - That kubeconfig contains no secret. Its user runs the exec credential plugin
   `/var/run/q8s/bin/q8s credential`, which asks
-  `/var/run/q8s/workload/sa.sock` for a certificate.
+  `/var/run/q8s/sock/sa.sock` for a certificate.
 - The server reads the peer pid from the socket, maps its cgroup to a container
   id, reads the container labels and finds the stored pod. The pod must name a
   ServiceAccount, must not set `automountServiceAccountToken: false`, and the
@@ -479,17 +482,16 @@ The host side:
 |---|---|
 | `{dataDir}/workload-bin/q8s` | copy of the q8s binary, rootful `/etc/q8s/workload-bin/q8s`, rootless `~/.local/share/q8s/workload-bin/q8s` |
 | `/run/q8s/workload` | rootful workload directory, rootless `$XDG_RUNTIME_DIR/q8s/workload` |
-| `/run/q8s/workload/kubeconfig` | host-wide kubeconfig |
-| `/run/q8s/workload/ns/<namespace>/kubeconfig` | per-namespace kubeconfig used by pods |
-| `/run/q8s/workload/sa.sock` | credential socket, mode 0666 |
+| `/run/q8s/workload/ns/<namespace>/kubeconfig` | per-namespace kubeconfig, the only one a pod mounts |
+| `/run/q8s/workload/sock/sa.sock` | credential socket, mode 0666 |
 
 The binary copy is replaced only when it differs, and every file is written
-atomically. Both mounts are directories, so a q8s upgrade that replaces the
-binary, kubeconfig or socket is visible to running pods without a restart.
+atomically. All three mounts are directories, so a q8s upgrade that replaces
+the binary, kubeconfig or socket is visible to running pods without a restart.
 
-The paths `/var/run/q8s/workload` and `/var/run/q8s/bin` are reserved: a pod
-whose container mounts a volume there is rejected with 422, even when no
-ServiceAccount is used.
+The paths `/var/run/q8s/workload`, `/var/run/q8s/sock` and `/var/run/q8s/bin`
+are reserved: a pod whose container mounts a volume there is rejected with
+422, even when no ServiceAccount is used.
 
 ```yaml
 apiVersion: v1

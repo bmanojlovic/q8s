@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -150,104 +151,97 @@ func resolvePort(d dirs) int {
 
 // --- Management commands ---
 
+// errInstallHelp tells cmdInstall that --help was requested.
+var errInstallHelp = errors.New("install help requested")
+
+// parseInstallArgs parses the flags of `q8s install`. Resolution of the
+// install mode (rootful/rootless), HOME and the default port is left to the
+// caller.
+func parseInstallArgs(args []string, port int) (install.InstallConfig, error) {
+	cfg := install.InstallConfig{Port: port}
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-h", "--help":
+			return cfg, errInstallHelp
+		case "--name":
+			i++
+			if i >= len(args) {
+				return cfg, fmt.Errorf("--name requires a value")
+			}
+			cfg.Name = args[i]
+		case "--san-ip":
+			i++
+			if i >= len(args) {
+				return cfg, fmt.Errorf("--san-ip requires a value")
+			}
+			ip := net.ParseIP(args[i])
+			if ip == nil {
+				return cfg, fmt.Errorf("invalid IP: %s", args[i])
+			}
+			cfg.ExtraSANIPs = append(cfg.ExtraSANIPs, ip)
+		case "--san-dns":
+			i++
+			if i >= len(args) {
+				return cfg, fmt.Errorf("--san-dns requires a value")
+			}
+			n, err := install.NormalizeSANDNS(args[i])
+			if err != nil {
+				return cfg, fmt.Errorf("invalid --san-dns %q: %w", args[i], err)
+			}
+			cfg.ExtraSANDNS = append(cfg.ExtraSANDNS, n)
+		case "--server":
+			i++
+			if i >= len(args) {
+				return cfg, fmt.Errorf("--server requires a value")
+			}
+			cfg.ServerURL = args[i]
+		case "--service-cidr":
+			i++
+			if i >= len(args) {
+				return cfg, fmt.Errorf("--service-cidr requires a value")
+			}
+			if _, err := servicecidr.Parse(args[i]); err != nil {
+				return cfg, fmt.Errorf("invalid --service-cidr %q: %w", args[i], err)
+			}
+			cfg.ServiceCIDR = args[i]
+		case "--host-gateway-ip":
+			i++
+			if i >= len(args) {
+				return cfg, fmt.Errorf("--host-gateway-ip requires a value")
+			}
+			if err := install.ValidateHostGatewayIP(args[i]); err != nil {
+				return cfg, fmt.Errorf("invalid --host-gateway-ip %q: %w", args[i], err)
+			}
+			cfg.HostGatewayIP = args[i]
+		case "--rotate-ca":
+			cfg.RotateCA = true
+		case "--reissue-server-cert":
+			cfg.ReissueServerCert = true
+		case "--regenerate-certs":
+			return cfg, fmt.Errorf("--regenerate-certs has been removed: use --rotate-ca to replace the CA and all certificates, or run q8s install without it to re-issue the server certificate")
+		default:
+			return cfg, fmt.Errorf("unknown flag: %s", args[i])
+		}
+	}
+	return cfg, nil
+}
+
 func cmdInstall() {
 	rootful := os.Getuid() == 0
 	d := resolveDirs(rootful)
 
-	var extraIPs []net.IP
-	var extraDNS []string
-	var serverURL string
-	var name string
-	var serviceCIDR string
-	var hostGatewayIP string
-	regenCerts := false
-
-	args := os.Args[2:]
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "-h", "--help":
-			fmt.Print(installUsage)
-			return
-		case "--name":
-			i++
-			if i >= len(args) {
-				fmt.Fprintln(os.Stderr, "--name requires a value")
-				os.Exit(1)
-			}
-			name = args[i]
-		case "--san-ip":
-			i++
-			if i >= len(args) {
-				fmt.Fprintln(os.Stderr, "--san-ip requires a value")
-				os.Exit(1)
-			}
-			ip := net.ParseIP(args[i])
-			if ip == nil {
-				fmt.Fprintf(os.Stderr, "invalid IP: %s\n", args[i])
-				os.Exit(1)
-			}
-			extraIPs = append(extraIPs, ip)
-		case "--san-dns":
-			i++
-			if i >= len(args) {
-				fmt.Fprintln(os.Stderr, "--san-dns requires a value")
-				os.Exit(1)
-			}
-			name, err := install.NormalizeSANDNS(args[i])
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "invalid --san-dns %q: %v\n", args[i], err)
-				os.Exit(1)
-			}
-			extraDNS = append(extraDNS, name)
-		case "--server":
-			i++
-			if i >= len(args) {
-				fmt.Fprintln(os.Stderr, "--server requires a value")
-				os.Exit(1)
-			}
-			serverURL = args[i]
-		case "--service-cidr":
-			i++
-			if i >= len(args) {
-				fmt.Fprintln(os.Stderr, "--service-cidr requires a value")
-				os.Exit(1)
-			}
-			if _, err := servicecidr.Parse(args[i]); err != nil {
-				fmt.Fprintf(os.Stderr, "invalid --service-cidr %q: %v\n", args[i], err)
-				os.Exit(1)
-			}
-			serviceCIDR = args[i]
-		case "--host-gateway-ip":
-			i++
-			if i >= len(args) {
-				fmt.Fprintln(os.Stderr, "--host-gateway-ip requires a value")
-				os.Exit(1)
-			}
-			if err := install.ValidateHostGatewayIP(args[i]); err != nil {
-				fmt.Fprintf(os.Stderr, "invalid --host-gateway-ip %q: %v\n", args[i], err)
-				os.Exit(1)
-			}
-			hostGatewayIP = args[i]
-		case "--regenerate-certs":
-			regenCerts = true
-		default:
-			fmt.Fprintf(os.Stderr, "unknown flag: %s\n", args[i])
-			os.Exit(1)
-		}
+	cfg, err := parseInstallArgs(os.Args[2:], resolvePort(d))
+	if errors.Is(err, errInstallHelp) {
+		fmt.Print(installUsage)
+		return
 	}
-
-	if err := install.Install(install.InstallConfig{
-		Rootful:         rootful,
-		Home:            os.Getenv("HOME"),
-		Name:            name,
-		Port:            resolvePort(d),
-		ServerURL:       serverURL,
-		ExtraSANIPs:     extraIPs,
-		ExtraSANDNS:     extraDNS,
-		ServiceCIDR:     serviceCIDR,
-		HostGatewayIP:   hostGatewayIP,
-		RegenerateCerts: regenCerts,
-	}); err != nil {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	cfg.Rootful = rootful
+	cfg.Home = os.Getenv("HOME")
+	if err := install.Install(cfg); err != nil {
 		fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
 		os.Exit(1)
 	}
@@ -583,6 +577,10 @@ func cmdServe() {
 		fmt.Fprintf(os.Stderr, "failed to read server key: %v\n", err)
 		os.Exit(1)
 	}
+	// Workload kubeconfigs need tls-server-name: localhost only until the
+	// server certificate carries the host.containers.internal SAN. Read the
+	// certificate once here instead of once per pod kubeconfig.
+	workloadTLSName := workloadTLSServerName(certPEM)
 
 	dataFile := d.dataDir + "/store.json"
 	bakFile := dataFile + ".bak"
@@ -663,7 +661,7 @@ func cmdServe() {
 		WorkloadDir:    filepath.Join(filepath.Dir(d.configDir), "workload"),
 		WorkloadBinDir: workloadBinDir(d),
 		WorkloadKubeconfig: func(ns string) ([]byte, error) {
-			return workloadKubeconfigFor(resolvePort(d), caCert, ns)
+			return workloadKubeconfigFor(resolvePort(d), caCert, workloadTLSName, ns)
 		},
 		TraefikDir:    d.dataDir + "/traefik",
 		DataDir:       d.dataDir,
@@ -688,10 +686,10 @@ func cmdServe() {
 	}
 
 	// Publish the workload files and start the credential socket. Pods that
-	// ask for a service account mount this directory; everything else keeps
-	// running without it.
+	// ask for a service account mount their own namespace's kubeconfig and
+	// the socket directory; everything else keeps running without them.
 	workloadPath := workloadDir(d)
-	if err := writeWorkloadFiles(workloadPath, workloadBinDir(d), resolvePort(d), caCert); err != nil {
+	if err := writeWorkloadFiles(workloadPath, workloadBinDir(d), resolvePort(d), caCert, workloadTLSName); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: workload files not written: %v\n", err)
 	}
 	workloadCtx, stopWorkload := context.WithCancel(context.Background())

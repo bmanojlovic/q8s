@@ -1573,3 +1573,29 @@ func TestReplacedPodShapeStatusFollowsTheNewUnits(t *testing.T) {
 		t.Errorf("init container state = %+v, want terminated Completed", init.State)
 	}
 }
+
+func TestParseInstallArgsCertificateFlags(t *testing.T) {
+	cfg, err := parseInstallArgs([]string{"--rotate-ca", "--reissue-server-cert"}, 6443)
+	if err != nil {
+		t.Fatalf("parseInstallArgs: %v", err)
+	}
+	if !cfg.RotateCA {
+		t.Error("--rotate-ca was not parsed")
+	}
+	if !cfg.ReissueServerCert {
+		t.Error("--reissue-server-cert was not parsed")
+	}
+	if cfg.Port != 6443 {
+		t.Errorf("port = %d, want 6443", cfg.Port)
+	}
+}
+
+func TestParseInstallArgsRejectsRegenerateCerts(t *testing.T) {
+	_, err := parseInstallArgs([]string{"--regenerate-certs"}, 6443)
+	if err == nil {
+		t.Fatal("--regenerate-certs was accepted")
+	}
+	if !strings.Contains(err.Error(), "--rotate-ca") {
+		t.Errorf("error %q does not name --rotate-ca", err)
+	}
+}

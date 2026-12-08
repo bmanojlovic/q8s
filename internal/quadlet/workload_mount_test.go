@@ -40,6 +40,14 @@ func workloadCronJob() *batchv1.CronJob {
 	}
 }
 
+// workloadMountFor builds the mount the server passes to the generator: the
+// opt-in decision from the spec plus the object's namespace.
+func workloadMountFor(spec *corev1.PodSpec, ns string) quadlet.WorkloadMount {
+	w := quadlet.WorkloadMountFor(spec, testWorkloadDir, testWorkloadBinDir)
+	w.Namespace = ns
+	return w
+}
+
 func containerWithWorkload(t *testing.T, pod *corev1.Pod, workload quadlet.WorkloadMount) string {
 	t.Helper()
 	out, err := quadlet.Container(pod.Name, pod, "", nil, nil, "", nil, workload)
@@ -67,34 +75,42 @@ func cronWithWorkload(t *testing.T, cj *batchv1.CronJob, workload quadlet.Worklo
 	return string(out)
 }
 
-func assertWorkloadMount(t *testing.T, out string) {
+func assertWorkloadMount(t *testing.T, out, ns string) {
 	t.Helper()
-	assertContains(t, out, "Volume="+testWorkloadDir+":/var/run/q8s/workload:ro,z\n")
+	nsMount := "/var/run/q8s/workload/ns/" + ns
+	assertContains(t, out, "Volume="+testWorkloadDir+"/ns/"+ns+":"+nsMount+":ro,z\n")
+	assertContains(t, out, "Volume="+testWorkloadDir+"/sock:/var/run/q8s/sock:ro,z\n")
 	assertContains(t, out, "Volume="+testWorkloadBinDir+":/var/run/q8s/bin:ro,z\n")
-	assertContains(t, out, "Environment=KUBECONFIG=/var/run/q8s/workload/kubeconfig\n")
+	assertContains(t, out, "Environment=KUBECONFIG="+nsMount+"/kubeconfig\n")
+	// The whole workload dir must never be mounted: it holds the kubeconfig
+	// of every namespace that has ServiceAccount pods.
+	assertNotContains(t, out, "Volume="+testWorkloadDir+":/var/run/q8s/workload")
 }
 
 func TestWorkloadMountStandalonePod(t *testing.T) {
-	pod := simplePod("default", "app", "nginx:latest")
+	pod := simplePod("demo", "app", "nginx:latest")
 	pod.Spec.ServiceAccountName = "worker"
 
-	out := containerWithWorkload(t, pod, quadlet.WorkloadMountFor(&pod.Spec, testWorkloadDir, testWorkloadBinDir))
-	assertWorkloadMount(t, out)
+	out := containerWithWorkload(t, pod, workloadMountFor(&pod.Spec, pod.Namespace))
+	assertWorkloadMount(t, out, "demo")
+	if got := strings.Count(out, "Volume="+testWorkloadDir); got != 2 {
+		t.Fatalf("expected exactly the ns and sock mounts from %s, got %d:\n%s", testWorkloadDir, got, out)
+	}
 }
 
 func TestWorkloadMountDeploymentReplica(t *testing.T) {
 	pod := deploymentOwnedPod(nil)
 	pod.Spec.ServiceAccountName = "worker"
 
-	out := containerWithWorkload(t, pod, quadlet.WorkloadMountFor(&pod.Spec, testWorkloadDir, testWorkloadBinDir))
-	assertWorkloadMount(t, out)
+	out := containerWithWorkload(t, pod, workloadMountFor(&pod.Spec, pod.Namespace))
+	assertWorkloadMount(t, out, pod.Namespace)
 }
 
 func TestWorkloadMountMultiContainerPod(t *testing.T) {
 	pod := multiPod()
 	pod.Spec.ServiceAccountName = "worker"
 
-	files, err := quadlet.PodUnits(pod.Name, pod, "", nil, nil, "", nil, quadlet.WorkloadMountFor(&pod.Spec, testWorkloadDir, testWorkloadBinDir))
+	files, err := quadlet.PodUnits(pod.Name, pod, "", nil, nil, "", nil, workloadMountFor(&pod.Spec, pod.Namespace))
 	if err != nil {
 		t.Fatalf("PodUnits: %v", err)
 	}
@@ -104,18 +120,18 @@ func TestWorkloadMountMultiContainerPod(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing %s in %v", filename, files)
 		}
-		assertWorkloadMount(t, string(content))
+		assertWorkloadMount(t, string(content), pod.Namespace)
 	}
 }
 
 func TestWorkloadMountJobAndCronJob(t *testing.T) {
 	job := workloadJob()
 	job.Spec.Template.Spec.ServiceAccountName = "worker"
-	assertWorkloadMount(t, jobWithWorkload(t, job, quadlet.WorkloadMountFor(&job.Spec.Template.Spec, testWorkloadDir, testWorkloadBinDir)))
+	assertWorkloadMount(t, jobWithWorkload(t, job, workloadMountFor(&job.Spec.Template.Spec, job.Namespace)), job.Namespace)
 
 	cj := workloadCronJob()
 	cj.Spec.JobTemplate.Spec.Template.Spec.ServiceAccountName = "worker"
-	assertWorkloadMount(t, cronWithWorkload(t, cj, quadlet.WorkloadMountFor(&cj.Spec.JobTemplate.Spec.Template.Spec, testWorkloadDir, testWorkloadBinDir)))
+	assertWorkloadMount(t, cronWithWorkload(t, cj, workloadMountFor(&cj.Spec.JobTemplate.Spec.Template.Spec, cj.Namespace)), cj.Namespace)
 }
 
 func TestWorkloadMountUsesUserNSOptions(t *testing.T) {
@@ -125,9 +141,34 @@ func TestWorkloadMountUsesUserNSOptions(t *testing.T) {
 	pod := simplePod("default", "app", "nginx:latest")
 	pod.Spec.ServiceAccountName = "worker"
 
-	out := containerWithWorkload(t, pod, quadlet.WorkloadMountFor(&pod.Spec, testWorkloadDir, testWorkloadBinDir))
-	assertContains(t, out, "Volume="+testWorkloadDir+":/var/run/q8s/workload:ro,z,idmap\n")
-	assertContains(t, out, "Environment=KUBECONFIG=/var/run/q8s/workload/kubeconfig\n")
+	out := containerWithWorkload(t, pod, workloadMountFor(&pod.Spec, pod.Namespace))
+	assertContains(t, out, "Volume="+testWorkloadDir+"/ns/default:/var/run/q8s/workload/ns/default:ro,z,idmap\n")
+	assertContains(t, out, "Volume="+testWorkloadDir+"/sock:/var/run/q8s/sock:ro,z,idmap\n")
+	assertContains(t, out, "Volume="+testWorkloadBinDir+":/var/run/q8s/bin:ro,z,idmap\n")
+	assertContains(t, out, "Environment=KUBECONFIG=/var/run/q8s/workload/ns/default/kubeconfig\n")
+}
+
+func TestWorkloadMountRequiresNamespace(t *testing.T) {
+	pod := simplePod("default", "app", "nginx:latest")
+	pod.Spec.ServiceAccountName = "worker"
+
+	if _, err := quadlet.Container(pod.Name, pod, "", nil, nil, "", nil, workloadMountFor(&pod.Spec, "")); err == nil {
+		t.Fatal("expected an error for an active workload mount without a namespace")
+	} else if !strings.Contains(err.Error(), "namespace") {
+		t.Fatalf("error does not explain the missing namespace: %v", err)
+	}
+
+	job := workloadJob()
+	job.Spec.Template.Spec.ServiceAccountName = "worker"
+	if _, err := quadlet.JobContainer(job.Name, job, "", nil, "", workloadMountFor(&job.Spec.Template.Spec, "")); err == nil {
+		t.Fatal("expected an error for an active job workload mount without a namespace")
+	}
+
+	cj := workloadCronJob()
+	cj.Spec.JobTemplate.Spec.Template.Spec.ServiceAccountName = "worker"
+	if _, err := quadlet.CronContainer(cj.Name, cj, "", nil, "", workloadMountFor(&cj.Spec.JobTemplate.Spec.Template.Spec, "")); err == nil {
+		t.Fatal("expected an error for an active cronjob workload mount without a namespace")
+	}
 }
 
 func TestWorkloadMountDisabledKeepsOldRendering(t *testing.T) {
@@ -135,7 +176,9 @@ func TestWorkloadMountDisabledKeepsOldRendering(t *testing.T) {
 		job := workloadJob()
 		job.Spec.Template.Spec.ServiceAccountName = "worker"
 		old := jobWithWorkload(t, job, quadlet.WorkloadMount{})
-		got := jobWithWorkload(t, job, quadlet.WorkloadMountFor(&job.Spec.Template.Spec, "", testWorkloadBinDir))
+		disabled := quadlet.WorkloadMountFor(&job.Spec.Template.Spec, "", testWorkloadBinDir)
+		disabled.Namespace = job.Namespace
+		got := jobWithWorkload(t, job, disabled)
 		if got != old {
 			t.Fatalf("empty WorkloadDir changed the rendering:\nold:\n%s\ngot:\n%s", old, got)
 		}
@@ -147,7 +190,7 @@ func TestWorkloadMountDisabledKeepsOldRendering(t *testing.T) {
 		pod.Spec.ServiceAccountName = "worker"
 		pod.Spec.AutomountServiceAccountToken = boolPtr(false)
 		old := containerWithWorkload(t, pod, quadlet.WorkloadMount{})
-		got := containerWithWorkload(t, pod, quadlet.WorkloadMountFor(&pod.Spec, testWorkloadDir, testWorkloadBinDir))
+		got := containerWithWorkload(t, pod, workloadMountFor(&pod.Spec, pod.Namespace))
 		if got != old {
 			t.Fatalf("automount false changed the rendering:\nold:\n%s\ngot:\n%s", old, got)
 		}
@@ -157,7 +200,7 @@ func TestWorkloadMountDisabledKeepsOldRendering(t *testing.T) {
 	t.Run("no service account", func(t *testing.T) {
 		cj := workloadCronJob()
 		old := cronWithWorkload(t, cj, quadlet.WorkloadMount{})
-		got := cronWithWorkload(t, cj, quadlet.WorkloadMountFor(&cj.Spec.JobTemplate.Spec.Template.Spec, testWorkloadDir, testWorkloadBinDir))
+		got := cronWithWorkload(t, cj, workloadMountFor(&cj.Spec.JobTemplate.Spec.Template.Spec, cj.Namespace))
 		if got != old {
 			t.Fatalf("pod without serviceAccountName changed the rendering:\nold:\n%s\ngot:\n%s", old, got)
 		}
@@ -170,10 +213,11 @@ func TestWorkloadMountKeepsContainerKubeconfig(t *testing.T) {
 	pod.Spec.ServiceAccountName = "worker"
 	pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "KUBECONFIG", Value: "/custom/kubeconfig"}}
 
-	out := containerWithWorkload(t, pod, quadlet.WorkloadMountFor(&pod.Spec, testWorkloadDir, testWorkloadBinDir))
-	assertContains(t, out, "Volume="+testWorkloadDir+":/var/run/q8s/workload:ro,z\n")
+	out := containerWithWorkload(t, pod, workloadMountFor(&pod.Spec, pod.Namespace))
+	assertContains(t, out, "Volume="+testWorkloadDir+"/ns/default:/var/run/q8s/workload/ns/default:ro,z\n")
+	assertContains(t, out, "Volume="+testWorkloadDir+"/sock:/var/run/q8s/sock:ro,z\n")
 	assertContains(t, out, "Environment=KUBECONFIG=/custom/kubeconfig\n")
-	assertNotContains(t, out, "Environment=KUBECONFIG=/var/run/q8s/workload/kubeconfig\n")
+	assertNotContains(t, out, "Environment=KUBECONFIG=/var/run/q8s/workload/ns/default/kubeconfig\n")
 	if got := strings.Count(out, "Environment=KUBECONFIG="); got != 1 {
 		t.Fatalf("KUBECONFIG should be declared once, got %d:\n%s", got, out)
 	}

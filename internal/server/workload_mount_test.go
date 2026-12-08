@@ -143,12 +143,16 @@ func TestWorkloadMountRenderedByServer(t *testing.T) {
 					t.Fatalf("read %s: %v", filename, err)
 				}
 				for _, want := range []string{
-					"Volume=" + serverTestWorkloadDir + ":/var/run/q8s/workload:ro,z\n",
+					"Volume=" + serverTestWorkloadDir + "/ns/default:/var/run/q8s/workload/ns/default:ro,z\n",
+					"Volume=" + serverTestWorkloadDir + "/sock:/var/run/q8s/sock:ro,z\n",
 					"Environment=KUBECONFIG=/var/run/q8s/workload/ns/default/kubeconfig\n",
 				} {
 					if !strings.Contains(string(content), want) {
 						t.Errorf("%s is missing %q:\n%s", filename, want, content)
 					}
+				}
+				if strings.Contains(string(content), "Volume="+serverTestWorkloadDir+":") {
+					t.Errorf("%s mounts the whole workload dir:\n%s", filename, content)
 				}
 			}
 		})
@@ -158,34 +162,42 @@ func TestWorkloadMountRenderedByServer(t *testing.T) {
 func TestPodRejectsReservedWorkloadMount(t *testing.T) {
 	ts, _ := newTestServer(t)
 
-	body := map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Pod",
-		"metadata":   map[string]interface{}{"name": "conflict", "namespace": "default"},
-		"spec": map[string]interface{}{
-			"containers": []interface{}{map[string]interface{}{
-				"name":  "app",
-				"image": "busybox",
-				"volumeMounts": []interface{}{map[string]interface{}{
-					"name":      "credentials",
-					"mountPath": "/var/run/q8s/workload",
-				}},
-			}},
-			"volumes": []interface{}{map[string]interface{}{
-				"name":     "credentials",
-				"emptyDir": map[string]interface{}{},
-			}},
-		},
-	}
+	for _, reserved := range []string{
+		"/var/run/q8s/workload",
+		"/var/run/q8s/sock",
+		"/var/run/q8s/bin",
+	} {
+		t.Run(reserved, func(t *testing.T) {
+			body := map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "Pod",
+				"metadata":   map[string]interface{}{"name": "conflict", "namespace": "default"},
+				"spec": map[string]interface{}{
+					"containers": []interface{}{map[string]interface{}{
+						"name":  "app",
+						"image": "busybox",
+						"volumeMounts": []interface{}{map[string]interface{}{
+							"name":      "credentials",
+							"mountPath": reserved,
+						}},
+					}},
+					"volumes": []interface{}{map[string]interface{}{
+						"name":     "credentials",
+						"emptyDir": map[string]interface{}{},
+					}},
+				},
+			}
 
-	resp := post(t, ts.URL+"/api/v1/namespaces/default/pods", body)
-	assertStatus(t, resp, http.StatusUnprocessableEntity)
-	status := decodeBody(t, resp)
-	if status["reason"] != "Invalid" {
-		t.Fatalf("expected reason Invalid, got %v", status["reason"])
-	}
-	if msg, _ := status["message"].(string); !strings.Contains(msg, "/var/run/q8s/workload") {
-		t.Fatalf("message does not name the reserved path: %q", msg)
+			resp := post(t, ts.URL+"/api/v1/namespaces/default/pods", body)
+			assertStatus(t, resp, http.StatusUnprocessableEntity)
+			status := decodeBody(t, resp)
+			if status["reason"] != "Invalid" {
+				t.Fatalf("expected reason Invalid, got %v", status["reason"])
+			}
+			if msg, _ := status["message"].(string); !strings.Contains(msg, reserved) {
+				t.Fatalf("message does not name the reserved path %q: %q", reserved, msg)
+			}
+		})
 	}
 }
 

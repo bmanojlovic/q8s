@@ -3,11 +3,19 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"sigs.k8s.io/yaml"
 
@@ -16,7 +24,7 @@ import (
 
 func TestWorkloadKubeconfigFor(t *testing.T) {
 	ca := []byte("test-ca-pem")
-	data, err := workloadKubeconfigFor(6443, ca)
+	data, err := workloadKubeconfigFor(6443, ca, "localhost")
 	if err != nil {
 		t.Fatalf("workloadKubeconfigFor: %v", err)
 	}
@@ -92,10 +100,65 @@ func TestWorkloadKubeconfigFor(t *testing.T) {
 	}
 }
 
+func TestWorkloadKubeconfigOmitsTLSServerNameWhenCertHasSAN(t *testing.T) {
+	data, err := workloadKubeconfigFor(6443, []byte("test-ca-pem"), "")
+	if err != nil {
+		t.Fatalf("workloadKubeconfigFor: %v", err)
+	}
+	if bytes.Contains(data, []byte("tls-server-name")) {
+		t.Fatalf("kubeconfig should omit tls-server-name:\n%s", data)
+	}
+}
+
+// serverCertPEMWithDNS builds a self-signed certificate for the SAN test.
+func serverCertPEMWithDNS(t *testing.T, dnsNames ...string) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "q8s-server"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     dnsNames,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestWorkloadTLSServerName(t *testing.T) {
+	cases := []struct {
+		name string
+		pem  []byte
+		want string
+	}{
+		{"certificate lacks host.containers.internal", serverCertPEMWithDNS(t, "localhost"), "localhost"},
+		{"certificate has host.containers.internal", serverCertPEMWithDNS(t, "localhost", "host.containers.internal"), ""},
+		{"unparseable certificate", []byte("not a certificate"), "localhost"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := workloadTLSServerName(tc.pem); got != tc.want {
+				t.Errorf("workloadTLSServerName() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestWriteWorkloadFiles(t *testing.T) {
 	dir := t.TempDir()
 	ca := []byte("test-ca-pem")
-	if err := writeWorkloadFiles(dir, filepath.Join(dir, "bin"), 6443, ca); err != nil {
+	// The per-namespace kubeconfigs of namespaces that already have
+	// ServiceAccount pods are refreshed on every start.
+	if err := os.MkdirAll(filepath.Join(dir, "ns", "demo"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeWorkloadFiles(dir, filepath.Join(dir, "bin"), 6443, ca, "localhost"); err != nil {
 		t.Fatalf("writeWorkloadFiles: %v", err)
 	}
 	binaryInfo, err := os.Stat(filepath.Join(dir, "bin", "q8s"))
@@ -105,19 +168,117 @@ func TestWriteWorkloadFiles(t *testing.T) {
 	if binaryInfo.Mode().Perm() != 0755 {
 		t.Errorf("binary mode = %v, want 0755", binaryInfo.Mode().Perm())
 	}
-	kubeconfigInfo, err := os.Stat(filepath.Join(dir, "kubeconfig"))
+	// No pod mounts the namespace-less kubeconfig any more, so it is not
+	// written at all.
+	if _, err := os.Stat(filepath.Join(dir, "kubeconfig")); !os.IsNotExist(err) {
+		t.Errorf("host-wide kubeconfig was written: %v", err)
+	}
+	kubeconfigPath := filepath.Join(dir, "ns", "demo", "kubeconfig")
+	kubeconfigInfo, err := os.Stat(kubeconfigPath)
 	if err != nil {
-		t.Fatalf("kubeconfig: %v", err)
+		t.Fatalf("per-namespace kubeconfig: %v", err)
 	}
 	if kubeconfigInfo.Mode().Perm() != 0644 {
 		t.Errorf("kubeconfig mode = %v, want 0644", kubeconfigInfo.Mode().Perm())
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "kubeconfig"))
+	data, err := os.ReadFile(kubeconfigPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Contains(data, []byte("tls-server-name: localhost")) || !bytes.Contains(data, []byte("command: /var/run/q8s/bin/q8s")) {
 		t.Fatalf("generated kubeconfig is missing the workload stanza:\n%s", data)
+	}
+	if !bytes.Contains(data, []byte("namespace: demo")) {
+		t.Fatalf("per-namespace kubeconfig has no context namespace:\n%s", data)
+	}
+}
+
+func TestResolveWorkloadSocket(t *testing.T) {
+	// A fake stat that reports exactly the listed paths as existing. No real
+	// socket is needed to exercise the resolution order.
+	exists := func(paths ...string) func(string) (os.FileInfo, error) {
+		set := make(map[string]bool, len(paths))
+		for _, p := range paths {
+			set[p] = true
+		}
+		return func(path string) (os.FileInfo, error) {
+			if set[path] {
+				return nil, nil
+			}
+			return nil, os.ErrNotExist
+		}
+	}
+	noEnv := func(string) string { return "" }
+
+	tests := []struct {
+		name string
+		env  string
+		stat func(string) (os.FileInfo, error)
+		want string
+	}{
+		{
+			name: "env override wins",
+			env:  "/tmp/q8s-test.sock",
+			stat: exists("/var/run/q8s/sock/sa.sock"),
+			want: "/tmp/q8s-test.sock",
+		},
+		{
+			name: "current location",
+			stat: exists("/var/run/q8s/sock/sa.sock", "/var/run/q8s/workload/sock/sa.sock", "/var/run/q8s/workload/sa.sock"),
+			want: "/var/run/q8s/sock/sa.sock",
+		},
+		{
+			name: "pod that mounts the whole workload dir",
+			stat: exists("/var/run/q8s/workload/sock/sa.sock", "/var/run/q8s/workload/sa.sock"),
+			want: "/var/run/q8s/workload/sock/sa.sock",
+		},
+		{
+			name: "pre-move location",
+			stat: exists("/var/run/q8s/workload/sa.sock"),
+			want: "/var/run/q8s/workload/sa.sock",
+		},
+		{
+			name: "none exists falls back to the current path",
+			stat: exists(),
+			want: defaultWorkloadSocket,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getenv := noEnv
+			if tt.env != "" {
+				getenv = func(key string) string {
+					if key == "Q8S_WORKLOAD_SOCKET" {
+						return tt.env
+					}
+					return ""
+				}
+			}
+			if got := resolveWorkloadSocket(getenv, tt.stat); got != tt.want {
+				t.Fatalf("resolveWorkloadSocket = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestResolveWorkloadSocketFindsTempFile exercises the stat half of the
+// resolution with a real file, not a fake.
+func TestResolveWorkloadSocketFindsTempFile(t *testing.T) {
+	dir := t.TempDir()
+	socketPath := filepath.Join(dir, "sa.sock")
+	if err := os.WriteFile(socketPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Map the old whole-dir candidate onto the temp file and make the current
+	// path unavailable, so the fallback has to use os.Stat for real.
+	candidates := workloadSocketCandidates
+	defer func() { workloadSocketCandidates = candidates }()
+	workloadSocketCandidates = []string{
+		filepath.Join(dir, "missing.sock"),
+		socketPath,
+	}
+	if got := resolveWorkloadSocket(func(string) string { return "" }, os.Stat); got != socketPath {
+		t.Fatalf("resolveWorkloadSocket = %q, want %q", got, socketPath)
 	}
 }
 

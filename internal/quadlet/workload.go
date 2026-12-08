@@ -2,16 +2,24 @@ package quadlet
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 )
 
 const (
-	// WorkloadMountPath is where the q8s workload dir is mounted inside a pod
-	// that opted in to ServiceAccount credentials. The server reserves this
-	// path and rejects a user volume mount there.
+	// WorkloadMountPath is where the q8s workload directory for the pod's own
+	// namespace is mounted inside a pod that opted in to ServiceAccount
+	// credentials. Only the namespace's own kubeconfig is visible there. The
+	// server reserves this path and rejects a user volume mount there.
 	WorkloadMountPath = "/var/run/q8s/workload"
+
+	// WorkloadSockMountPath is where the credential socket directory is
+	// mounted inside a pod that opted in to ServiceAccount credentials. It is
+	// a separate directory mount so the pod cannot list other namespaces'
+	// kubeconfigs. The server reserves this path too.
+	WorkloadSockMountPath = "/var/run/q8s/sock"
 
 	// WorkloadBinMountPath holds the q8s binary the kubeconfig's exec
 	// credential plugin runs. It is a separate directory on disk (not the
@@ -34,7 +42,10 @@ type WorkloadMount struct {
 	BinDir  string
 	Enabled bool
 	// Namespace selects the per-namespace kubeconfig
-	// (<mount>/ns/<namespace>/kubeconfig); empty uses the host-wide one.
+	// (<mount>/ns/<namespace>/kubeconfig). The server sets it to the pod's
+	// namespace. It is required when the mount is active: rendering an
+	// active mount without a namespace would expose every namespace's
+	// kubeconfig and is reported as an error.
 	Namespace string
 	// HostAliases are rendered as AddHost= lines. The server fills them for
 	// hostNetwork pods with dnsPolicy ClusterFirstWithHostNet.
@@ -64,14 +75,18 @@ func workloadMountArg(opts []WorkloadMount) WorkloadMount {
 	return opts[0]
 }
 
-// writeWorkloadMount emits the read-only workload bind mount and the
-// KUBECONFIG environment line for a pod that opted in. Kubernetes mounts the
-// credential into every container, so callers invoke this once per rendered
-// container. An explicit KUBECONFIG in the container env wins over ours, so
-// the environment line is skipped then (the volume is still mounted).
+// writeWorkloadMount emits the read-only per-namespace kubeconfig mount, the
+// credential socket mount, the binary mount and the KUBECONFIG environment
+// line for a pod that opted in. Kubernetes mounts the credential into every
+// container, so callers invoke this once per rendered container. An explicit
+// KUBECONFIG in the container env wins over ours, so the environment line is
+// skipped then (the volumes are still mounted).
 func writeWorkloadMount(b *strings.Builder, workload WorkloadMount, c corev1.Container, userNS bool) error {
 	if !workload.active() {
 		return nil
+	}
+	if workload.Namespace == "" {
+		return fmt.Errorf("active workload mount requires the pod's namespace: mounting the whole workload dir would expose the kubeconfigs of every namespace")
 	}
 	if err := validatePath("workloadDir", workload.Dir); err != nil {
 		return err
@@ -79,19 +94,19 @@ func writeWorkloadMount(b *strings.Builder, workload WorkloadMount, c corev1.Con
 	if err := validatePath("workloadBinDir", workload.BinDir); err != nil {
 		return err
 	}
-	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", workload.Dir, WorkloadMountPath, volumeOptions(true, "z", userNS)))
+	if err := validateRefName("namespace", workload.Namespace); err != nil {
+		return err
+	}
+	nsMountPath := WorkloadMountPath + "/ns/" + workload.Namespace
+	nsDir := filepath.Join(workload.Dir, "ns", workload.Namespace)
+	sockDir := filepath.Join(workload.Dir, "sock")
+	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", nsDir, nsMountPath, volumeOptions(true, "z", userNS)))
+	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", sockDir, WorkloadSockMountPath, volumeOptions(true, "z", userNS)))
 	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", workload.BinDir, WorkloadBinMountPath, volumeOptions(true, "z", userNS)))
 	if containerSetsEnv(c, workloadKubeconfigEnv) {
 		return nil
 	}
-	kubeconfig := WorkloadMountPath + "/kubeconfig"
-	if workload.Namespace != "" {
-		if err := validatePath("namespace", "/"+workload.Namespace); err != nil {
-			return err
-		}
-		kubeconfig = WorkloadMountPath + "/ns/" + workload.Namespace + "/kubeconfig"
-	}
-	line, err := envLine(workloadKubeconfigEnv, kubeconfig)
+	line, err := envLine(workloadKubeconfigEnv, nsMountPath+"/kubeconfig")
 	if err != nil {
 		return err
 	}

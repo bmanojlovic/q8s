@@ -23,10 +23,21 @@ import (
 )
 
 // workloadSocketName is the socket a workload container connects to for a
-// service account credential. It lives next to the copied q8s binary and the
-// generated kubeconfig in the host workload directory, which pods mount at
-// /var/run/q8s/workload.
+// service account credential. It lives in the sock subdirectory of the host
+// workload directory, which pods mount at /var/run/q8s/sock.
 const workloadSocketName = "sa.sock"
+
+// workloadSocketDir returns the host directory holding the credential socket.
+// It is separate from the per-namespace kubeconfigs so a pod can mount only
+// its own namespace's kubeconfig and the socket.
+func workloadSocketDir(dir string) string {
+	return filepath.Join(dir, "sock")
+}
+
+// workloadSocketPath returns the host path of the credential socket.
+func workloadSocketPath(dir string) string {
+	return filepath.Join(workloadSocketDir(dir), workloadSocketName)
+}
 
 // ContainerLabelResolver resolves the labels of the container that owns a
 // process. It is injectable so the credential tests do not need /proc or a
@@ -59,9 +70,10 @@ func (s *Server) workloadResolver() ContainerLabelResolver {
 	return procContainerResolver{}
 }
 
-// ServeWorkloadSocket creates dir, removes a stale socket, listens on
-// <dir>/sa.sock with mode 0666 and serves credential requests until ctx is
-// done. A cancelled context is a clean shutdown and returns nil.
+// ServeWorkloadSocket creates dir and its sock subdirectory, removes a stale
+// socket, listens on <dir>/sock/sa.sock with mode 0666 and serves credential
+// requests until ctx is done. A cancelled context is a clean shutdown and
+// returns nil.
 func (s *Server) ServeWorkloadSocket(ctx context.Context, dir string) error {
 	if dir == "" {
 		return fmt.Errorf("workload socket directory is required")
@@ -72,7 +84,17 @@ func (s *Server) ServeWorkloadSocket(ctx context.Context, dir string) error {
 	if err := os.Chmod(dir, 0755); err != nil {
 		return fmt.Errorf("chmod workload directory %s: %w", dir, err)
 	}
-	socketPath := filepath.Join(dir, workloadSocketName)
+	// The socket has its own directory so a pod can mount just this directory
+	// without seeing the per-namespace kubeconfigs. It uses the same mode as
+	// the workload directory itself, which is what the socket used to inherit.
+	socketDir := workloadSocketDir(dir)
+	if err := os.MkdirAll(socketDir, 0755); err != nil {
+		return fmt.Errorf("create workload socket directory %s: %w", socketDir, err)
+	}
+	if err := os.Chmod(socketDir, 0755); err != nil {
+		return fmt.Errorf("chmod workload socket directory %s: %w", socketDir, err)
+	}
+	socketPath := workloadSocketPath(dir)
 	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove stale workload socket %s: %w", socketPath, err)
 	}

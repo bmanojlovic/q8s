@@ -895,19 +895,26 @@ func validatePodCapabilities(fieldPath string, spec *corev1.PodSpec) error {
 }
 
 // validateWorkloadMountConflict rejects a container that mounts a volume at
-// quadlet.WorkloadMountPath. The path is reserved even when the feature is
-// disabled, so a manifest that works on one host keeps working when the
-// workload dir is enabled later.
+// quadlet.WorkloadMountPath or quadlet.WorkloadSockMountPath. The paths are
+// reserved even when the feature is disabled, so a manifest that works on one
+// host keeps working when the workload dir is enabled later.
 func validateWorkloadMountConflict(kind string, spec *corev1.PodSpec) error {
 	if spec == nil {
 		return nil
+	}
+	reserved := []string{
+		quadlet.WorkloadMountPath,
+		quadlet.WorkloadSockMountPath,
+		quadlet.WorkloadBinMountPath,
 	}
 	containers := append([]corev1.Container(nil), spec.Containers...)
 	containers = append(containers, spec.InitContainers...)
 	for _, c := range containers {
 		for _, vm := range c.VolumeMounts {
-			if vm.MountPath == quadlet.WorkloadMountPath || vm.MountPath == quadlet.WorkloadBinMountPath {
-				return fmt.Errorf("%s: container %q: volumeMount %q is reserved for the ServiceAccount workload directory", kind, c.Name, vm.MountPath)
+			for _, path := range reserved {
+				if vm.MountPath == path {
+					return fmt.Errorf("%s: container %q: volumeMount %q is reserved for the ServiceAccount workload directory", kind, c.Name, vm.MountPath)
+				}
 			}
 		}
 	}

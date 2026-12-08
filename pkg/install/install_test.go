@@ -2,10 +2,12 @@ package install
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,53 +15,395 @@ import (
 	"time"
 )
 
-func TestCertsNeedRegen(t *testing.T) {
-	// A valid, far-from-expiry cert set so the "no regen" cases pass the
-	// expiry/corruption check too.
-	dir := t.TempDir()
-	if err := writeTestCerts(t, dir, 100*24*time.Hour); err != nil {
+// --- certificate re-issue and rotation ---
+
+func testCertOptions() certInstallOptions {
+	return certInstallOptions{HostGatewayIP: DefaultHostGatewayIP}
+}
+
+func snapshotCerts(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	files := make(map[string][]byte)
+	for _, name := range []string{"ca.crt", "ca.key", "server.crt", "server.key", "client.crt", "client.key"} {
+		data, err := os.ReadFile(filepath.Join(dir, "certs", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		files[name] = data
+	}
+	return files
+}
+
+func mustLoadCert(t *testing.T, dir, name string) *x509.Certificate {
+	t.Helper()
+	cert, err := loadCertificate(filepath.Join(dir, "certs", name), name)
+	if err != nil {
 		t.Fatal(err)
 	}
-	cases := []struct {
-		name     string
-		exist    bool
-		force    bool
-		merged   PersistentConfig
-		existing PersistentConfig
-		want     bool
-	}{
-		{"missing certs", false, false, PersistentConfig{}, PersistentConfig{}, true},
-		{"force", true, true, PersistentConfig{}, PersistentConfig{}, true},
-		{"first install with SANs", true, false,
-			PersistentConfig{ExtraSANDNS: []string{"a.example"}}, PersistentConfig{}, true},
-		{"unchanged SANs", true, false,
-			PersistentConfig{ExtraSANDNS: []string{"a.example"}}, PersistentConfig{ExtraSANDNS: []string{"a.example"}}, false},
-		{"new SAN added", true, false,
-			PersistentConfig{ExtraSANDNS: []string{"a.example", "b.example"}}, PersistentConfig{ExtraSANDNS: []string{"a.example"}}, true},
-		{"new IP SAN added", true, false,
-			PersistentConfig{ExtraSANIPs: []string{"10.0.0.1"}}, PersistentConfig{}, true},
-		{"no SANs at all", true, false, PersistentConfig{}, PersistentConfig{}, false},
+	return cert
+}
+
+func mustLoadKey(t *testing.T, dir, name string) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := loadPrivateKey(filepath.Join(dir, "certs", name), name)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range cases {
-		if got := certsNeedRegen(dir, tc.exist, tc.force, tc.merged, tc.existing); got != tc.want {
-			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+	return key
+}
+
+func certHasDNS(cert *x509.Certificate, name string) bool {
+	for _, candidate := range cert.DNSNames {
+		if candidate == name {
+			return true
+		}
+	}
+	return false
+}
+
+func certHasIP(cert *x509.Certificate, ip net.IP) bool {
+	for _, candidate := range cert.IPAddresses {
+		if candidate.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func assertCertMatchesKey(t *testing.T, cert *x509.Certificate, key *ecdsa.PrivateKey) {
+	t.Helper()
+	if !samePublicKey(cert.PublicKey, &key.PublicKey) {
+		t.Fatal("certificate does not belong to the private key on disk")
+	}
+}
+
+// writeTestCertSet writes a complete set with independent CA, server and
+// client validity periods.
+func writeTestCertSet(t *testing.T, dir string, caValidity, serverValidity, clientValidity time.Duration) {
+	t.Helper()
+	ips, dns := serverSANs(false, DefaultHostGatewayIP, nil, nil)
+	c, err := generateCertsValid(ips, dns, caValidity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := parseCertificatePEM(c.caCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caKey, err := parsePrivateKeyPEM(c.caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverKey, err := parsePrivateKeyPEM(c.serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientKey, err := parsePrivateKeyPEM(c.clientKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if serverValidity != caValidity {
+		c.serverCert, err = issueServerCert(caCert, caKey, serverKey, ips, dns, serverValidity)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if clientValidity != caValidity {
+		c.clientCert, err = issueClientCert(caCert, caKey, clientKey, clientValidity)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeCerts(dir, c); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnsureCertsNoChange(t *testing.T) {
+	dir := t.TempDir()
+	opts := testCertOptions()
+	if _, err := ensureCerts(dir, opts); err != nil {
+		t.Fatalf("ensureCerts: %v", err)
+	}
+	before := snapshotCerts(t, dir)
+
+	changed, err := ensureCerts(dir, opts)
+	if err != nil {
+		t.Fatalf("ensureCerts second run: %v", err)
+	}
+	if changed {
+		t.Error("a second install with unchanged settings replaced certificates")
+	}
+	after := snapshotCerts(t, dir)
+	for name := range before {
+		if !bytes.Equal(before[name], after[name]) {
+			t.Errorf("%s changed without a reason", name)
 		}
 	}
 }
 
-func TestSameStrings(t *testing.T) {
-	if !sameStrings([]string{"a", "b"}, []string{"b", "a"}) {
-		t.Error("expected set-equal")
+func TestReissueServerCertOnSANChange(t *testing.T) {
+	dir := t.TempDir()
+	opts := testCertOptions()
+	if _, err := ensureCerts(dir, opts); err != nil {
+		t.Fatalf("ensureCerts: %v", err)
 	}
-	if sameStrings([]string{"a", "b"}, []string{"a", "c"}) {
-		t.Error("expected not equal")
+	before := snapshotCerts(t, dir)
+	oldCA := mustLoadCert(t, dir, "ca.crt")
+
+	opts.ExtraSANDNS = []string{"api.example.com"}
+	changed, err := ensureCerts(dir, opts)
+	if err != nil {
+		t.Fatalf("ensureCerts with a new SAN: %v", err)
 	}
-	if sameStrings([]string{"a", "b"}, []string{"a", "b", "c"}) {
-		t.Error("expected not equal (different length)")
+	if !changed {
+		t.Fatal("a SAN change did not re-issue the server certificate")
 	}
-	if sameStrings(nil, []string{"a"}) {
-		t.Error("expected not equal (nil vs one)")
+	after := snapshotCerts(t, dir)
+	for _, name := range []string{"ca.crt", "ca.key", "server.key", "client.crt", "client.key"} {
+		if !bytes.Equal(before[name], after[name]) {
+			t.Errorf("%s changed; only server.crt may change", name)
+		}
 	}
+	if bytes.Equal(before["server.crt"], after["server.crt"]) {
+		t.Error("server.crt was not re-issued")
+	}
+
+	serverCert := mustLoadCert(t, dir, "server.crt")
+	if err := serverCert.CheckSignatureFrom(oldCA); err != nil {
+		t.Errorf("re-issued server certificate does not verify against the old CA: %v", err)
+	}
+	if !certHasDNS(serverCert, "api.example.com") {
+		t.Error("re-issued server certificate is missing the new SAN")
+	}
+	if !certHasDNS(serverCert, HostContainersInternal) {
+		t.Error("re-issued server certificate is missing host.containers.internal")
+	}
+	if !certHasIP(serverCert, net.ParseIP(DefaultHostGatewayIP)) {
+		t.Error("re-issued server certificate is missing the rootless host gateway IP")
+	}
+	assertCertMatchesKey(t, serverCert, mustLoadKey(t, dir, "server.key"))
+}
+
+func TestReissueExpiringServerCert(t *testing.T) {
+	dir := t.TempDir()
+	writeTestCertSet(t, dir, 365*24*time.Hour, 10*24*time.Hour, 365*24*time.Hour)
+	before := snapshotCerts(t, dir)
+	oldCA := mustLoadCert(t, dir, "ca.crt")
+
+	changed, err := ensureCerts(dir, testCertOptions())
+	if err != nil {
+		t.Fatalf("ensureCerts: %v", err)
+	}
+	if !changed {
+		t.Fatal("a server certificate expiring in 10 days was not re-issued")
+	}
+	after := snapshotCerts(t, dir)
+	for _, name := range []string{"ca.crt", "ca.key", "server.key", "client.crt", "client.key"} {
+		if !bytes.Equal(before[name], after[name]) {
+			t.Errorf("%s changed; only server.crt may change", name)
+		}
+	}
+	serverCert := mustLoadCert(t, dir, "server.crt")
+	if err := serverCert.CheckSignatureFrom(oldCA); err != nil {
+		t.Errorf("re-issued server certificate does not verify against the old CA: %v", err)
+	}
+	if time.Until(serverCert.NotAfter) < 180*24*time.Hour {
+		t.Errorf("re-issued server certificate still expires soon: %s", serverCert.NotAfter)
+	}
+	assertCertMatchesKey(t, serverCert, mustLoadKey(t, dir, "server.key"))
+}
+
+func TestReissueExpiringClientCert(t *testing.T) {
+	dir := t.TempDir()
+	writeTestCertSet(t, dir, 365*24*time.Hour, 365*24*time.Hour, 10*24*time.Hour)
+	before := snapshotCerts(t, dir)
+	oldCA := mustLoadCert(t, dir, "ca.crt")
+
+	changed, err := ensureCerts(dir, testCertOptions())
+	if err != nil {
+		t.Fatalf("ensureCerts: %v", err)
+	}
+	if !changed {
+		t.Fatal("an admin client certificate expiring in 10 days was not re-issued")
+	}
+	after := snapshotCerts(t, dir)
+	for _, name := range []string{"ca.crt", "ca.key", "server.crt", "server.key", "client.key"} {
+		if !bytes.Equal(before[name], after[name]) {
+			t.Errorf("%s changed; only client.crt may change", name)
+		}
+	}
+	clientCert := mustLoadCert(t, dir, "client.crt")
+	if err := clientCert.CheckSignatureFrom(oldCA); err != nil {
+		t.Errorf("re-issued client certificate does not verify against the old CA: %v", err)
+	}
+	if time.Until(clientCert.NotAfter) < 180*24*time.Hour {
+		t.Errorf("re-issued client certificate still expires soon: %s", clientCert.NotAfter)
+	}
+	assertCertMatchesKey(t, clientCert, mustLoadKey(t, dir, "client.key"))
+}
+
+func TestRotateCA(t *testing.T) {
+	dir := t.TempDir()
+	opts := testCertOptions()
+	if _, err := ensureCerts(dir, opts); err != nil {
+		t.Fatalf("ensureCerts: %v", err)
+	}
+	before := snapshotCerts(t, dir)
+	oldClient := mustLoadCert(t, dir, "client.crt")
+	if err := SaveRevokedCertificates(RevokedPath(dir), RevokedCertificates{
+		Users:   []string{"alice"},
+		Serials: []string{"deadbeef"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	opts.RotateCA = true
+	changed, err := ensureCerts(dir, opts)
+	if err != nil {
+		t.Fatalf("ensureCerts --rotate-ca: %v", err)
+	}
+	if !changed {
+		t.Fatal("CA rotation did not report a certificate change")
+	}
+	after := snapshotCerts(t, dir)
+	for _, name := range []string{"ca.crt", "ca.key", "server.key", "client.key"} {
+		if bytes.Equal(before[name], after[name]) {
+			t.Errorf("%s did not change on CA rotation", name)
+		}
+	}
+	newCA := mustLoadCert(t, dir, "ca.crt")
+	if bytes.Equal(before["ca.crt"], after["ca.crt"]) {
+		t.Error("ca.crt was not replaced")
+	}
+	if err := oldClient.CheckSignatureFrom(newCA); err == nil {
+		t.Error("old admin client certificate still verifies against the new CA")
+	}
+	if err := mustLoadCert(t, dir, "server.crt").CheckSignatureFrom(newCA); err != nil {
+		t.Errorf("new server certificate does not verify against the new CA: %v", err)
+	}
+	revoked, err := LoadRevokedCertificates(RevokedPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(revoked.Users) != 0 || len(revoked.Serials) != 0 {
+		t.Errorf("revoked.json was not emptied: %+v", revoked)
+	}
+}
+
+func TestReissuedValidityCappedAtCANotAfter(t *testing.T) {
+	dir := t.TempDir()
+	writeTestCertSet(t, dir, 20*24*time.Hour, 20*24*time.Hour, 20*24*time.Hour)
+	caCert := mustLoadCert(t, dir, "ca.crt")
+
+	opts := testCertOptions()
+	opts.ReissueServerCert = true
+	if _, err := ensureCerts(dir, opts); err != nil {
+		t.Fatalf("ensureCerts: %v", err)
+	}
+	for _, name := range []string{"server.crt", "client.crt"} {
+		cert := mustLoadCert(t, dir, name)
+		if cert.NotAfter.After(caCert.NotAfter) {
+			t.Errorf("%s expires %s, past the CA NotAfter %s", name, cert.NotAfter, caCert.NotAfter)
+		}
+	}
+}
+
+func TestMissingServerCertIsReissuedWithoutRotatingCA(t *testing.T) {
+	dir := t.TempDir()
+	opts := testCertOptions()
+	if _, err := ensureCerts(dir, opts); err != nil {
+		t.Fatalf("ensureCerts: %v", err)
+	}
+	before := snapshotCerts(t, dir)
+	oldCA := mustLoadCert(t, dir, "ca.crt")
+	if err := os.Remove(filepath.Join(dir, "certs", "server.crt")); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := ensureCerts(dir, opts)
+	if err != nil {
+		t.Fatalf("ensureCerts without server.crt: %v", err)
+	}
+	if !changed {
+		t.Fatal("missing server.crt was not re-issued")
+	}
+	after := snapshotCerts(t, dir)
+	for _, name := range []string{"ca.crt", "ca.key", "server.key", "client.crt", "client.key"} {
+		if !bytes.Equal(before[name], after[name]) {
+			t.Errorf("%s changed; only server.crt may be re-issued", name)
+		}
+	}
+	if err := mustLoadCert(t, dir, "server.crt").CheckSignatureFrom(oldCA); err != nil {
+		t.Errorf("re-issued server certificate does not verify against the existing CA: %v", err)
+	}
+}
+
+func TestEnsureCertsFallsBackWhenCAKeyIsMissing(t *testing.T) {
+	dir := t.TempDir()
+	opts := testCertOptions()
+	if _, err := ensureCerts(dir, opts); err != nil {
+		t.Fatalf("ensureCerts: %v", err)
+	}
+	before := snapshotCerts(t, dir)
+	if err := os.Remove(filepath.Join(dir, "certs", "ca.key")); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := ensureCerts(dir, opts)
+	if err != nil {
+		t.Fatalf("ensureCerts without ca.key: %v", err)
+	}
+	if !changed {
+		t.Fatal("missing ca.key did not fall back to full generation")
+	}
+	after := snapshotCerts(t, dir)
+	if bytes.Equal(before["ca.crt"], after["ca.crt"]) {
+		t.Error("fallback did not generate a new CA")
+	}
+}
+
+func TestServerSANDefaults(t *testing.T) {
+	_, rootlessDNS := requiredServerSANs(false, DefaultHostGatewayIP, nil, nil)
+	if !containsString(rootlessDNS, HostContainersInternal) {
+		t.Errorf("rootless defaults %v are missing %s", rootlessDNS, HostContainersInternal)
+	}
+	rootlessIPs, _ := requiredServerSANs(false, DefaultHostGatewayIP, nil, nil)
+	if !containsIP(rootlessIPs, net.ParseIP(DefaultHostGatewayIP)) {
+		t.Errorf("rootless defaults %v are missing the host gateway IP", rootlessIPs)
+	}
+
+	rootfulIPs, rootfulDNS := requiredServerSANs(true, DefaultHostGatewayIP, nil, nil)
+	if !containsString(rootfulDNS, HostContainersInternal) {
+		t.Errorf("rootful defaults %v are missing %s", rootfulDNS, HostContainersInternal)
+	}
+	if containsIP(rootfulIPs, net.ParseIP(DefaultHostGatewayIP)) {
+		t.Errorf("rootful defaults %v must not contain the rootless host gateway IP", rootfulIPs)
+	}
+
+	ips, dns := requiredServerSANs(false, "198.51.100.7", []net.IP{net.ParseIP("203.0.113.9")}, []string{"api.example.com"})
+	if !containsIP(ips, net.ParseIP("198.51.100.7")) || !containsIP(ips, net.ParseIP("203.0.113.9")) {
+		t.Errorf("custom IPs missing from %v", ips)
+	}
+	if !containsString(dns, "api.example.com") || !containsString(dns, HostContainersInternal) {
+		t.Errorf("custom DNS names missing from %v", dns)
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func containsIP(values []net.IP, want net.IP) bool {
+	for _, value := range values {
+		if value.Equal(want) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- installer fixes ---
@@ -123,40 +467,6 @@ func TestGenerateCertsValidAndUniqueSerials(t *testing.T) {
 	}
 }
 
-func TestCertsNeedRegenExpiryAndCorruption(t *testing.T) {
-	dir := t.TempDir()
-	cfgSame := PersistentConfig{ExtraSANDNS: []string{"a.example"}}
-
-	// Not existing -> regen.
-	if !certsNeedRegen(dir, false, false, cfgSame, cfgSame) {
-		t.Error("missing certs must regenerate")
-	}
-
-	// Write a full set valid for 100 days, same SANs -> no regen.
-	if err := writeTestCerts(t, dir, 100*24*time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	if certsNeedRegen(dir, true, false, cfgSame, cfgSame) {
-		t.Error("valid unexpired certs with unchanged SANs must not regenerate")
-	}
-
-	// Expiring within the renewal window -> regen.
-	if err := writeTestCerts(t, dir, 10*24*time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	if !certsNeedRegen(dir, true, false, cfgSame, cfgSame) {
-		t.Error("expiring certs must regenerate")
-	}
-
-	// Corrupt server cert -> regen.
-	if err := os.WriteFile(filepath.Join(dir, "certs", "server.crt"), []byte("garbage"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if !certsNeedRegen(dir, true, false, cfgSame, cfgSame) {
-		t.Error("corrupt cert must regenerate")
-	}
-}
-
 func TestAllCertsPresentRequiresFullSet(t *testing.T) {
 	dir := t.TempDir()
 	if allCertsPresent(dir) {
@@ -180,16 +490,6 @@ func TestAllCertsPresentRequiresFullSet(t *testing.T) {
 	}
 }
 
-// writeTestCerts generates a fresh set with a custom validity and writes it.
-func writeTestCerts(t *testing.T, dir string, validity time.Duration) error {
-	t.Helper()
-	c, err := generateCertsValid(nil, nil, validity)
-	if err != nil {
-		return err
-	}
-	return writeCerts(dir, c)
-}
-
 func TestNormalizeSANDNS(t *testing.T) {
 	for _, tc := range []struct {
 		in, want string
@@ -211,13 +511,11 @@ func TestNormalizeSANDNS(t *testing.T) {
 }
 
 // A persisted invalid name (from an install before validation existed) is
-// dropped from the existing list itself, so the cleanup does not count as a
-// SAN change: that would mint a new CA and client identity.
-func TestInvalidPersistedSANIsNotARegenReason(t *testing.T) {
-	existing := PersistentConfig{ExtraSANDNS: validSANDNS([]string{"a.example", "root@203.0.113.10"})}
-	merged := PersistentConfig{ExtraSANDNS: []string{"a.example"}}
-	if !sameStrings(merged.ExtraSANDNS, existing.ExtraSANDNS) {
-		t.Fatalf("existing after filter = %v, want [a.example]", existing.ExtraSANDNS)
+// dropped without touching the other names.
+func TestInvalidPersistedSANIsDropped(t *testing.T) {
+	got := validSANDNS([]string{"a.example", "root@203.0.113.10"})
+	if len(got) != 1 || got[0] != "a.example" {
+		t.Fatalf("validSANDNS = %v, want [a.example]", got)
 	}
 }
 
@@ -505,5 +803,14 @@ func TestPersistentConfigServiceCIDRRoundTrip(t *testing.T) {
 	}
 	if got.ServiceCIDR != "" {
 		t.Errorf("legacy serviceCIDR = %q, want empty", got.ServiceCIDR)
+	}
+}
+
+func TestWorkloadUnitsToRestart(t *testing.T) {
+	out := "demo_web-0.service\n<no value>\n\ndemo_db-0-pod.service\ndemo_web-0.service\nnot-a-unit\ndemo_db-0_app.service\n"
+	got := workloadUnitsToRestart(out)
+	want := []string{"demo_db-0-pod.service", "demo_db-0_app.service", "demo_web-0.service"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("workloadUnitsToRestart = %v, want %v", got, want)
 	}
 }

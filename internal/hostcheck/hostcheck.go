@@ -1069,7 +1069,7 @@ func checkCertificates(env Env) (Check, certInfo) {
 		c.Status = StatusFail
 		c.Detail = "server certificate is not valid PEM: " + path
 		c.Loss = "clients cannot verify the q8s API"
-		c.Fix = "q8s install --regenerate-certs"
+		c.Fix = "q8s install (re-issues the server certificate)"
 		return c, certInfo{Status: StatusFail}
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
@@ -1077,7 +1077,7 @@ func checkCertificates(env Env) (Check, certInfo) {
 		c.Status = StatusFail
 		c.Detail = "server certificate cannot be parsed: " + err.Error()
 		c.Loss = "clients cannot verify the q8s API"
-		c.Fix = "q8s install --regenerate-certs"
+		c.Fix = "q8s install (re-issues the server certificate)"
 		return c, certInfo{Status: StatusFail}
 	}
 
@@ -1094,13 +1094,13 @@ func checkCertificates(env Env) (Check, certInfo) {
 		c.Status = StatusFail
 		info.Status = StatusFail
 		c.Loss = "the q8s API certificate has expired; kubectl will reject it"
-		c.Fix = "q8s install --regenerate-certs"
+		c.Fix = "q8s install (re-issues the server certificate)"
 	case cert.NotAfter.Before(now.Add(30 * 24 * time.Hour)):
 		c.Status = StatusWarn
 		info.Status = StatusWarn
 		c.Loss = "the q8s API certificate expires within 30 days; kubectl will fail after " +
 			cert.NotAfter.UTC().Format("2006-01-02")
-		c.Fix = "q8s install --regenerate-certs"
+		c.Fix = "q8s install (re-issues the server certificate)"
 	default:
 		c.Status = StatusOK
 		info.Status = StatusOK

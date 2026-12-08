@@ -486,9 +486,8 @@ $XDG_RUNTIME_DIR/q8s/               # runtime (tmpfs)
   svc-proxy.sock                     # rootless Service proxy control, mode 0600
   configmaps/{ns}/{name}/{key}
   secrets/{ns}/{name}/{key}          # mode 0600
-  workload/kubeconfig
   workload/ns/{ns}/kubeconfig
-  workload/sa.sock                   # ServiceAccount credential socket
+  workload/sock/sa.sock              # ServiceAccount credential socket
 ```
 
 Generated host names join the namespace and object name with `_`, which

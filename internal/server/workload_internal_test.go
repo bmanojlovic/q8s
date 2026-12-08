@@ -316,7 +316,7 @@ func TestWorkloadSocketRoundTrip(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ServeWorkloadSocket(ctx, dir) }()
 
-	socketPath := filepath.Join(dir, workloadSocketName)
+	socketPath := workloadSocketPath(dir)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if _, err := os.Stat(socketPath); err == nil {
@@ -331,6 +331,14 @@ func TestWorkloadSocketRoundTrip(t *testing.T) {
 	data, err := FetchWorkloadCredential(socketPath)
 	if err != nil {
 		t.Fatalf("FetchWorkloadCredential: %v", err)
+	}
+	socketDir := workloadSocketDir(dir)
+	info, err := os.Stat(socketDir)
+	if err != nil {
+		t.Fatalf("workload socket directory: %v", err)
+	}
+	if info.Mode().Perm() != 0755 {
+		t.Fatalf("workload socket directory mode = %v, want 0755", info.Mode().Perm())
 	}
 	cred, _ := decodeExecCredential(t, data)
 	if cred.Kind != "ExecCredential" || cred.Status.ClientCertificateData == "" {
@@ -379,7 +387,7 @@ func TestWorkloadSocketRefusesHostPeer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go srv.ServeWorkloadSocket(ctx, dir)
-	socketPath := filepath.Join(dir, workloadSocketName)
+	socketPath := workloadSocketPath(dir)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if _, err := os.Stat(socketPath); err == nil {

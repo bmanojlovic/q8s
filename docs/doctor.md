@@ -249,8 +249,8 @@ If `systemctl` cannot answer at all, the check is informational and reports
 
 Parses `<data dir>/certs/server.crt` and lists the certificate SANs and the
 NotAfter time as RFC3339. Missing means q8s is not installed. Expired is a
-fail. Expiring within 30 days is a warn. Both point at
-`q8s install --regenerate-certs`.
+fail. Expiring within 30 days is a warn. Both point at `q8s install`, which
+re-issues the server certificate from the existing CA.
 
 ### `traefik-dir`
 

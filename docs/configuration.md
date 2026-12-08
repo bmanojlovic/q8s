@@ -210,6 +210,33 @@ installed, install prints a warning instead of failing, and `q8s doctor` says
 so. Rootless networks live inside the rootless network namespace and are not
 affected.
 
+## Certificates
+
+`q8s install` creates a CA and the server and admin client certificates under
+`{dataDir}/certs`. The server certificate always contains the DNS name
+`host.containers.internal`; rootless installs also include the configured
+`hostGatewayIP` (default `169.254.1.2`) as an IP SAN. These defaults are
+computed at install time and are not written to `config.json`.
+
+Re-running `q8s install` re-issues only what is needed and keeps `ca.crt`,
+`ca.key` and every private key:
+
+- the server certificate, when its effective SAN set changed, it expires
+  within 30 days, it cannot be parsed, or `--reissue-server-cert` is passed;
+- the admin client certificate, when it expires within 30 days.
+
+A re-issued certificate never outlives the CA, and because the CA is
+unchanged existing kubeconfigs keep working. If the CA itself expires within
+30 days, install warns that `q8s install --rotate-ca` is needed and leaves the
+CA alone.
+
+`q8s install --rotate-ca` replaces the removed `--regenerate-certs` flag. It
+creates a new CA, a new server key pair and a new admin client key pair, and
+empties `revoked.json`. Every `q8s kubeconfig --user` kubeconfig and every
+admin kubeconfig on other machines is then invalid and must be re-issued.
+Pods that use ServiceAccounts keep the old CA in memory until they are
+restarted; q8s rewrites their kubeconfig files on the next `q8s serve` start.
+
 ## Commands
 
 ```sh
@@ -218,7 +245,8 @@ q8s install --server https://myhost:6443  # set server URL for kubeconfig
 q8s install --san-ip 10.0.0.5 --san-dns myhost  # add cert SANs (persisted)
 q8s install --service-cidr 192.0.2.0/24  # ClusterIP range (persisted)
 q8s install --host-gateway-ip 169.254.1.2  # rootless host address (persisted)
-q8s install --regenerate-certs  # regen certs keeping persisted SANs
+q8s install --reissue-server-cert  # re-issue the server certificate, keeping the CA
+q8s install --rotate-ca  # new CA and all certificates (invalidates kubeconfigs)
 q8s uninstall  # stop units and remove generated files, keeping store.json
 q8s uninstall --yes    # no confirmation prompt
 q8s uninstall --purge  # also remove the q8s data directory
@@ -268,9 +296,10 @@ q8s credential # exec credential plugin used inside pods
 - **SANs** survive cert regeneration — no need to re-pass `--san-ip`/`--san-dns`
 - Port can be overridden per-invocation with `Q8S_PORT` env var
 - **Idempotency**: re-running `q8s install` or `q8s kubeconfig` with unchanged
-  settings does not mint a fresh CA/client identity — certs regenerate only
-  when the SAN list changes or `--regenerate-certs` is passed. Repeated
-  `q8s kubeconfig` fetches are byte-identical and safe to merge.
+  settings does not mint a fresh CA/client identity. `q8s install` keeps the
+  CA and keys and re-issues only a certificate that is expiring or whose SAN
+  set changed; `--rotate-ca` is the only operation that replaces the CA.
+  Repeated `q8s kubeconfig` fetches are byte-identical and safe to merge.
 
 ## Pod-to-Quadlet mapping
 
