@@ -30,6 +30,13 @@ func (s *Server) applyMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// Leases are in-memory coordination objects, not persistent API
+		// resources, so server-side apply is not part of their subset.
+		if attrs := parseRequestAttributes(r); attrs.APIGroup == "coordination.k8s.io" && attrs.Resource == "leases" {
+			s.respondStatus(w, http.StatusUnsupportedMediaType, "UnsupportedMediaType",
+				"server-side apply is not supported for leases")
+			return
+		}
 		s.handleApply(w, r, next)
 	})
 }

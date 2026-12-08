@@ -3855,6 +3855,7 @@ func (s *Server) handleNamespaceDelete(w http.ResponseWriter, r *http.Request, n
 		s.respondStoreError(w, deleteStoreError("namespace", name, err), http.StatusNotFound, "NotFound")
 		return
 	}
+	s.leases.purgeNamespace(name)
 	if s.config.CRStore != nil {
 		if err := s.config.CRStore.DeleteNamespace(name); err != nil {
 			s.respondCustomError(w, err, http.StatusInternalServerError, "InternalError")

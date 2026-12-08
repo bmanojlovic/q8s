@@ -355,7 +355,7 @@ func getMemoryUsageKi() int64 {
 	return totalKi - freeKi
 }
 
-// --- coordination.k8s.io (node lease for kubectl describe node) ---
+// --- coordination.k8s.io (leases and the synthetic node lease) ---
 
 // handleCoordinationRoot serves the coordination.k8s.io API group discovery.
 func (s *Server) handleCoordinationRoot(w http.ResponseWriter, r *http.Request) {
@@ -380,65 +380,9 @@ func (s *Server) handleCoordinationV1(w http.ResponseWriter, r *http.Request) {
 		TypeMeta:     metav1.TypeMeta{APIVersion: "v1", Kind: "APIResourceList"},
 		GroupVersion: "coordination.k8s.io/v1",
 		APIResources: []metav1.APIResource{
-			{Name: "leases", SingularName: "lease", Namespaced: true, Kind: "Lease", Verbs: []string{"get", "list"}},
+			{Name: "leases", SingularName: "lease", Namespaced: true, Kind: "Lease", Verbs: []string{"create", "delete", "get", "list", "patch", "update"}},
 		},
 	})
-	w.Header().Set("Content-Type", "application/json")
-	w.Write(data)
-}
-
-// handleLease serves GET /apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{name}
-// Returns a synthetic lease for the node so kubectl describe node doesn't error.
-func (s *Server) handleLease(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	// Parse: /apis/coordination.k8s.io/v1/namespaces/{ns}/leases[/{name}]
-	path := strings.TrimPrefix(r.URL.Path, "/apis/coordination.k8s.io/v1/namespaces/")
-	parts := strings.SplitN(path, "/", 3)
-	// parts[0] = namespace, parts[1] = "leases", parts[2] = name (optional)
-
-	hostname, _ := os.Hostname()
-	now := time.Now().UTC()
-
-	lease := map[string]interface{}{
-		"apiVersion": "coordination.k8s.io/v1",
-		"kind":       "Lease",
-		"metadata": map[string]interface{}{
-			"name":              hostname,
-			"namespace":         "kube-node-lease",
-			"creationTimestamp": now.Format(time.RFC3339),
-		},
-		"spec": map[string]interface{}{
-			"holderIdentity":       hostname,
-			"leaseDurationSeconds": 40,
-			"renewTime":            now.Format("2006-01-02T15:04:05.000000Z"),
-		},
-	}
-
-	// If no specific name requested, return a list
-	if len(parts) < 3 || parts[2] == "" {
-		data, _ := json.Marshal(map[string]interface{}{
-			"apiVersion": "coordination.k8s.io/v1",
-			"kind":       "LeaseList",
-			"metadata":   map[string]interface{}{"resourceVersion": "1"},
-			"items":      []interface{}{lease},
-		})
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(data)
-		return
-	}
-
-	// Single lease GET
-	name := parts[2]
-	if name != hostname {
-		http.Error(w, fmt.Sprintf(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"leases.coordination.k8s.io %q not found","reason":"NotFound","code":404}`, name), http.StatusNotFound)
-		return
-	}
-
-	data, _ := json.Marshal(lease)
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(data)
 }

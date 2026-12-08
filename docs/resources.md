@@ -428,9 +428,34 @@ reference rewrite.
 
 ## coordination.k8s.io/v1
 
-| Resource | Notes |
-|---|---|
-| `leases` | Synthetic node lease for kubectl describe node |
+| Resource | kubectl verbs | Notes |
+|---|---|---|
+| `leases` | get, list, create, update, patch, delete | In-memory only, lost on a q8s restart; no watch; strategic merge patch is treated as a merge patch; the synthetic node lease stays in `kube-node-lease` |
+
+### Leases
+
+Leases exist only in memory. A q8s restart drops every lease, so a leader
+election client simply elects again; nothing is written to `store.json` or any
+other file. Renewals arrive every 2 to 10 seconds per operator, so persisting
+them would be pure disk churn. `metadata.resourceVersion` is the optimistic
+concurrency lock: an update with a stale resourceVersion is refused with 409
+Conflict, and an empty resourceVersion is an unconditional update.
+
+Deliberate deviations from the Kubernetes API:
+
+- Leases are not persisted, so every lease is gone after a q8s restart.
+  Clients run leader election again and re-create it.
+- `watch` is not supported. `GET .../leases?watch=true` answers 405
+  MethodNotAllowed with the message `watch is not supported for leases in q8s`.
+- `application/strategic-merge-patch+json` is treated as a merge patch, because
+  a Lease has no keyed lists that strategic merge would handle differently.
+  `application/apply-patch+yaml` is not supported and answers 415
+  UnsupportedMediaType.
+
+The synthetic node lease of `kubectl describe node` is unchanged: GET of
+`kube-node-lease/<node name>` returns it, `GET` of the `kube-node-lease` lease
+list includes it, and it is not stored in the in-memory map. Deleting a
+namespace removes that namespace's leases.
 
 ## storage.k8s.io/v1
 
