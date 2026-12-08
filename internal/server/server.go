@@ -396,6 +396,8 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/apis/batch/v1", s.handleBatchV1)
 	s.mux.HandleFunc("/apis/networking.k8s.io", s.handleNetworkingRoot)
 	s.mux.HandleFunc("/apis/networking.k8s.io/v1", s.handleNetworkingV1)
+	s.mux.HandleFunc("/apis/discovery.k8s.io", s.handleDiscoveryRoot)
+	s.mux.HandleFunc("/apis/discovery.k8s.io/v1", s.handleDiscoveryV1)
 	s.mux.HandleFunc("/apis/q8s.io", s.handleQ8sRoot)
 	s.mux.HandleFunc("/apis/q8s.io/v1", s.handleQ8sV1)
 	s.mux.HandleFunc("/apis/traefik.io", s.handleTraefikRoot)
@@ -432,6 +434,11 @@ func (s *Server) setupRoutes() {
 			s.handleClusterList(w, r, res)
 		})
 	}
+
+	// Derived Endpoints views: read-only, with a Status for every write.
+	s.mux.HandleFunc("/api/v1/endpoints", func(w http.ResponseWriter, r *http.Request) {
+		s.handleEndpoints(w, r, "", "")
+	})
 
 	// Nodes: single synthetic node representing the local machine
 	s.mux.HandleFunc("/api/v1/nodes", s.handleNodes)
@@ -501,6 +508,14 @@ func (s *Server) setupRoutes() {
 
 	// networking.k8s.io/v1 namespaced resources: /apis/networking.k8s.io/v1/namespaces/{ns}/ingresses[/{name}]
 	s.mux.HandleFunc("/apis/networking.k8s.io/v1/namespaces/", s.handleNetworkingNamespaced)
+
+	// discovery.k8s.io/v1 cluster-wide list
+	s.mux.HandleFunc("/apis/discovery.k8s.io/v1/endpointslices", func(w http.ResponseWriter, r *http.Request) {
+		s.handleEndpointSlices(w, r, "", "")
+	})
+
+	// discovery.k8s.io/v1 namespaced resources: /apis/discovery.k8s.io/v1/namespaces/{ns}/endpointslices[/{name}]
+	s.mux.HandleFunc("/apis/discovery.k8s.io/v1/namespaces/", s.handleDiscoveryNamespaced)
 
 	// traefik.io/v1alpha1 cluster-wide lists
 	for _, res := range []string{"middlewares", "tlsoptions", "ingressroutetcps"} {

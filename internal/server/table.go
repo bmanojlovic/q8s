@@ -10,6 +10,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -288,6 +289,103 @@ func svcsToTable(svcs []*corev1.Service, rv string) *table {
 		})
 	}
 	return t
+}
+
+// --- Endpoints and EndpointSlice tables ---
+
+var endpointsColumns = []columnDef{
+	{Name: "Name", Type: "string", Format: "name", Description: "Endpoints name", Priority: 0},
+	{Name: "Endpoints", Type: "string", Description: "Ready addresses and their ports", Priority: 0},
+	{Name: "Age", Type: "string", Description: "Time since creation", Priority: 0},
+}
+
+func endpointsToTable(endpoints []*corev1.Endpoints, rv string) *table {
+	t := newTable(rv, endpointsColumns)
+	for _, ep := range endpoints {
+		t.Rows = append(t.Rows, tableRow{
+			Cells: []interface{}{
+				ep.Name,
+				endpointsCell(ep),
+				age(ep.CreationTimestamp.Time),
+			},
+			Object: partialMeta{Kind: "Endpoints", APIVersion: "v1", Metadata: ep.ObjectMeta},
+		})
+	}
+	return t
+}
+
+// endpointsCell renders ready ip:port pairs the way kubectl does, showing at
+// most three and then a "+ N more..." entry.
+func endpointsCell(ep *corev1.Endpoints) string {
+	var values []string
+	for _, subset := range ep.Subsets {
+		for _, address := range subset.Addresses {
+			for _, port := range subset.Ports {
+				values = append(values, fmt.Sprintf("%s:%d", address.IP, port.Port))
+			}
+		}
+	}
+	return truncatedCell(values)
+}
+
+var endpointSliceColumns = []columnDef{
+	{Name: "Name", Type: "string", Format: "name", Description: "EndpointSlice name", Priority: 0},
+	{Name: "AddressType", Type: "string", Description: "Type of address carried by this slice", Priority: 0},
+	{Name: "Ports", Type: "string", Description: "Ports exposed by this slice", Priority: 0},
+	{Name: "Endpoints", Type: "string", Description: "Addresses in this slice", Priority: 0},
+	{Name: "Age", Type: "string", Description: "Time since creation", Priority: 0},
+}
+
+func endpointSlicesToTable(slices []*discoveryv1.EndpointSlice, rv string) *table {
+	t := newTable(rv, endpointSliceColumns)
+	for _, slice := range slices {
+		t.Rows = append(t.Rows, tableRow{
+			Cells: []interface{}{
+				slice.Name,
+				string(slice.AddressType),
+				endpointSlicePortsCell(slice.Ports),
+				endpointSliceEndpointsCell(slice),
+				age(slice.CreationTimestamp.Time),
+			},
+			Object: partialMeta{Kind: "EndpointSlice", APIVersion: "discovery.k8s.io/v1", Metadata: slice.ObjectMeta},
+		})
+	}
+	return t
+}
+
+func endpointSlicePortsCell(ports []discoveryv1.EndpointPort) string {
+	values := make([]string, 0, len(ports))
+	for _, port := range ports {
+		if port.Port == nil {
+			continue
+		}
+		protocol := ""
+		if port.Protocol != nil {
+			protocol = string(*port.Protocol)
+		}
+		value := fmt.Sprintf("%d/%s", *port.Port, protocol)
+		if port.Name != nil && *port.Name != "" {
+			value = *port.Name + ":" + value
+		}
+		values = append(values, value)
+	}
+	return strings.Join(values, ",")
+}
+
+func endpointSliceEndpointsCell(slice *discoveryv1.EndpointSlice) string {
+	values := make([]string, 0, len(slice.Endpoints))
+	for _, endpoint := range slice.Endpoints {
+		values = append(values, endpoint.Addresses...)
+	}
+	return truncatedCell(values)
+}
+
+func truncatedCell(values []string) string {
+	const limit = 3
+	if len(values) > limit {
+		return strings.Join(values[:limit], ",") + fmt.Sprintf(" + %d more...", len(values)-limit)
+	}
+	return strings.Join(values, ",")
 }
 
 // --- Namespace table ---

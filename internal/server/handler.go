@@ -23,6 +23,7 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -45,6 +46,7 @@ var codecs serializer.CodecFactory
 
 func init() {
 	corev1.AddToScheme(scheme)
+	discoveryv1.AddToScheme(scheme)
 	appsv1.AddToScheme(scheme)
 	batchv1.AddToScheme(scheme)
 	networkingv1.AddToScheme(scheme)
@@ -397,6 +399,35 @@ func respondList[Item any, PI watchItem[Item], List runtime.Object](
 	toTable func([]PI, string) *table,
 	makeList func([]Item) List,
 ) {
+	respondListCompare(w, r, s, listFn, toTable, makeList, nil)
+}
+
+// respondDerivedList is respondList for a view that is recomputed from other
+// objects on every request, such as Endpoints and EndpointSlices. A derived
+// object has no resourceVersion of its own, so a watch detects a change by
+// comparing content instead of resourceVersion. Every object and list still
+// carries the current store resourceVersion.
+func respondDerivedList[Item any, PI watchItem[Item], List runtime.Object](
+	w http.ResponseWriter,
+	r *http.Request,
+	s *Server,
+	listFn func() []PI,
+	toTable func([]PI, string) *table,
+	makeList func([]Item) List,
+) {
+	same := func(a, b PI) bool { return derivedContentEqual(a, b) }
+	respondListCompare(w, r, s, listFn, toTable, makeList, same)
+}
+
+func respondListCompare[Item any, PI watchItem[Item], List runtime.Object](
+	w http.ResponseWriter,
+	r *http.Request,
+	s *Server,
+	listFn func() []PI,
+	toTable func([]PI, string) *table,
+	makeList func([]Item) List,
+	same func(PI, PI) bool,
+) {
 	// Applying the labelSelector here, once, covers every resource type and
 	// both plain-list and watch (serveWatch calls listFn repeatedly, so the
 	// filter re-applies on every snapshot) without each of the ~17 call
@@ -430,7 +461,7 @@ func respondList[Item any, PI watchItem[Item], List runtime.Object](
 	if r.URL.Query().Get("watch") == "true" {
 		gvk := makeList(nil).GetObjectKind().GroupVersionKind()
 		gvk.Kind = strings.TrimSuffix(gvk.Kind, "List")
-		serveWatch(w, r, s, listFn, toTable, gvk.GroupVersion().String(), gvk.Kind)
+		serveWatch(w, r, s, listFn, toTable, gvk.GroupVersion().String(), gvk.Kind, same)
 		return
 	}
 	items := listFn()
@@ -443,6 +474,23 @@ func respondList[Item any, PI watchItem[Item], List runtime.Object](
 		plain[i] = *p
 	}
 	encode(w, makeList(plain), http.StatusOK)
+}
+
+// derivedContentEqual reports whether two derived objects have the same
+// content, ignoring metadata.resourceVersion. The objects are deep-copied so
+// clearing the version never changes a stored object.
+func derivedContentEqual[Item any, PI watchItem[Item]](a, b PI) bool {
+	ac, ok := a.DeepCopyObject().(metav1.Object)
+	if !ok {
+		return false
+	}
+	bc, ok := b.DeepCopyObject().(metav1.Object)
+	if !ok {
+		return false
+	}
+	ac.SetResourceVersion("")
+	bc.SetResourceVersion("")
+	return reflect.DeepEqual(ac, bc)
 }
 
 // respondListMerged is respondList with synthetic objects appended to the
@@ -500,7 +548,7 @@ func respondListMerged[Item any, PI watchItem[Item], List runtime.Object](
 // a meta.k8s.io/v1 Table built from toTable, matching kube-apiserver: the
 // first event carries columnDefinitions and later events only rows, so
 // kubectl keeps the header it learned from the first one.
-func serveWatch[Item any, PI watchItem[Item]](w http.ResponseWriter, r *http.Request, s *Server, listFn func() []PI, toTable func([]PI, string) *table, apiVersion, kind string) {
+func serveWatch[Item any, PI watchItem[Item]](w http.ResponseWriter, r *http.Request, s *Server, listFn func() []PI, toTable func([]PI, string) *table, apiVersion, kind string, same func(PI, PI) bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		s.respondStatus(w, http.StatusInternalServerError, "InternalError", "streaming not supported")
@@ -598,8 +646,14 @@ func serveWatch[Item any, PI watchItem[Item]](w http.ResponseWriter, r *http.Req
 			k := key(o)
 			currentKeys[k] = true
 			prev, existed := seen[k]
-			if existed && prev.rv == o.GetResourceVersion() {
-				continue
+			if existed {
+				if same != nil {
+					if same(prev.obj, o) {
+						continue
+					}
+				} else if prev.rv == o.GetResourceVersion() {
+					continue
+				}
 			}
 			evType := "MODIFIED"
 			if !existed {
@@ -1015,6 +1069,8 @@ func (s *Server) handleNamespaced(w http.ResponseWriter, r *http.Request) {
 		s.handlePods(w, r, ns, name)
 	case "services":
 		s.handleServices(w, r, ns, name)
+	case "endpoints":
+		s.handleEndpoints(w, r, ns, name)
 	case "persistentvolumeclaims":
 		s.handlePVCs(w, r, ns, name)
 	case "configmaps":
@@ -3534,6 +3590,8 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, resou
 			func(items []corev1.Service) *corev1.ServiceList {
 				return &corev1.ServiceList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ServiceList"}, Items: items}
 			})
+	case "endpoints":
+		s.handleEndpoints(w, r, "", "")
 	case "persistentvolumeclaims":
 		respondList(w, r, s, s.config.Store.AllPVCs, pvcsToTable,
 			func(items []corev1.PersistentVolumeClaim) *corev1.PersistentVolumeClaimList {

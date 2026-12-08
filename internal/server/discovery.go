@@ -50,6 +50,7 @@ func (s *Server) handleAPIV1(w http.ResponseWriter, r *http.Request) {
 			{Name: "nodes", SingularName: "node", Namespaced: false, Kind: "Node", Verbs: []string{"get", "list", "watch", "patch", "update"}, ShortNames: []string{"no"}},
 			{Name: "pods", SingularName: "pod", Namespaced: true, Kind: "Pod", Verbs: verbList(), ShortNames: []string{"po"}, Categories: []string{"all"}},
 			{Name: "services", SingularName: "service", Namespaced: true, Kind: "Service", Verbs: verbList(), ShortNames: []string{"svc"}, Categories: []string{"all"}},
+			{Name: "endpoints", SingularName: "endpoints", Namespaced: true, Kind: "Endpoints", Verbs: []string{"get", "list", "watch"}, ShortNames: []string{"ep"}},
 			{Name: "namespaces", SingularName: "namespace", Namespaced: false, Kind: "Namespace", Verbs: verbList(), ShortNames: []string{"ns"}},
 			{Name: "persistentvolumeclaims", SingularName: "persistentvolumeclaim", Namespaced: true, Kind: "PersistentVolumeClaim", Verbs: verbList(), ShortNames: []string{"pvc"}},
 			{Name: "configmaps", SingularName: "configmap", Namespaced: true, Kind: "ConfigMap", Verbs: verbList(), ShortNames: []string{"cm"}},
@@ -106,6 +107,16 @@ func (s *Server) handleAPIsRoot(w http.ResponseWriter, r *http.Request) {
 				},
 				PreferredVersion: metav1.GroupVersionForDiscovery{
 					GroupVersion: "networking.k8s.io/v1",
+					Version:      "v1",
+				},
+			},
+			{
+				Name: "discovery.k8s.io",
+				Versions: []metav1.GroupVersionForDiscovery{
+					{GroupVersion: "discovery.k8s.io/v1", Version: "v1"},
+				},
+				PreferredVersion: metav1.GroupVersionForDiscovery{
+					GroupVersion: "discovery.k8s.io/v1",
 					Version:      "v1",
 				},
 			},
@@ -298,6 +309,40 @@ func (s *Server) handleNetworkingV1(w http.ResponseWriter, r *http.Request) {
 		GroupVersion: "networking.k8s.io/v1",
 		APIResources: []metav1.APIResource{
 			{Name: "ingresses", SingularName: "ingress", Namespaced: true, Kind: "Ingress", Verbs: verbList(), ShortNames: []string{"ing"}},
+		},
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(data)
+}
+
+func (s *Server) handleDiscoveryRoot(w http.ResponseWriter, r *http.Request) {
+	data, _ := json.Marshal(metav1.APIGroup{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "v1",
+			Kind:       "APIGroup",
+		},
+		Name: "discovery.k8s.io",
+		Versions: []metav1.GroupVersionForDiscovery{
+			{GroupVersion: "discovery.k8s.io/v1", Version: "v1"},
+		},
+		PreferredVersion: metav1.GroupVersionForDiscovery{
+			GroupVersion: "discovery.k8s.io/v1",
+			Version:      "v1",
+		},
+	})
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(data)
+}
+
+func (s *Server) handleDiscoveryV1(w http.ResponseWriter, r *http.Request) {
+	data, _ := json.Marshal(metav1.APIResourceList{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "v1",
+			Kind:       "APIResourceList",
+		},
+		GroupVersion: "discovery.k8s.io/v1",
+		APIResources: []metav1.APIResource{
+			{Name: "endpointslices", SingularName: "endpointslice", Namespaced: true, Kind: "EndpointSlice", Verbs: []string{"get", "list", "watch"}},
 		},
 	})
 	w.Header().Set("Content-Type", "application/json")
@@ -807,6 +852,7 @@ func DiscoveryResources() []schema.GroupVersionResource {
 	return []schema.GroupVersionResource{
 		{Group: "", Version: "v1", Resource: "pods"},
 		{Group: "", Version: "v1", Resource: "services"},
+		{Group: "", Version: "v1", Resource: "endpoints"},
 		{Group: "", Version: "v1", Resource: "namespaces"},
 		{Group: "", Version: "v1", Resource: "persistentvolumeclaims"},
 		{Group: "", Version: "v1", Resource: "configmaps"},
@@ -816,6 +862,7 @@ func DiscoveryResources() []schema.GroupVersionResource {
 		{Group: "batch", Version: "v1", Resource: "jobs"},
 		{Group: "batch", Version: "v1", Resource: "cronjobs"},
 		{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"},
+		{Group: "discovery.k8s.io", Version: "v1", Resource: "endpointslices"},
 		{Group: "traefik.io", Version: "v1alpha1", Resource: "middlewares"},
 		{Group: "traefik.io", Version: "v1alpha1", Resource: "tlsoptions"},
 		{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutetcps"},

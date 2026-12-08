@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
@@ -58,6 +59,51 @@ type Port struct {
 type Backend struct {
 	IP   string
 	Port int32
+}
+
+// ServicePort is one Service port the data plane uses. TargetPort is the
+// Service's targetPort value as written; EndpointPort carries the value
+// resolved for one pod.
+type ServicePort struct {
+	Name       string
+	Port       int32
+	Protocol   string
+	TargetPort intstr.IntOrString
+}
+
+// EndpointPort is the target port one pod resolves for a ServicePort.
+// Resolved is false when a named target port does not exist in the pod; the
+// pod is then left out for that port.
+type EndpointPort struct {
+	Name     string
+	Port     int32
+	Protocol string
+	Resolved bool
+}
+
+// EndpointPod is one pod selected by a Service. IP is the address the data
+// plane uses for it: the pod IP, or the host endpoint address for a
+// hostNetwork pod. Ports has one entry per ServicePort, in the same order.
+type EndpointPod struct {
+	Pod         *corev1.Pod
+	IP          string
+	Ready       bool
+	Terminating bool
+	Ports       []EndpointPort
+}
+
+// Endpoints is the derived endpoint state of one Service. It contains the
+// same address and target-port decisions Build uses for the DNAT plan, so the
+// two views cannot disagree. Every pod matching the selector is included,
+// ready or not, as long as it has an address and at least one resolved port.
+type Endpoints struct {
+	Namespace         string
+	Name              string
+	UID               string
+	Labels            map[string]string
+	CreationTimestamp metav1.Time
+	Ports             []ServicePort
+	Pods              []EndpointPod
 }
 
 // Build computes the Plan from Services, Pods, the subnet of every namespace
@@ -101,6 +147,158 @@ func Build(services []*corev1.Service, pods []*corev1.Pod, subnets map[string]st
 		})
 	}
 	return plan
+}
+
+// BuildEndpoints derives the endpoint state of every Service that has a
+// non-empty selector and is not ExternalName. A Service without a selector
+// has no derived endpoints: q8s does not support hand-written Endpoints
+// objects. Headless Services with a selector are included; Build ignores them
+// for DNAT because they have no ClusterIP.
+func BuildEndpoints(services []*corev1.Service, pods []*corev1.Pod, subnets map[string]string, hostEndpointIP string) []Endpoints {
+	podsByNamespace := make(map[string][]*corev1.Pod)
+	for _, pod := range pods {
+		if pod == nil {
+			continue
+		}
+		podsByNamespace[pod.Namespace] = append(podsByNamespace[pod.Namespace], pod)
+	}
+	result := make([]Endpoints, 0, len(services))
+	for _, svc := range services {
+		if svc == nil || svc.Spec.Type == corev1.ServiceTypeExternalName || len(svc.Spec.Selector) == 0 {
+			continue
+		}
+		result = append(result, buildEndpoints(svc, podsByNamespace[svc.Namespace], subnets[svc.Namespace], hostEndpointIP))
+	}
+	sort.SliceStable(result, func(i, j int) bool {
+		if result[i].Namespace != result[j].Namespace {
+			return result[i].Namespace < result[j].Namespace
+		}
+		if result[i].Name != result[j].Name {
+			return result[i].Name < result[j].Name
+		}
+		return result[i].UID < result[j].UID
+	})
+	return result
+}
+
+func buildEndpoints(svc *corev1.Service, pods []*corev1.Pod, subnet, hostEndpointIP string) Endpoints {
+	out := Endpoints{
+		Namespace:         svc.Namespace,
+		Name:              svc.Name,
+		UID:               string(svc.UID),
+		Labels:            copyLabels(svc.Labels),
+		CreationTimestamp: svc.CreationTimestamp,
+		Ports:             dataPlanePorts(svc),
+	}
+	for _, pod := range pods {
+		if pod == nil || !matchesSelector(pod.Labels, svc.Spec.Selector) {
+			continue
+		}
+		ip := endpointAddress(pod, subnet, hostEndpointIP)
+		if ip == "" {
+			continue
+		}
+		terminating := pod.DeletionTimestamp != nil
+		// A terminating pod is never ready: its address stays visible but
+		// must not receive new traffic.
+		ready := podReady(pod) && !terminating
+		ports := make([]EndpointPort, len(out.Ports))
+		resolved := 0
+		for i, sp := range out.Ports {
+			ports[i] = EndpointPort{Name: sp.Name, Protocol: sp.Protocol}
+			target, ok := resolveTargetPort(pod, sp.TargetPort, sp.Port)
+			if !ok {
+				continue
+			}
+			ports[i].Port = target
+			ports[i].Resolved = true
+			resolved++
+		}
+		// A pod that resolves none of the Service's ports cannot serve it.
+		// A Service with no ports still gets its matching pods.
+		if len(out.Ports) > 0 && resolved == 0 {
+			continue
+		}
+		out.Pods = append(out.Pods, EndpointPod{
+			Pod:         pod,
+			IP:          ip,
+			Ready:       ready,
+			Terminating: terminating,
+			Ports:       ports,
+		})
+	}
+	sortEndpointPods(out.Pods)
+	return out
+}
+
+// dataPlanePorts returns the Service ports Build uses, in spec order, with
+// the protocol normalized and invalid or duplicate (port, protocol) entries
+// removed. A duplicate is kept once, as the data plane and Endpoints do.
+func dataPlanePorts(svc *corev1.Service) []ServicePort {
+	var out []ServicePort
+	seen := make(map[string]bool)
+	for _, sp := range svc.Spec.Ports {
+		protocol := strings.ToLower(string(sp.Protocol))
+		if protocol == "" {
+			protocol = "tcp"
+		}
+		if protocol != "tcp" && protocol != "udp" {
+			continue
+		}
+		if sp.Port < 1 || sp.Port > 65535 {
+			continue
+		}
+		key := protocol + "/" + strconv.Itoa(int(sp.Port))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, ServicePort{
+			Name:       sp.Name,
+			Port:       sp.Port,
+			Protocol:   protocol,
+			TargetPort: sp.TargetPort,
+		})
+	}
+	return out
+}
+
+func copyLabels(labels map[string]string) map[string]string {
+	if len(labels) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(labels))
+	for key, value := range labels {
+		out[key] = value
+	}
+	return out
+}
+
+// endpointAddress is the address svcnet uses for a backend: the pod IP on the
+// namespace network, or the host endpoint address for a hostNetwork pod.
+func endpointAddress(pod *corev1.Pod, subnet, hostEndpointIP string) string {
+	if pod.Spec.HostNetwork {
+		return hostEndpointIP
+	}
+	return podIPv4(pod, subnet)
+}
+
+func sortEndpointPods(pods []EndpointPod) {
+	sort.SliceStable(pods, func(i, j int) bool {
+		a := net.ParseIP(pods[i].IP).To4()
+		b := net.ParseIP(pods[j].IP).To4()
+		if a != nil && b != nil {
+			if cmp := bytes.Compare(a, b); cmp != 0 {
+				return cmp < 0
+			}
+		} else if pods[i].IP != pods[j].IP {
+			return pods[i].IP < pods[j].IP
+		}
+		if pods[i].Pod.Name != pods[j].Pod.Name {
+			return pods[i].Pod.Name < pods[j].Pod.Name
+		}
+		return string(pods[i].Pod.UID) < string(pods[j].Pod.UID)
+	})
 }
 
 // ClusterIPv4 returns the canonical IPv4 address of a ClusterIP, or "" for an
@@ -222,57 +420,25 @@ func buildService(svc *corev1.Service, clusterIP string, pods []*corev1.Pod, sub
 		UID:       string(svc.UID),
 		ClusterIP: clusterIP,
 	}
-	seenPorts := make(map[string]bool)
-	for _, sp := range svc.Spec.Ports {
-		protocol := strings.ToLower(string(sp.Protocol))
-		if protocol == "" {
-			protocol = "tcp"
-		}
-		if protocol != "tcp" && protocol != "udp" {
-			// SCTP and unknown protocols have no data plane in this step.
-			continue
-		}
-		if sp.Port < 1 || sp.Port > 65535 {
-			continue
-		}
-		portKey := protocol + "/" + strconv.Itoa(int(sp.Port))
-		if seenPorts[portKey] {
-			// A duplicate (port, protocol) would render the same nft map key
-			// twice; keep the first entry, as an Endpoints object would.
-			continue
-		}
-		seenPorts[portKey] = true
+	endpoints := buildEndpoints(svc, pods, subnet, hostEndpointIP)
+	for i, sp := range endpoints.Ports {
 		port := Port{
 			Name:     sp.Name,
 			Port:     sp.Port,
-			Protocol: protocol,
+			Protocol: sp.Protocol,
 		}
 		seen := make(map[string]bool)
-		for _, pod := range pods {
-			if !podReady(pod) || !matchesSelector(pod.Labels, svc.Spec.Selector) {
+		for _, endpoint := range endpoints.Pods {
+			if !endpoint.Ready || !endpoint.Ports[i].Resolved {
 				continue
 			}
-			var ip string
-			if pod.Spec.HostNetwork {
-				// A hostNetwork pod has no address on a namespace network.
-				// Its endpoint is the address clients use to reach the host.
-				ip = hostEndpointIP
-			} else {
-				ip = podIPv4(pod, subnet)
-			}
-			if ip == "" {
-				continue
-			}
-			target, ok := targetPort(pod, sp)
-			if !ok {
-				continue
-			}
-			key := ip + ":" + strconv.Itoa(int(target))
+			target := endpoint.Ports[i].Port
+			key := endpoint.IP + ":" + strconv.Itoa(int(target))
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
-			port.Backends = append(port.Backends, Backend{IP: ip, Port: target})
+			port.Backends = append(port.Backends, Backend{IP: endpoint.IP, Port: target})
 		}
 		sortBackends(port.Backends)
 		if len(port.Backends) > 0 {
@@ -361,25 +527,28 @@ func podIPv4(pod *corev1.Pod, subnet string) string {
 // targetPort resolves Service.spec.ports[].targetPort for one pod. A numeric
 // port is used as is; a named port is looked up in the pod's app containers.
 // An unresolvable named port skips the pod for this Service port.
-func targetPort(pod *corev1.Pod, sp corev1.ServicePort) (int32, bool) {
-	if sp.TargetPort.Type == intstr.Int {
-		if sp.TargetPort.IntVal == 0 {
-			if sp.Port < 1 || sp.Port > 65535 {
+// resolveTargetPort resolves one targetPort for one pod. A numeric port is
+// used as is; a named port is looked up in the pod's app containers. An
+// unresolvable named port skips the pod for this Service port.
+func resolveTargetPort(pod *corev1.Pod, target intstr.IntOrString, port int32) (int32, bool) {
+	if target.Type == intstr.Int {
+		if target.IntVal == 0 {
+			if port < 1 || port > 65535 {
 				return 0, false
 			}
-			return sp.Port, true
+			return port, true
 		}
-		if sp.TargetPort.IntVal < 1 || sp.TargetPort.IntVal > 65535 {
+		if target.IntVal < 1 || target.IntVal > 65535 {
 			return 0, false
 		}
-		return sp.TargetPort.IntVal, true
+		return target.IntVal, true
 	}
-	name := sp.TargetPort.StrVal
+	name := target.StrVal
 	if name == "" {
-		if sp.Port < 1 || sp.Port > 65535 {
+		if port < 1 || port > 65535 {
 			return 0, false
 		}
-		return sp.Port, true
+		return port, true
 	}
 	for _, container := range pod.Spec.Containers {
 		for _, port := range container.Ports {

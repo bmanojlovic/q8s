@@ -628,3 +628,74 @@ func TestApplierRemovesAardvarkFileWithoutContainers(t *testing.T) {
 		t.Errorf("netavark's lock file was not used: %v", err)
 	}
 }
+
+func TestBuildServiceEndpoints(t *testing.T) {
+	svc := testService("default", "web", "uid-web", "192.0.2.10", corev1.ServiceTypeClusterIP,
+		tcpPort(80, intstr.FromString("http")))
+	selectorless := testService("default", "manual", "uid-manual", "192.0.2.11", corev1.ServiceTypeClusterIP,
+		tcpPort(80, intstr.FromInt(8080)))
+	selectorless.Spec.Selector = nil
+	external := testService("default", "external", "uid-external", "", corev1.ServiceTypeExternalName,
+		tcpPort(80, intstr.FromInt(8080)))
+	external.Spec.Selector = map[string]string{"app": "web"}
+
+	ready := testPod("default", "ready", "10.89.0.20", map[string]string{"app": "web"},
+		corev1.ContainerPort{Name: "http", ContainerPort: 8080})
+	notReady := testPod("default", "not-ready", "10.89.0.21", map[string]string{"app": "web"},
+		corev1.ContainerPort{Name: "http", ContainerPort: 8080})
+	notReady.Status.Conditions[0].Status = corev1.ConditionFalse
+	terminating := testPod("default", "terminating", "10.89.0.22", map[string]string{"app": "web"},
+		corev1.ContainerPort{Name: "http", ContainerPort: 8080})
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	noAddress := testPod("default", "no-address", "", map[string]string{"app": "web"},
+		corev1.ContainerPort{Name: "http", ContainerPort: 8080})
+	hostNetwork := testPod("default", "host-web", "10.89.0.9", map[string]string{"app": "web"},
+		corev1.ContainerPort{Name: "http", ContainerPort: 8080})
+	hostNetwork.Spec.HostNetwork = true
+	unresolved := testPod("default", "unresolved", "10.89.0.23", map[string]string{"app": "web"},
+		corev1.ContainerPort{Name: "other", ContainerPort: 8080})
+
+	pods := []*corev1.Pod{ready, notReady, terminating, noAddress, hostNetwork, unresolved}
+	endpoints := BuildEndpoints([]*corev1.Service{svc, selectorless, external}, pods,
+		map[string]string{"default": "10.89.0.0/24"}, "192.0.2.50")
+	if len(endpoints) != 1 {
+		t.Fatalf("endpoints = %+v, want only the Service with a selector", endpoints)
+	}
+	ep := endpoints[0]
+	if ep.Name != "web" || len(ep.Ports) != 1 || ep.Ports[0].Name != "http" {
+		t.Fatalf("endpoints = %+v", ep)
+	}
+	got := make(map[string]EndpointPod)
+	for _, pod := range ep.Pods {
+		got[pod.Pod.Name] = pod
+	}
+	if len(got) != 4 {
+		t.Fatalf("pods = %+v, want ready, not-ready, terminating and hostNetwork", got)
+	}
+	if pod := got["ready"]; !pod.Ready || pod.Terminating || pod.IP != "10.89.0.20" ||
+		!pod.Ports[0].Resolved || pod.Ports[0].Port != 8080 {
+		t.Fatalf("ready endpoint = %+v", pod)
+	}
+	if pod := got["not-ready"]; pod.Ready || pod.Terminating || pod.IP != "10.89.0.21" {
+		t.Fatalf("not-ready endpoint = %+v", pod)
+	}
+	if pod := got["terminating"]; pod.Ready || !pod.Terminating || pod.IP != "10.89.0.22" {
+		t.Fatalf("terminating endpoint = %+v", pod)
+	}
+	if pod := got["host-web"]; !pod.Ready || pod.IP != "192.0.2.50" {
+		t.Fatalf("hostNetwork endpoint = %+v, want the host endpoint address", pod)
+	}
+	if _, ok := got["no-address"]; ok {
+		t.Fatal("a pod without an address became an endpoint")
+	}
+	if _, ok := got["unresolved"]; ok {
+		t.Fatal("a pod whose named target port does not resolve became an endpoint")
+	}
+
+	plan := Build([]*corev1.Service{svc}, pods, map[string]string{"default": "10.89.0.0/24"}, "192.0.2.50")
+	backends := plan.Namespaces["default"].Services[0].Ports[0].Backends
+	if len(backends) != 2 {
+		t.Fatalf("backends = %+v, want the ready pod and the hostNetwork pod", backends)
+	}
+}

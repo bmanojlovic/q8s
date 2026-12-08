@@ -71,6 +71,7 @@ See [Host access](rbac.md#host-access).
 | `namespaces` | get, list, create, patch, delete | Creates a `q8s-{ns}.network` Podman network; delete stops `q8s-{ns}-network.service`, removes the `.network` Quadlet and runs `podman network rm q8s-{ns}`; patch updates labels and annotations |
 | `pods` | get, list, create, patch, delete | Writes a `.container` Quadlet, or `.container` units plus a `.pod` unit for a multi-container pod; allocates the fixed pod IP on the namespace network; patch rewrites and restarts; also lists derived CronJob runs |
 | `services` | get, list, create, patch, delete | Allocates an immutable ClusterIP from the Service CIDR; ClusterIP DNAT and Service DNS; headless Services keep pod aliases; ingress backend resolution; never binds a host port except `type: NodePort` |
+| `endpoints` | get, list, watch | Read-only view derived from Services and Pods, short name `ep`; no object is stored; writes answer 405 |
 | `persistentvolumeclaims` | get, list, create, update, patch, delete | Named Podman volume; storageClass selects mount mode |
 | `configmaps` | get, list, create, update, patch, delete | Files at `{configDir}/{ns}/{name}/`; `data` and `binaryData` values, 1 MiB total |
 | `secrets` | get, list, create, patch, delete | Files at `{secretDir}/{ns}/{name}/` (mode 0600); `data` and `stringData` values, 1 MiB total |
@@ -271,6 +272,72 @@ Service data plane limitations:
   `127.53.A.B` and the `q8s svc-proxy` helper carries the connection into the
   rootless network namespace. UDP Services are not proxied in this step.
 
+### Endpoints and EndpointSlices views
+
+`endpoints` in core v1 and `endpointslices` in `discovery.k8s.io/v1` are
+derived read-only views. They are computed from the current Services and Pods
+on every request; q8s stores no Endpoints or EndpointSlice object and runs no
+endpoint controller or cache. The address and target-port decisions come from
+the same code as the Service DNAT plan, so the views and the data plane cannot
+disagree.
+
+One Endpoints object and one EndpointSlice are derived for every Service whose
+`spec.selector` is non-empty and whose `type` is not `ExternalName`. A headless
+Service (`clusterIP: None`) with a selector gets them too, as in Kubernetes. A
+Service without a selector gets no derived object at all, so a GET for it
+answers 404. Hand-written Endpoints for selector-less Services are not
+supported: every write (POST, PUT, PATCH, DELETE and deletecollection) answers
+405 MethodNotAllowed with a Status message saying the resource is a read-only
+view derived from Services in q8s.
+
+The content follows the Service data plane:
+
+- A matching pod is included when it has the address the data plane uses: its
+  pod IP on the namespace network. A `hostNetwork` pod uses the node
+  `InternalIP` rootful and `hostGatewayIP` rootless. The rootless address is a
+  q8s deviation: Kubernetes reports the pod address, which is the node address
+  for a hostNetwork pod, while a rootless namespace network reaches the host
+  only through `hostGatewayIP`.
+- Readiness is the data plane rule: a Running pod with `Ready=True`. A pod
+  with `metadata.deletionTimestamp` set stays visible but is never ready; in
+  Endpoints it is in `notReadyAddresses`, and in an EndpointSlice its
+  conditions are `ready: false`, `serving: false`, `terminating: true`.
+- A named `targetPort` is resolved per pod from its container ports. A pod
+  where it does not resolve is left out for that Service port.
+- Endpoints groups addresses by their identical resolved port set, as
+  Kubernetes does, and shows ready addresses in `addresses` and the rest in
+  `notReadyAddresses`. Each address carries `targetRef` to the Pod and the
+  pod's node name. `hostname` is set only when the pod sets `spec.hostname`
+  and a `spec.subdomain` equal to the Service name.
+- One EndpointSlice is derived per Service with `addressType: IPv4`, the
+  labels `kubernetes.io/service-name` and
+  `endpointslice.kubernetes.io/managed-by=endpointslice-controller.k8s.io`,
+  and an owner reference to the Service. Its name is the Service name plus a
+  hyphen and five lowercase alphanumeric characters derived from the Service
+  UID, so it is stable for the Service's lifetime. Its `metadata.uid` is a
+  UUID v5 of the Service UID and the kind, and its creation timestamp is the
+  Service's.
+- An EndpointSlice has one port list for the whole slice. When pods resolve a
+  named target port to different numbers, the slice uses the port list of its
+  first endpoint. Endpoints in the same situation keeps the exact per-pod port
+  sets in separate subsets.
+
+Neither view has a resourceVersion of its own. Every object returned by get or
+list, and the list metadata, carries the current store resourceVersion. A
+watch therefore cannot detect changes by comparing resourceVersion: it
+compares object content while ignoring `metadata.resourceVersion`, and each
+emitted event carries the current store resourceVersion. A change to an
+unrelated object wakes the watch loop but emits nothing. `resourceVersion=0`
+replay, `sendInitialEvents` with its BOOKMARK, Table responses and watches over
+WebSocket work as they do for the other built-in kinds. `labelSelector` and the
+`metadata.name` and `metadata.namespace` field selectors are supported; for
+example `kubectl get endpointslices -l kubernetes.io/service-name=web`.
+
+Authorization uses the ordinary resources: `endpoints` in group `""` and
+`endpointslices` in group `discovery.k8s.io`. The built-in `view`, `edit` and
+`admin` ClusterRoles grant them like upstream Kubernetes; because writes are
+always refused, a write allowed by `edit` still answers 405.
+
 A ServiceAccount is only an identity: q8s stores no token Secret for it and
 runs no token controller. See
 [ServiceAccounts in pods](rbac.md#serviceaccounts-in-pods).
@@ -406,6 +473,15 @@ its Roles and RoleBindings. See [RBAC and user identities](rbac.md).
 | Resource | kubectl verbs | Notes |
 |---|---|---|
 | `ingresses` | get, list, create, patch, delete | Traefik dynamic config per ingress; backends resolved from the Service selector (one server per matching pod's hostPort, like Endpoints) |
+
+## discovery.k8s.io/v1
+
+| Resource | kubectl verbs | Notes |
+|---|---|---|
+| `endpointslices` | get, list, watch | Read-only view derived from Services and Pods; no object is stored; writes answer 405 |
+
+See [Endpoints and EndpointSlices views](#endpoints-and-endpointslices-views)
+for the derivation rules and resourceVersion semantics.
 
 ## traefik.io/v1alpha1
 

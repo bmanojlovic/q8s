@@ -57,11 +57,12 @@ func clusterAdminClusterRole() *rbacv1.ClusterRole {
 
 func editClusterRole() *rbacv1.ClusterRole {
 	role := newBuiltinClusterRole("edit", []rbacv1.PolicyRule{
-		{APIGroups: []string{""}, Resources: []string{"configmaps", "persistentvolumeclaims", "pods", "secrets", "serviceaccounts", "services"}, Verbs: writeVerbs},
+		{APIGroups: []string{""}, Resources: []string{"configmaps", "endpoints", "persistentvolumeclaims", "pods", "secrets", "serviceaccounts", "services"}, Verbs: writeVerbs},
 		{APIGroups: []string{"apps"}, Resources: []string{"daemonsets", "deployments", "replicasets", "statefulsets"}, Verbs: writeVerbs},
 		{APIGroups: []string{"apps"}, Resources: []string{"deployments/scale", "replicasets/scale", "statefulsets/scale"}, Verbs: writeVerbs},
 		{APIGroups: []string{"batch"}, Resources: []string{"cronjobs", "jobs"}, Verbs: writeVerbs},
 		{APIGroups: []string{"networking.k8s.io"}, Resources: []string{"ingresses"}, Verbs: writeVerbs},
+		{APIGroups: []string{"discovery.k8s.io"}, Resources: []string{"endpointslices"}, Verbs: []string{"get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"}},
 		{APIGroups: []string{"traefik.io"}, Resources: []string{"ingressroutetcps", "middlewares", "tlsoptions"}, Verbs: writeVerbs},
 		{APIGroups: []string{""}, Resources: []string{"pods/attach", "pods/exec", "pods/portforward"}, Verbs: []string{"create"}},
 		{APIGroups: []string{""}, Resources: []string{"pods/log"}, Verbs: []string{"get"}},
@@ -87,12 +88,13 @@ func adminClusterRole() *rbacv1.ClusterRole {
 
 func viewClusterRole() *rbacv1.ClusterRole {
 	role := newBuiltinClusterRole("view", []rbacv1.PolicyRule{
-		{APIGroups: []string{""}, Resources: []string{"configmaps", "events", "namespaces", "nodes", "persistentvolumeclaims", "pods", "serviceaccounts", "services"}, Verbs: readVerbs},
+		{APIGroups: []string{""}, Resources: []string{"configmaps", "endpoints", "events", "namespaces", "nodes", "persistentvolumeclaims", "pods", "serviceaccounts", "services"}, Verbs: readVerbs},
 		{APIGroups: []string{""}, Resources: []string{"pods/log", "pods/status"}, Verbs: readVerbs},
 		{APIGroups: []string{"apps"}, Resources: []string{"daemonsets", "deployments", "replicasets", "statefulsets"}, Verbs: readVerbs},
 		{APIGroups: []string{"apps"}, Resources: []string{"deployments/scale", "replicasets/scale", "statefulsets/scale"}, Verbs: readVerbs},
 		{APIGroups: []string{"batch"}, Resources: []string{"cronjobs", "jobs"}, Verbs: readVerbs},
 		{APIGroups: []string{"networking.k8s.io"}, Resources: []string{"ingresses"}, Verbs: readVerbs},
+		{APIGroups: []string{"discovery.k8s.io"}, Resources: []string{"endpointslices"}, Verbs: readVerbs},
 		{APIGroups: []string{"traefik.io"}, Resources: []string{"ingressroutetcps", "middlewares", "tlsoptions"}, Verbs: readVerbs},
 		{APIGroups: []string{"storage.k8s.io"}, Resources: []string{"storageclasses"}, Verbs: readVerbs},
 		{APIGroups: []string{"coordination.k8s.io"}, Resources: []string{"leases"}, Verbs: readVerbs},

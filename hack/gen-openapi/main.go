@@ -63,6 +63,7 @@ type gvk struct {
 var servedGVKs = []gvk{
 	{Group: "", Version: "v1", Kind: "Pod"},
 	{Group: "", Version: "v1", Kind: "Service"},
+	{Group: "", Version: "v1", Kind: "Endpoints"},
 	{Group: "", Version: "v1", Kind: "Namespace"},
 	{Group: "", Version: "v1", Kind: "PersistentVolumeClaim"},
 	{Group: "", Version: "v1", Kind: "ConfigMap"},
@@ -77,6 +78,7 @@ var servedGVKs = []gvk{
 	{Group: "batch", Version: "v1", Kind: "Job"},
 	{Group: "batch", Version: "v1", Kind: "CronJob"},
 	{Group: "networking.k8s.io", Version: "v1", Kind: "Ingress"},
+	{Group: "discovery.k8s.io", Version: "v1", Kind: "EndpointSlice"},
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "Role"},
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "RoleBinding"},
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole"},
