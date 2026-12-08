@@ -29,6 +29,8 @@ type ContainerInfo struct {
 	StartedAt int64             `json:"StartedAt"`
 	ExitedAt  int64             `json:"ExitedAt"`
 	Labels    map[string]string `json:"Labels"`
+	// Pod is the ID of the Podman pod the container belongs to, "" if none.
+	Pod string `json:"Pod"`
 }
 
 func (c ContainerInfo) Name() string {

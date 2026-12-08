@@ -1040,8 +1040,14 @@ func restoreConfigMapFiles(configDir string, st *store.Store) {
 // is owned by the Pod API). Deployment-derived pods are also pruned once
 // their container disappears (scale down, rollout restart, deployment
 // delete), since nothing else notices that on their behalf.
+//
+// A container whose quadlet unit file is gone (PODMAN_SYSTEMD_UNIT labels a
+// unit systemd reports as not-found and inactive or failed) is an orphan. It
+// is never imported and never restores a Deployment; it is removed in the
+// background instead, so a leftover from a delete whose `podman rm` was
+// killed cannot resurrect a deleted Deployment on every later pass.
 func reconcilePodmanPods(st *store.Store, mgr unitManager) map[string][]podman.ContainerInfo {
-	containers, err := podman.ListOwnedWithEphemeral()
+	containers, err := listOwnedContainers()
 	if err != nil {
 		fmt.Printf("reconcile pods: %v\n", err)
 		return nil
@@ -1069,6 +1075,10 @@ func reconcilePodmanPods(st *store.Store, mgr unitManager) map[string][]podman.C
 		// container is a debugging dead end.
 		if !isValidObjectName(name) || !isValidObjectName(ns) {
 			fmt.Printf("reconcile pods: skipping container with unsafe label name %q ns %q\n", name, ns)
+			continue
+		}
+		if orphan, isPod, target := isOrphanContainer(c, mgr); orphan {
+			removeOrphanAsync(isPod, target)
 			continue
 		}
 		byPod[ns+"/"+name] = append(byPod[ns+"/"+name], c)
@@ -1198,7 +1208,7 @@ func updatePodNetworkIPs(st *store.Store, byPod map[string][]podman.ContainerInf
 			ids = append(ids, info.ID)
 		}
 	}
-	ips, err := podman.ContainerNetworkIPs(ids)
+	ips, err := containerNetworkIPs(ids)
 	if err != nil {
 		fmt.Printf("pod IPs: %v\n", err)
 		return
