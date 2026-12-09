@@ -221,7 +221,10 @@ func TestIssueServiceAccountCredentialThroughStore(t *testing.T) {
 	if cert.NotBefore.After(before) || cert.NotBefore.Before(before.Add(-2*time.Minute)) {
 		t.Errorf("NotBefore = %v, want about one minute before %v", cert.NotBefore, before)
 	}
-	wantExpiry := before.Add(time.Hour)
+	wantExpiry := before.Add(workloadCredentialTTL)
+	if caNotAfter := ca.cert.NotAfter; caNotAfter.Before(wantExpiry) {
+		wantExpiry = caNotAfter
+	}
 	if diff := cert.NotAfter.Sub(wantExpiry); diff < -2*time.Second || diff > 2*time.Second {
 		t.Errorf("NotAfter = %v, want about %v", cert.NotAfter, wantExpiry)
 	}

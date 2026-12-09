@@ -490,7 +490,12 @@ not blocked when the named ServiceAccount is missing; the pod starts and its
 credential requests are refused until the ServiceAccount exists. Create the
 ServiceAccount first.
 
-The certificate is valid for one hour and identifies the pod as
+The certificate is valid for a year (never past the CA's expiry) and is bound
+to its pod: every request checks that the pod with that UID still exists,
+still uses that ServiceAccount, and that the ServiceAccount exists, so
+deleting any of them revokes the certificate at once. The long validity is
+deliberate: some clients (fabric8/Java) run the exec plugin once and never
+refresh a client certificate. The certificate identifies the pod as
 `system:serviceaccount:<namespace>:<name>` with the groups
 `system:serviceaccounts` and `system:serviceaccounts:<namespace>`
 (`system:authenticated` is added by the certificate handling like for any

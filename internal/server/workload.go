@@ -17,6 +17,8 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"crypto/x509"
+	"encoding/pem"
 	"q8s/internal/podman"
 	"q8s/internal/quadlet"
 	"q8s/internal/store"
@@ -452,7 +454,8 @@ func issueServiceAccountCredentialForWorkload(caCertPEM, caKeyPEM []byte, target
 	return issueServiceAccountCredentialWithURIs(caCertPEM, caKeyPEM, target.Ref.Namespace, target.ServiceAccount, []*url.URL{u}, now...)
 }
 
-// issueServiceAccountCredentialWithURIs signs a one-hour client certificate
+// issueServiceAccountCredentialWithURIs signs a long-lived (workloadCredentialTTL,
+// capped at the CA expiry) client certificate
 // for system:serviceaccount:{namespace}:{name} and wraps it in an
 // ExecCredential. URIs are copied into the certificate's URI SANs.
 func issueServiceAccountCredentialWithURIs(caCertPEM, caKeyPEM []byte, namespace, name string, uris []*url.URL, now ...time.Time) ([]byte, error) {
@@ -466,6 +469,9 @@ func issueServiceAccountCredentialWithURIs(caCertPEM, caKeyPEM []byte, namespace
 	at = at.Truncate(time.Second)
 	notBefore := at.Add(-time.Minute)
 	notAfter := at.Add(workloadCredentialTTL)
+	if caNotAfter, ok := pemCertNotAfter(caCertPEM); ok && caNotAfter.Before(notAfter) {
+		notAfter = caNotAfter
+	}
 	issued, err := install.IssueClientCertificateWithURIsAt(
 		caCertPEM,
 		caKeyPEM,
@@ -623,5 +629,24 @@ func workloadSocketLabel() (string, error) {
 }
 
 // workloadCredentialTTL is how long an issued ServiceAccount certificate is
-// valid; the exec credential plugin is asked again after it expires.
-const workloadCredentialTTL = time.Hour
+// valid, capped at the CA's own expiry. It is long on purpose: the
+// certificate is bound to its pod (URI SAN with the pod UID) and every
+// request checks that the pod, its ServiceAccount use and the ServiceAccount
+// still exist, so deleting any of them revokes it at once. A short expiry
+// added nothing but broke clients that run the exec plugin only once and
+// never refresh a client certificate (fabric8/Java: the strimzi operator lost
+// its credentials, and with them its Lease, every hour).
+const workloadCredentialTTL = 365 * 24 * time.Hour
+
+// pemCertNotAfter returns the NotAfter of the first certificate in pemData.
+func pemCertNotAfter(pemData []byte) (time.Time, bool) {
+	block, _ := pem.Decode(pemData)
+	if block == nil {
+		return time.Time{}, false
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return cert.NotAfter, true
+}
