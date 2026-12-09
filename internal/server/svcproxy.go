@@ -647,7 +647,8 @@ func (s *Server) startSvcProxyHelper(socketPath string) (*exec.Cmd, <-chan error
 	if binary == "" {
 		return nil, nil, errors.New("q8s binary path is unknown")
 	}
-	cmd := exec.Command("podman", "unshare", "--rootless-netns", binary, "svc-proxy", "--socket", socketPath)
+	argv := svcProxyHelperArgv(binary, socketPath, os.Getuid(), os.ReadFile, exec.LookPath)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -658,6 +659,40 @@ func (s *Server) startSvcProxyHelper(socketPath string) (*exec.Cmd, <-chan error
 		done <- cmd.Wait()
 	}()
 	return cmd, done, nil
+}
+
+// svcProxyHelperArgv returns the command that runs the helper in the rootless
+// network namespace. When that namespace already exists (its pasta process is
+// alive) and podman's pause process is known, nsenter joins podman's user and
+// mount namespaces and then the network namespace, and execs the helper: no
+// process stays behind as its parent. `podman unshare --rootless-netns` does
+// the same but keeps a podman process of about 50 MB RSS alive for the whole
+// lifetime of the helper. It stays the fallback because it also creates a
+// missing rootless netns. Unlike podman unshare, nsenter takes no reference on
+// the netns, so podman tears it down once its last container stops; the
+// applier then finds the q8s table missing in the next netns and restarts the
+// helper there.
+func svcProxyHelperArgv(binary, socketPath string, uid int, readFile func(string) ([]byte, error), lookPath func(string) (string, error)) []string {
+	helper := []string{binary, "svc-proxy", "--socket", socketPath}
+	fallback := append([]string{"podman", "unshare", "--rootless-netns"}, helper...)
+	nsenter, err := lookPath("nsenter")
+	if err != nil {
+		return fallback
+	}
+	if !svcnet.RootlessNetnsExists(svcnet.RootlessNetworksRunDir(uid), readFile) {
+		return fallback
+	}
+	data, err := readFile(filepath.Join("/run/user", strconv.Itoa(uid), "libpod", "tmp", "pause.pid"))
+	if err != nil {
+		return fallback
+	}
+	pause, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pause <= 0 {
+		return fallback
+	}
+	netns := filepath.Join(svcnet.RootlessNetworksRunDir(uid), "rootless-netns", "rootless-netns")
+	return append([]string{nsenter, "--target", strconv.Itoa(pause), "--user", "--mount", "--",
+		nsenter, "--net=" + netns}, helper...)
 }
 
 // svcProxyBindFailed records the Warning event on the Service when a listener

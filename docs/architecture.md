@@ -281,9 +281,13 @@ cannot reach the rootless network namespace, so the `AddHost=` entries of a
 For every TCP port of every Service in such a namespace q8s creates a listener
 with `net.Listen("tcp4", "127.53.A.B:<port>")` in the host namespace and hands
 a duplicate of its descriptor to one helper process over the unix socket
-`<runtime dir>/q8s/svc-proxy.sock` (mode 0600, SCM_RIGHTS). The helper runs as
-`podman unshare --rootless-netns <q8s binary> svc-proxy --socket <path>`, so it
-lives in the rootless network namespace: it accepts a host connection and dials
+`<runtime dir>/q8s/svc-proxy.sock` (mode 0600, SCM_RIGHTS). The helper lives
+in the rootless network namespace. When that namespace already exists, q8s
+starts it with `nsenter` into podman's user and mount namespaces and then the
+netns, so the helper is the only process left; otherwise (or without
+`nsenter`) it runs as `podman unshare --rootless-netns <q8s binary> svc-proxy
+--socket <path>`, which creates the netns but keeps a podman parent of about
+50 MB alive. The helper accepts a host connection and dials
 `<clusterIP>:<port>` there, where the `output` chain translates it to a pod
 backend. The manager accepts exactly one connection, checks `SO_PEERCRED` for
 its own uid, diffs the desired listener set on Service and hostNetwork pod

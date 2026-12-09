@@ -54,16 +54,8 @@ func CheckAardvark(runDir string, readFile func(string) ([]byte, error), readDir
 	if readFile == nil {
 		return status
 	}
-	pastaPID, ok := readPIDFile(filepath.Join(runDir, "rootless-netns", "rootless-netns-conn.pid"), readFile)
+	pastaPID, pastaStart, ok := rootlessPasta(runDir, readFile)
 	if !ok {
-		return status
-	}
-	pastaStat, err := readProcStat(readFile, pastaPID)
-	if err != nil {
-		return status
-	}
-	pastaStart, err := procStartTime(pastaStat)
-	if err != nil {
 		return status
 	}
 	status.PastaPID = pastaPID
@@ -104,6 +96,32 @@ func CheckAardvark(runDir string, readFile func(string) ([]byte, error), readDir
 		status.Reason = fmt.Sprintf("aardvark-dns pid %d started before the current rootless netns (pasta pid %d)", aardvarkPID, pastaPID)
 	}
 	return status
+}
+
+// RootlessNetnsExists reports whether the rootless network namespace exists:
+// its pasta pid file names a live process. It reads two files and forks
+// nothing.
+func RootlessNetnsExists(runDir string, readFile func(string) ([]byte, error)) bool {
+	_, _, ok := rootlessPasta(runDir, readFile)
+	return ok
+}
+
+// rootlessPasta returns the pid and start time of the pasta process that
+// holds the current rootless network namespace.
+func rootlessPasta(runDir string, readFile func(string) ([]byte, error)) (int, uint64, bool) {
+	pid, ok := readPIDFile(filepath.Join(runDir, "rootless-netns", "rootless-netns-conn.pid"), readFile)
+	if !ok {
+		return 0, 0, false
+	}
+	stat, err := readProcStat(readFile, pid)
+	if err != nil {
+		return 0, 0, false
+	}
+	start, err := procStartTime(stat)
+	if err != nil {
+		return 0, 0, false
+	}
+	return pid, start, true
 }
 
 // aardvarkHasContainers reports whether any aardvark-dns network file still

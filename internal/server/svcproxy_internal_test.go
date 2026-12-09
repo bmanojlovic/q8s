@@ -3,6 +3,7 @@ package server
 import (
 	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
@@ -267,5 +268,48 @@ func TestSvcProxyDesiredSkipsHostPortAndHostNetworkContainerPortClaims(t *testin
 	}
 	if _, ok := desired["default/app/9090"]; !ok {
 		t.Fatalf("desired set is missing default/app/9090: %+v", desired)
+	}
+}
+
+func TestSvcProxyHelperArgv(t *testing.T) {
+	const uid = 1000
+	runDir := "/run/user/1000/containers/networks"
+	netnsUp := map[string][]byte{
+		runDir + "/rootless-netns/rootless-netns-conn.pid": []byte("200\n"),
+		"/proc/200/stat":                      []byte("200 (pasta) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 500 0 0\n"),
+		"/run/user/1000/libpod/tmp/pause.pid": []byte("77\n"),
+	}
+	reader := func(files map[string][]byte) func(string) ([]byte, error) {
+		return func(path string) ([]byte, error) {
+			if data, ok := files[path]; ok {
+				return data, nil
+			}
+			return nil, os.ErrNotExist
+		}
+	}
+	found := func(string) (string, error) { return "/usr/bin/nsenter", nil }
+	missing := func(string) (string, error) { return "", exec.ErrNotFound }
+	fallback := "podman unshare --rootless-netns /bin/q8s svc-proxy --socket /s"
+
+	got := strings.Join(svcProxyHelperArgv("/bin/q8s", "/s", uid, reader(netnsUp), found), " ")
+	want := "/usr/bin/nsenter --target 77 --user --mount -- /usr/bin/nsenter --net=" +
+		runDir + "/rootless-netns/rootless-netns /bin/q8s svc-proxy --socket /s"
+	if got != want {
+		t.Fatalf("netns up:\n got %s\nwant %s", got, want)
+	}
+	if got := strings.Join(svcProxyHelperArgv("/bin/q8s", "/s", uid, reader(netnsUp), missing), " "); got != fallback {
+		t.Fatalf("no nsenter: got %s", got)
+	}
+	noPasta := map[string][]byte{"/run/user/1000/libpod/tmp/pause.pid": []byte("77\n")}
+	if got := strings.Join(svcProxyHelperArgv("/bin/q8s", "/s", uid, reader(noPasta), found), " "); got != fallback {
+		t.Fatalf("no netns: got %s", got)
+	}
+	noPause := map[string][]byte{}
+	for k, v := range netnsUp {
+		noPause[k] = v
+	}
+	delete(noPause, "/run/user/1000/libpod/tmp/pause.pid")
+	if got := strings.Join(svcProxyHelperArgv("/bin/q8s", "/s", uid, reader(noPause), found), " "); got != fallback {
+		t.Fatalf("no pause pid: got %s", got)
 	}
 }
