@@ -158,7 +158,7 @@ or a full disk therefore never leaves a truncated file. ConfigMap and Secret
 volumes are directory mounts, so a running container sees the replaced files.
 The stale file cleanup ignores leftover dot-prefixed temporary files.
 
-On startup q8s also re-renders the quadlet file of every stored Pod and Deployment instance. A file whose rendering is unchanged is left alone. A file that changed (typically after a q8s upgrade that renders units differently) is rewritten, and if its service is running it is restarted so the upgrade reaches it; a stopped or finished unit only gets the new file. To apply a change to a running pod without restarting q8s, use `kubectl rollout restart deployment/<name>`.
+On startup q8s also re-renders the quadlet file of every stored Pod and Deployment instance. A file whose rendering is unchanged is left alone. A file that changed (typically after a q8s upgrade that renders units differently) is rewritten, and if its service is running it is restarted so the upgrade reaches it; a stopped or finished unit only gets the new file. A file that differs only in the pod's own user `Label=`/`Annotation=` lines is rewritten without a restart: the running container keeps the labels it started with, as in Kubernetes. To apply a change to a running pod without restarting q8s, use `kubectl rollout restart deployment/<name>`.
 
 A Deployment pod template change (PUT, PATCH, server-side apply or the
 `restartedAt` annotation of `kubectl rollout restart`) replaces each instance

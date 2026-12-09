@@ -37,10 +37,14 @@ const (
 
 // withTemplateHash appends the template-hash label to the main section of a
 // rendered unit. The hash is computed over the content before the label is
-// added, so rendering the same input twice always produces the same hash.
+// added and without the pod's own user labels and annotations, so rendering
+// the same input twice always produces the same hash, and a metadata-only pod
+// label or annotation change leaves every non-user line (this label included)
+// untouched. A template change still changes the hash, because it changes a
+// rendered line that is not user metadata.
 // Only .container and .pod content is passed here: a .timer has no Label key.
 func withTemplateHash(content []byte) []byte {
-	sum := sha256.Sum256(content)
+	sum := sha256.Sum256(StripUserMetadata(content))
 	label := fmt.Sprintf("Label=%s=%x\n", TemplateHashLabel, sum[:6])
 	s := string(content)
 	if strings.HasPrefix(s, "[Pod]\n") {

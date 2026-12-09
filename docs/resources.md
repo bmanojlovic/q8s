@@ -69,7 +69,7 @@ See [Host access](rbac.md#host-access).
 |---|---|---|
 | `nodes` | get, list, watch, patch, update | Synthetic single node with real machine stats and the pod network CIDR |
 | `namespaces` | get, list, create, patch, delete | Creates a `q8s-{ns}.network` Podman network; delete stops `q8s-{ns}-network.service`, removes the `.network` Quadlet and runs `podman network rm q8s-{ns}`; patch updates labels and annotations |
-| `pods` | get, list, create, patch, delete | Writes a `.container` Quadlet, or `.container` units plus a `.pod` unit for a multi-container pod; allocates the fixed pod IP on the namespace network; patch rewrites and restarts; also lists derived CronJob runs |
+| `pods` | get, list, create, patch, delete | Writes a `.container` Quadlet, or `.container` units plus a `.pod` unit for a multi-container pod; allocates the fixed pod IP on the namespace network; patch rewrites and restarts for a spec change, while a plain label or annotation change on the pod is metadata-only (see below); also lists derived CronJob runs |
 | `services` | get, list, create, patch, delete | Allocates an immutable ClusterIP from the Service CIDR; ClusterIP DNAT and Service DNS; headless Services keep pod aliases; ingress backend resolution; never binds a host port except `type: NodePort` |
 | `endpoints` | get, list, watch | Read-only view derived from Services and Pods, short name `ep`; no object is stored; writes answer 405 |
 | `persistentvolumeclaims` | get, list, create, update, patch, delete | Named Podman volume; storageClass selects mount mode |
@@ -77,6 +77,22 @@ See [Host access](rbac.md#host-access).
 | `secrets` | get, list, create, patch, delete | Files at `{secretDir}/{ns}/{name}/` (mode 0600); `data` and `stringData` values, 1 MiB total |
 | `serviceaccounts` | get, list, create, update, patch, delete | Identity for pod credentials; no token Secrets |
 | `events` | get, list, watch | In-memory, last 500, server-generated |
+
+A `kubectl label pod` or `kubectl annotate pod` change (a PATCH of
+`metadata.labels` or `metadata.annotations`) rewrites the pod's Quadlet files
+and runs `systemctl daemon-reload`, but does not restart the unit. Podman
+cannot change labels on a running container, and Kubernetes never restarts a
+pod for a metadata change. The API and `store.json` are the source of truth,
+so Service selection, Endpoints and Ingress backends see the new labels
+immediately; `podman inspect` and `podman ps --filter label=...` keep showing
+the labels the container was started with until it restarts for another
+reason. A change to a Deployment pod-template label or annotation is a
+rollout and still replaces the instance pods, as in Kubernetes. A label change
+that alters which Services select the pod also changes the rendered
+`NetworkAlias=` lines, which only take effect on the next start, so that
+change does restart the unit. The same holds for a `q8s.io/*` annotation that
+changes the rendered container, such as `q8s.io/ulimits` or
+`q8s.io/userns-size`: it is not user metadata.
 
 ### Nodes
 

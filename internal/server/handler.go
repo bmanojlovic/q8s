@@ -705,8 +705,16 @@ func (s *Server) deployFiles(dir string, files map[string][]byte, units []string
 // it restarts only the services whose unit content actually changed; force
 // restarts them even when only a socket unit changed, because the service
 // must pick up the new listening fds.
+//
+// A file whose only difference from the one on disk is the pod's own user
+// Label=/Annotation= lines is rewritten (and the daemon is reloaded) but does
+// not restart its unit: podman cannot change labels on a running container,
+// and in Kubernetes a label or annotation change on a pod never restarts it.
+// The container keeps the labels it started with until it restarts for
+// another reason. A Deployment pod-template change is not metadata-only: it
+// goes through deployDeploymentInstance, which replaces the whole instance.
 func (s *Server) deployPodFiles(dir, ns, podName string, files map[string][]byte, units []string, restart, force bool) {
-	changed, err := writeQuadletFilesTracked(dir, files)
+	changed, metadataOnly, err := writeQuadletFilesTrackedSplit(dir, files)
 	if err != nil {
 		fmt.Printf("%v\n", err)
 		return
@@ -715,7 +723,16 @@ func (s *Server) deployPodFiles(dir, ns, podName string, files map[string][]byte
 	if restart && len(changed) == 0 && !removed && !force {
 		return
 	}
-	s.reloadAndRun(units, restart, removed, force, changed)
+	restartChanged := changed
+	if restart && len(metadataOnly) > 0 {
+		restartChanged = make(map[string]bool, len(changed))
+		for name := range changed {
+			if !metadataOnly[name] {
+				restartChanged[name] = true
+			}
+		}
+	}
+	s.reloadAndRun(units, restart, removed, force, restartChanged)
 }
 
 // reloadAndRun daemon-reloads and then starts (or restarts) units. skipReload
@@ -739,11 +756,11 @@ var removeUnitContainer = func(name string) error {
 
 func (s *Server) reloadAndRun(units []string, restart, skipReload, force bool, changed map[string]bool) {
 	mgr := s.config.Manager
-	if mgr == nil && s.startUnitHook == nil && s.restartUnitHook == nil {
+	if mgr == nil && s.startUnitHook == nil && s.restartUnitHook == nil && s.daemonReloadHook == nil {
 		return
 	}
-	if !skipReload && mgr != nil {
-		if err := mgr.DaemonReload(); err != nil {
+	if !skipReload {
+		if err := s.daemonReload(); err != nil {
 			fmt.Printf("daemon-reload: %v\n", err)
 			return
 		}
@@ -799,22 +816,38 @@ func (s *Server) reloadAndRun(units []string, restart, skipReload, force bool, c
 // rewrite it. Files without a template hash (network, timer, volume) are
 // always written, as before.
 func writeQuadletFilesTracked(dir string, files map[string][]byte) (map[string]bool, error) {
+	changed, _, err := writeQuadletFilesTrackedSplit(dir, files)
+	return changed, err
+}
+
+// writeQuadletFilesTrackedSplit is writeQuadletFilesTracked and also reports,
+// for every written file, whether the previous file on disk differed only in
+// the pod's own user labels and annotations (see quadlet.UserMetadataOnly).
+// Callers that restart units use that to rewrite such a file without
+// restarting the container that is already running with its old labels.
+func writeQuadletFilesTrackedSplit(dir string, files map[string][]byte) (map[string]bool, map[string]bool, error) {
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	changed := make(map[string]bool, len(files))
+	metadataOnly := make(map[string]bool)
 	for _, name := range names {
-		if sameTemplateHash(filepath.Join(dir, name), files[name]) {
+		path := filepath.Join(dir, name)
+		existing, readErr := os.ReadFile(path)
+		if readErr == nil && sameTemplateHash(existing, files[name]) {
 			continue
 		}
+		if readErr == nil && quadlet.UserMetadataOnly(existing, files[name]) {
+			metadataOnly[name] = true
+		}
 		if err := writeQuadletFile(dir, name, files[name]); err != nil {
-			return changed, fmt.Errorf("write %s: %w", name, err)
+			return changed, metadataOnly, fmt.Errorf("write %s: %w", name, err)
 		}
 		changed[name] = true
 	}
-	return changed, nil
+	return changed, metadataOnly, nil
 }
 
 // templateHashFromContent returns the value of the template-hash label line,
@@ -831,17 +864,13 @@ func templateHashFromContent(content []byte) string {
 	return ""
 }
 
-// sameTemplateHash reports whether path already holds exactly this content.
-// The template-hash label alone is not enough: a file edited by hand keeps its
+// sameTemplateHash reports whether existing already holds exactly this
+// content. The template-hash label alone is not enough: a file edited by hand keeps its
 // old label, and comparing only the label would leave the edit in place for
 // good. Comparing the bytes repairs it, and an unchanged file is still left
 // alone. A missing or unhashed file never matches.
-func sameTemplateHash(path string, content []byte) bool {
+func sameTemplateHash(existing, content []byte) bool {
 	if templateHashFromContent(content) == "" {
-		return false
-	}
-	existing, err := os.ReadFile(path)
-	if err != nil {
 		return false
 	}
 	return bytes.Equal(existing, content)
@@ -5211,28 +5240,31 @@ func (s *Server) ReconcileQuadlets() {
 
 	missing := func(path string) bool { _, err := os.Stat(path); return err != nil }
 
-	write := func(dir, filename string, content []byte, unitName string) bool {
-		changed, err := writeQuadletFilesTracked(dir, map[string][]byte{filename: content})
+	write := func(dir, filename string, content []byte, unitName string) (changed, metadataOnly bool) {
+		changedFiles, metadataFiles, err := writeQuadletFilesTrackedSplit(dir, map[string][]byte{filename: content})
 		if err != nil {
 			fmt.Printf("reconcile: write %s: %v\n", filename, err)
-			return false
+			return false, false
 		}
-		if !changed[filename] {
-			return false
+		if !changedFiles[filename] {
+			return false, false
 		}
 		fmt.Printf("reconcile: regenerated %s\n", filename)
 		needReload = true
 		if unitName != "" {
 			startUnits = append(startUnits, unitName)
 		}
-		return true
+		return true, metadataFiles[filename]
 	}
 
 	// Existing pod units are re-rendered too, not only missing ones: a q8s
 	// upgrade can change how a unit is rendered (v0.6.1 changed probes), and
 	// the files are the source a host recovers from. A pod whose unit
 	// actually changed is restarted below if it is running, so the upgrade
-	// reaches it; a stopped or finished one only gets the new file.
+	// reaches it; a stopped or finished one only gets the new file. A unit
+	// whose only change is a user Label=/Annotation= line is the exception:
+	// its file is rewritten but the running container keeps the labels it
+	// started with, as it would in Kubernetes (see quadlet.UserMetadataOnly).
 	var restartIfActive []string
 	// startIfUnknown pairs the unit whose load state tells whether systemd
 	// ever generated a service from the pod's files (the -pod.service of a
@@ -5244,20 +5276,27 @@ func (s *Server) ReconcileQuadlets() {
 	var startIfUnknown []unknownCheck
 	writePod := func(ns, name string, files map[string][]byte, spec *corev1.PodSpec, wasMissing bool) {
 		changed := false
+		restart := false
 		for filename, content := range files {
 			unit := ""
 			if wasMissing && strings.HasSuffix(filename, ".container") {
 				unit = strings.TrimSuffix(filename, ".container") + ".service"
 			}
-			if write(quadletDir, filename, content, unit) {
-				changed = true
+			fileChanged, metadataOnly := write(quadletDir, filename, content, unit)
+			if !fileChanged {
+				continue
+			}
+			changed = true
+			if !metadataOnly {
+				restart = true
 			}
 		}
 		if s.removeStaleOwnedUnits(quadletDir, ns, name, filenameSet(files)) {
 			needReload = true
 			changed = true
+			restart = true
 		}
-		if changed && !wasMissing {
+		if changed && !wasMissing && restart {
 			units := podUnitNames(ns, name, spec)
 			restartIfActive = append(restartIfActive, units...)
 			probe := names.Host(names.KindPodService, ns, name)
@@ -5593,19 +5632,17 @@ func (s *Server) ReconcileQuadlets() {
 		}
 		s.startUnit(names.Host(names.KindCronJobTimer, cj.Namespace, cj.Name))
 	}
-	// A fake manager in a test has no loaded units, so the restart-if-active
-	// pass has nothing to observe. Only a real Manager can report unit state.
-	if mgr := s.config.Manager; mgr != nil {
-		for _, unit := range restartIfActive {
-			state, err := mgr.UnitState(unit)
-			if err != nil || state == nil || state.Active != "active" {
-				continue
-			}
-			fmt.Printf("reconcile: restarting %s (unit re-rendered)\n", unit)
-			if err := mgr.RestartUnit(unit); err != nil {
-				fmt.Printf("reconcile: restart %s: %v\n", unit, err)
-			}
+	// A unit whose file changed non-metadata is restarted when it is active,
+	// so a q8s upgrade reaches the running container. The state comes from the
+	// same injected/Manager lookup the rest of the server uses, so a test can
+	// fake an active unit without a D-Bus connection.
+	for _, unit := range restartIfActive {
+		state, err := s.unitState(unit)
+		if err != nil || state == nil || state.Active != "active" {
+			continue
 		}
+		fmt.Printf("reconcile: restarting %s (unit re-rendered)\n", unit)
+		s.restartReconciledUnit(unit)
 	}
 
 }
@@ -5935,6 +5972,20 @@ func (s *Server) daemonReload() error {
 		return mgr.DaemonReload()
 	}
 	return nil
+}
+
+// restartReconciledUnit restarts one unit that startup reconciliation found
+// active after re-rendering its file. restartUnitHook only observes; a server
+// without a Manager (tests, or no systemd) has nothing else to call.
+func (s *Server) restartReconciledUnit(unit string) {
+	if s.restartUnitHook != nil {
+		s.restartUnitHook(unit)
+	}
+	if mgr := s.config.Manager; mgr != nil {
+		if err := mgr.RestartUnit(unit); err != nil {
+			fmt.Printf("reconcile: restart %s: %v\n", unit, err)
+		}
+	}
 }
 
 func (s *Server) enableUnit(name string) error {

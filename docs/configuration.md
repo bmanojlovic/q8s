@@ -373,7 +373,9 @@ and in the sync loop.
 
 Pod labels become `Label=` lines after the labels q8s sets. A label key under
 `io.kubernetes.`, `io.podman.`, `io.containers.`, `PODMAN_` or `q8s.io/`, or
-the key `app.kubernetes.io/managed-by`, is rejected with 422.
+the key `app.kubernetes.io/managed-by`, is rejected with 422. A later label or
+annotation change on a pod rewrites its Quadlet file without restarting it; see
+[Supported Resources](resources.md#corev1).
 
 A pod with `serviceAccountName` also gets two read-only workload mounts and
 `KUBECONFIG`; see [ServiceAccounts in pods](rbac.md#serviceaccounts-in-pods).

@@ -535,3 +535,37 @@ func TestDeploymentTemplateLabelChangeRewritesDownwardFile(t *testing.T) {
 
 	assertProjectionFile(t, filepath.Join(dir, "labels"), "app=\"dep-down\"\ntier=\"edge\"")
 }
+
+// A user label change on a running pod still rewrites the mounted
+// downwardAPI labels file, and now also keeps the new label in the quadlet
+// file without restarting the unit (tic-2a91).
+func TestDownwardAPILabelPatchUpdatesUnitAndFile(t *testing.T) {
+	ts, configDir, quadletDir, _ := newProjectedFeatureServer(t)
+
+	body := downwardAPIVolumeBody("default", "downward-label", []interface{}{
+		downwardFieldItem("labels", "metadata.labels"),
+	})
+	resp := post(t, ts.URL+"/api/v1/namespaces/default/pods", body)
+	assertStatus(t, resp, http.StatusCreated)
+	resp.Body.Close()
+
+	dir := filepath.Join(configDir, "default", "_vol", "downward-label", "downward")
+	assertProjectionFile(t, filepath.Join(dir, "labels"), "app=\"demo\"\nexample.com/tier=\"backend\"")
+
+	resp = do(t, http.MethodPatch, ts.URL+"/api/v1/namespaces/default/pods/downward-label", map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"labels": map[string]interface{}{"example.com/tier": "frontend"},
+		},
+	})
+	assertStatus(t, resp, http.StatusOK)
+	resp.Body.Close()
+
+	assertProjectionFile(t, filepath.Join(dir, "labels"), "app=\"demo\"\nexample.com/tier=\"frontend\"")
+	unit, err := os.ReadFile(filepath.Join(quadletDir, "default_downward-label.container"))
+	if err != nil {
+		t.Fatalf("read unit: %v", err)
+	}
+	if !strings.Contains(string(unit), "Label=example.com/tier=frontend") {
+		t.Fatalf("label patch did not rewrite the unit:\n%s", unit)
+	}
+}
