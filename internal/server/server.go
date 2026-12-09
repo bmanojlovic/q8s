@@ -420,6 +420,8 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc(crdPath, s.handleCRDs)
 	s.mux.HandleFunc(crdPath+"/", s.handleCRDs)
 	s.mux.HandleFunc("/version", s.handleVersion)
+	s.mux.HandleFunc(oidcDiscoveryPath, s.handleNoServiceAccountIssuer)
+	s.mux.HandleFunc(oidcJWKSPath, s.handleNoServiceAccountIssuer)
 	s.mux.HandleFunc("/version/", s.handleVersion) // trailing slash for python client
 	s.mux.HandleFunc("/healthz", s.handleHealthz)
 	s.mux.HandleFunc("/openapi/v2", s.handleOpenAPIv2)

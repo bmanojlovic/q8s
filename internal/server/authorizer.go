@@ -118,6 +118,11 @@ func isDiscoveryRequest(a requestAttributes) bool {
 	switch path {
 	case "/api", "/api/v1", "/apis", "/version", "/healthz", "/openapi/v2", "/openapi/v3":
 		return true
+	case oidcDiscoveryPath, oidcJWKSPath:
+		// Kubernetes grants these to every ServiceAccount through
+		// system:service-account-issuer-discovery. q8s answers 404 to all
+		// (it has no issuer), so a 403 would only hide that.
+		return true
 	}
 	if strings.HasPrefix(a.Path, "/openapi/v3/") {
 		return true
