@@ -565,6 +565,10 @@ func serveWatch[Item any, PI watchItem[Item]](w http.ResponseWriter, r *http.Req
 		obj PI
 	}
 	seen := make(map[string]entry)
+	// Take the change channel before every list: a write that lands between
+	// the list and a later Changed() call would close a channel this loop
+	// never saw, and the event would wait for the next unrelated write.
+	changed := s.config.Store.Changed()
 	initial := listFn()
 	for _, o := range initial {
 		seen[key(o)] = entry{rv: o.GetResourceVersion(), obj: o}
@@ -637,9 +641,10 @@ func serveWatch[Item any, PI watchItem[Item]](w http.ResponseWriter, r *http.Req
 		select {
 		case <-ctx.Done():
 			return
-		case <-s.config.Store.Changed():
+		case <-changed:
 		}
 
+		changed = s.config.Store.Changed()
 		current := listFn()
 		currentKeys := make(map[string]bool, len(current))
 		for _, o := range current {
