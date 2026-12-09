@@ -1,64 +1,21 @@
 package server
 
-import "strings"
+import (
+	"strings"
 
-// selOp is a label-selector requirement operator.
-type selOp int
-
-const (
-	selEquals selOp = iota
-	selNotEquals
-	selExists
-	selNotExists
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 )
 
-type labelRequirement struct {
-	key   string
-	value string
-	op    selOp
-}
-
-// parseLabelSelector parses the common subset of k8s label selector syntax:
-// a comma-separated list of "key=value" / "key==value" (equality),
-// "key!=value" (inequality), "key" (existence), and "!key"
-// (non-existence). Set-based selectors ("key in (a,b)", "key notin (a,b)")
-// aren't supported — this covers what `kubectl get -l ...` actually sends
-// in the overwhelming majority of real usage.
-func parseLabelSelector(sel string) []labelRequirement {
-	if sel == "" {
-		return nil
+// parseLabelSelector parses a labelSelector query value with the Kubernetes
+// parser, so every form kubectl and client-go send works: equality (=, ==,
+// !=), set-based (in, notin), existence (key) and non-existence (!key). An
+// empty value selects everything. A malformed value is an error the caller
+// answers with 400, as kube-apiserver does.
+func parseLabelSelector(sel string) (k8slabels.Selector, error) {
+	if strings.TrimSpace(sel) == "" {
+		return k8slabels.Everything(), nil
 	}
-	var reqs []labelRequirement
-	for _, part := range strings.Split(sel, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if idx := strings.Index(part, "!="); idx >= 0 {
-			reqs = append(reqs, labelRequirement{
-				key: strings.TrimSpace(part[:idx]), value: strings.TrimSpace(part[idx+2:]), op: selNotEquals,
-			})
-			continue
-		}
-		if strings.HasPrefix(part, "!") {
-			reqs = append(reqs, labelRequirement{key: strings.TrimSpace(part[1:]), op: selNotExists})
-			continue
-		}
-		if idx := strings.Index(part, "=="); idx >= 0 {
-			reqs = append(reqs, labelRequirement{
-				key: strings.TrimSpace(part[:idx]), value: strings.TrimSpace(part[idx+2:]), op: selEquals,
-			})
-			continue
-		}
-		if idx := strings.Index(part, "="); idx >= 0 {
-			reqs = append(reqs, labelRequirement{
-				key: strings.TrimSpace(part[:idx]), value: strings.TrimSpace(part[idx+1:]), op: selEquals,
-			})
-			continue
-		}
-		reqs = append(reqs, labelRequirement{key: part, op: selExists})
-	}
-	return reqs
+	return k8slabels.Parse(sel)
 }
 
 // matchesEqualitySelector reports whether labels satisfies selector, the
@@ -78,27 +35,6 @@ func matchesEqualitySelector(labels, selector map[string]string) bool {
 	return true
 }
 
-func matchesSelector(labels map[string]string, reqs []labelRequirement) bool {
-	for _, req := range reqs {
-		v, ok := labels[req.key]
-		switch req.op {
-		case selEquals:
-			if !ok || v != req.value {
-				return false
-			}
-		case selNotEquals:
-			if ok && v == req.value {
-				return false
-			}
-		case selExists:
-			if !ok {
-				return false
-			}
-		case selNotExists:
-			if ok {
-				return false
-			}
-		}
-	}
-	return true
+func matchesSelector(labels map[string]string, sel k8slabels.Selector) bool {
+	return sel == nil || sel.Matches(k8slabels.Set(labels))
 }

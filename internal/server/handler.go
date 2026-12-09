@@ -432,13 +432,18 @@ func respondListCompare[Item any, PI watchItem[Item], List runtime.Object](
 	// both plain-list and watch (serveWatch calls listFn repeatedly, so the
 	// filter re-applies on every snapshot) without each of the ~17 call
 	// sites needing to know about it.
-	if reqs := parseLabelSelector(r.URL.Query().Get("labelSelector")); len(reqs) > 0 {
+	labelSel, err := parseLabelSelector(r.URL.Query().Get("labelSelector"))
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "unable to parse labelSelector: %s", err.Error())
+		return
+	}
+	if !labelSel.Empty() {
 		inner := listFn
 		listFn = func() []PI {
 			all := inner()
 			filtered := make([]PI, 0, len(all))
 			for _, item := range all {
-				if matchesSelector(item.GetLabels(), reqs) {
+				if matchesSelector(item.GetLabels(), labelSel) {
 					filtered = append(filtered, item)
 				}
 			}

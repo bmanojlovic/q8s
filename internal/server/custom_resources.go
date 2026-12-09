@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"net/http"
 	"sort"
 	"strconv"
@@ -242,8 +243,13 @@ func (s *Server) handleCustomResource(w http.ResponseWriter, r *http.Request, de
 }
 
 func (s *Server) listCustomResources(w http.ResponseWriter, r *http.Request, def *crstore.Definition, version *crstore.Version, namespace string) {
+	labelSel, err := parseLabelSelector(r.URL.Query().Get("labelSelector"))
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "unable to parse labelSelector: %s", err.Error())
+		return
+	}
 	items := s.config.CRStore.ListObjects(def.Group, def.Plural, namespace)
-	items = filterCustomObjects(items, r)
+	items = filterCustomObjects(items, r, labelSel)
 	rv := s.config.CRStore.ResourceVersionString()
 	if isTableRequest(r) {
 		encodeTable(w, customResourcesToTable(def, version, items, rv))
@@ -511,15 +517,14 @@ func normalizeCustomObject(obj *unstructured.Unstructured, group, version, kind 
 	obj.SetKind(kind)
 }
 
-func filterCustomObjects(items []*unstructured.Unstructured, r *http.Request) []*unstructured.Unstructured {
-	labelReqs := parseLabelSelector(r.URL.Query().Get("labelSelector"))
+func filterCustomObjects(items []*unstructured.Unstructured, r *http.Request, labelSel k8slabels.Selector) []*unstructured.Unstructured {
 	fieldReqs := parseFieldSelector(r.URL.Query().Get("fieldSelector"))
-	if len(labelReqs) == 0 && len(fieldReqs) == 0 {
+	if labelSel.Empty() && len(fieldReqs) == 0 {
 		return items
 	}
 	out := make([]*unstructured.Unstructured, 0, len(items))
 	for _, item := range items {
-		if len(labelReqs) > 0 && !matchesSelector(item.GetLabels(), labelReqs) {
+		if !matchesSelector(item.GetLabels(), labelSel) {
 			continue
 		}
 		if len(fieldReqs) > 0 && !matchesFields(item, fieldReqs) {
@@ -544,6 +549,11 @@ func (s *Server) serveCustomWatch(w http.ResponseWriter, r *http.Request, def *c
 			}
 			startRV = n
 		}
+	}
+	labelSel, err := parseLabelSelector(q.Get("labelSelector"))
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "unable to parse labelSelector: %s", err.Error())
+		return
 	}
 	sendInitial := q.Get("sendInitialEvents") == "true"
 	events, err := s.config.CRStore.Watch(r.Context(), def.Group, def.Plural, namespace, crstore.WatchOptions{
@@ -570,7 +580,6 @@ func (s *Server) serveCustomWatch(w http.ResponseWriter, r *http.Request, def *c
 	if flusher != nil {
 		flusher.Flush()
 	}
-	labelReqs := parseLabelSelector(q.Get("labelSelector"))
 	fieldReqs := parseFieldSelector(q.Get("fieldSelector"))
 	tableWatch := isTableRequest(r)
 	wroteColumns := false
@@ -591,7 +600,7 @@ func (s *Server) serveCustomWatch(w http.ResponseWriter, r *http.Request, def *c
 				if name != "" && ev.Object.GetName() != name {
 					continue
 				}
-				if len(labelReqs) > 0 && !matchesSelector(ev.Object.GetLabels(), labelReqs) {
+				if !matchesSelector(ev.Object.GetLabels(), labelSel) {
 					continue
 				}
 				if len(fieldReqs) > 0 && !matchesFields(ev.Object, fieldReqs) {

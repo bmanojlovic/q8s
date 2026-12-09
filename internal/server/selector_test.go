@@ -24,15 +24,33 @@ func TestParseLabelSelectorAndMatch(t *testing.T) {
 		{"multiple requirements one fails", "app=foo,tier=web", map[string]string{"app": "foo", "tier": "db"}, false},
 		{"empty selector matches everything", "", map[string]string{}, true},
 		{"whitespace around terms", " app = foo , tier = web ", map[string]string{"app": "foo", "tier": "web"}, true},
+		{"in match", "app in (foo,bar)", map[string]string{"app": "bar"}, true},
+		{"in mismatch", "app in (foo,bar)", map[string]string{"app": "baz"}, false},
+		{"in missing key", "app in (foo)", map[string]string{}, false},
+		{"notin match", "app notin (foo)", map[string]string{"app": "bar"}, true},
+		{"notin matches missing key", "app notin (foo)", map[string]string{}, true},
+		{"notin mismatch", "app notin (foo)", map[string]string{"app": "foo"}, false},
+		{"set and equality combined", "app in (foo),tier!=db,!legacy", map[string]string{"app": "foo", "tier": "web"}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			reqs := parseLabelSelector(tc.selector)
-			got := matchesSelector(tc.labels, reqs)
+			sel, err := parseLabelSelector(tc.selector)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tc.selector, err)
+			}
+			got := matchesSelector(tc.labels, sel)
 			if got != tc.want {
 				t.Errorf("selector %q against %v: got %v, want %v", tc.selector, tc.labels, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseLabelSelectorRejectsMalformed(t *testing.T) {
+	for _, sel := range []string{"app in (foo", "app=foo=bar", "a b"} {
+		if _, err := parseLabelSelector(sel); err == nil {
+			t.Errorf("selector %q parsed, want an error", sel)
+		}
 	}
 }
 
