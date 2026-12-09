@@ -148,6 +148,9 @@ type Server struct {
 	hostLoopbackWarn sync.Once
 	// svcProxy owns the rootless Service proxy listeners and helper lifecycle.
 	svcProxy svcProxyState
+	// workloadCreds reuses the certificate issued per workload object; see
+	// workloadCredCache in workload.go.
+	workloadCreds workloadCredCache
 	// leases is the in-memory coordination.k8s.io/v1 Lease store. Leases are
 	// deliberately not persisted; see leases.go.
 	leases leaseStore

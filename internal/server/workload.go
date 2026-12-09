@@ -4,7 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
@@ -13,12 +17,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
 
-	"crypto/x509"
-	"encoding/pem"
 	"q8s/internal/podman"
 	"q8s/internal/quadlet"
 	"q8s/internal/store"
@@ -62,7 +65,43 @@ func (procContainerResolver) LabelsForPID(pid int) (map[string]string, error) {
 	if !ok {
 		return nil, fmt.Errorf("process %d is not a container workload", pid)
 	}
-	return podman.InspectLabels(id)
+	return containerLabels.get(id, podman.InspectLabels)
+}
+
+// containerLabels caches `podman inspect` labels by container ID. A
+// container's labels never change and its ID is never reused, so the cache
+// cannot return labels of another container; the policy checks still run on
+// every request against the store. Without it every exec plugin run, about
+// once a second for a fabric8 operator, forked podman.
+var containerLabels containerLabelCache
+
+type containerLabelCache struct {
+	mu      sync.Mutex
+	entries map[string]map[string]string
+}
+
+const containerLabelCacheMax = 1024
+
+func (c *containerLabelCache) get(id string, inspect func(string) (map[string]string, error)) (map[string]string, error) {
+	c.mu.Lock()
+	if labels, ok := c.entries[id]; ok {
+		c.mu.Unlock()
+		return labels, nil
+	}
+	c.mu.Unlock()
+	labels, err := inspect(id)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	if c.entries == nil || len(c.entries) >= containerLabelCacheMax {
+		// Removed containers are never asked for again; dropping everything
+		// at the cap keeps the map bounded without a sweeper.
+		c.entries = make(map[string]map[string]string)
+	}
+	c.entries[id] = labels
+	c.mu.Unlock()
+	return labels, nil
 }
 
 // workloadResolver returns the configured resolver, or the real one.
@@ -166,7 +205,11 @@ func (s *Server) handleWorkloadConn(conn net.Conn) {
 		fmt.Fprintf(conn, "error: %s\n", err)
 		return
 	}
-	fmt.Printf("workload credential: issued %s, valid %s\n", who, workloadCredentialTTL)
+	// who is empty when the cached certificate was returned: only a newly
+	// signed certificate is logged, not every exec plugin run.
+	if who != "" {
+		fmt.Printf("workload credential: issued %s, valid %s\n", who, workloadCredentialTTL)
+	}
 	conn.Write(data)
 }
 
@@ -374,7 +417,10 @@ func (s *Server) credentialForConnection(conn net.Conn) ([]byte, string, error) 
 			who += " serviceaccount " + target.ServiceAccount
 		}
 	}
-	data, err := s.credentialForLabels(labels)
+	data, fresh, err := s.credentialForLabelsFresh(labels)
+	if err == nil && !fresh {
+		who = ""
+	}
 	return data, who, err
 }
 
@@ -383,29 +429,94 @@ func (s *Server) credentialForConnection(conn net.Conn) ([]byte, string, error) 
 // account, automount must not be disabled and the ServiceAccount must exist.
 // Only then is a certificate issued.
 func (s *Server) credentialForLabels(labels map[string]string) ([]byte, error) {
+	data, _, err := s.credentialForLabelsFresh(labels)
+	return data, err
+}
+
+// credentialForLabelsFresh is credentialForLabels that also reports whether a
+// new certificate was signed (false when the cached one was returned).
+func (s *Server) credentialForLabelsFresh(labels map[string]string) ([]byte, bool, error) {
 	ref, ok := workloadRefFromLabels(labels)
 	if !ok {
-		return nil, fmt.Errorf("caller is not a q8s workload container")
+		return nil, false, fmt.Errorf("caller is not a q8s workload container")
 	}
 	target, err := lookupWorkloadTarget(s.config.Store, ref.Kind, ref.Namespace, ref.Name)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if target.ServiceAccount == "" {
-		return nil, fmt.Errorf("%s %s/%s does not request a service account", ref.Kind, ref.Namespace, ref.Name)
+		return nil, false, fmt.Errorf("%s %s/%s does not request a service account", ref.Kind, ref.Namespace, ref.Name)
 	}
 	if !target.WantsCredentials {
-		return nil, fmt.Errorf("%s %s/%s disables service account credentials", ref.Kind, ref.Namespace, ref.Name)
+		return nil, false, fmt.Errorf("%s %s/%s disables service account credentials", ref.Kind, ref.Namespace, ref.Name)
 	}
 	if _, err := s.config.Store.GetServiceAccount(ref.Namespace, target.ServiceAccount); err != nil {
-		return nil, fmt.Errorf("serviceaccount %s/%s not found", ref.Namespace, target.ServiceAccount)
+		return nil, false, fmt.Errorf("serviceaccount %s/%s not found", ref.Namespace, target.ServiceAccount)
 	}
 
 	caCert, caKey, err := s.loadWorkloadCA()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return issueServiceAccountCredentialForWorkload(caCert, caKey, target, time.Now())
+	return s.workloadCreds.get(caCert, target, func() ([]byte, error) {
+		return issueServiceAccountCredentialForWorkload(caCert, caKey, target, time.Now())
+	})
+}
+
+// workloadCredCache keeps the last certificate issued per workload object,
+// in memory only. Some clients (fabric8/Java) run the exec plugin for every
+// API request, about once a second for an operator renewing its Lease; the
+// policy checks above still run every time, but the object gets the same
+// certificate back instead of a fresh signature and a log line each time.
+// An entry is reused only for the same object UID, ServiceAccount and CA,
+// and while it has more than workloadCredReuseMargin left.
+type workloadCredCache struct {
+	mu      sync.Mutex
+	entries map[string]workloadCredEntry
+}
+
+type workloadCredEntry struct {
+	data     []byte
+	notAfter time.Time
+}
+
+const (
+	workloadCredReuseMargin = 24 * time.Hour
+	workloadCredCacheMax    = 1024
+)
+
+// get returns a cached credential for target or issues one. fresh reports
+// whether issue ran.
+func (c *workloadCredCache) get(caCert []byte, target workloadTarget, issue func() ([]byte, error)) (data []byte, fresh bool, err error) {
+	sum := sha256.Sum256(caCert)
+	key := strings.Join([]string{target.Ref.Kind, target.Ref.Namespace, target.Ref.Name, target.Ref.UID, target.ServiceAccount, hex.EncodeToString(sum[:8])}, "/")
+	c.mu.Lock()
+	if e, ok := c.entries[key]; ok && time.Until(e.notAfter) > workloadCredReuseMargin {
+		c.mu.Unlock()
+		return e.data, false, nil
+	}
+	c.mu.Unlock()
+	data, err = issue()
+	if err != nil {
+		return nil, false, err
+	}
+	var cred execCredential
+	notAfter := time.Now()
+	if json.Unmarshal(data, &cred) == nil {
+		if t, perr := time.Parse(time.RFC3339, cred.Status.ExpirationTimestamp); perr == nil {
+			notAfter = t
+		}
+	}
+	c.mu.Lock()
+	if c.entries == nil || len(c.entries) >= workloadCredCacheMax {
+		// Entries of deleted objects are never reused (their UID is gone);
+		// dropping everything at the cap keeps the map bounded without a
+		// sweeper. The next call per live object issues once more.
+		c.entries = make(map[string]workloadCredEntry)
+	}
+	c.entries[key] = workloadCredEntry{data: data, notAfter: notAfter}
+	c.mu.Unlock()
+	return data, true, nil
 }
 
 // loadWorkloadCA reads the CA certificate and key from <dataDir>/certs, the
