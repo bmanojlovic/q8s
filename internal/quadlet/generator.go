@@ -518,6 +518,9 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 	if err := writeWorkloadMount(&b, workloadMount, spec.Containers[0], userNS); err != nil {
 		return nil, err
 	}
+	if err := writeUserHostAliases(&b, spec.HostAliases); err != nil {
+		return nil, err
+	}
 	if err := writeHostAliases(&b, workloadMount.HostAliases); err != nil {
 		return nil, err
 	}
@@ -933,6 +936,9 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 	}
 
 	if err := writeWorkloadMount(&b, workloadMount, spec.Containers[0], userNS); err != nil {
+		return nil, err
+	}
+	if err := writeUserHostAliases(&b, spec.HostAliases); err != nil {
 		return nil, err
 	}
 	if err := writeHostAliases(&b, workloadMount.HostAliases); err != nil {

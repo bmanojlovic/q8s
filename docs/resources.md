@@ -1090,7 +1090,10 @@ configured range is shorter. Pods with another `dnsPolicy` and pods that are
 not hostNetwork render without these entries. The same `dnsPolicy` on a
 Deployment, Job or CronJob pod template renders the same entries. A Service
 create or delete re-renders the affected pods and Deployment instances,
-restarting only units whose file content changed.
+restarting only units whose file content changed. A pod's own
+`spec.hostAliases` are rendered first, in spec order, and these Service
+entries follow, so a duplicate hostname keeps both lines and the user's line
+wins in `/etc/hosts`.
 
 Rootless those loopback addresses are where the Service proxy listens. q8s
 binds one listener per TCP Service port in the host network namespace and hands
@@ -1227,6 +1230,7 @@ Traefik Middleware, TLSOption and IngressRouteTCP objects.
 - **Health checks**: `livenessProbe` owns the container's single podman health check (`HealthCmd=` in JSON exec form, plus `HealthOnFailure=kill` so the unit's `Restart=` actually restarts a failed container); otherwise `readinessProbe` supplies a status-only check. Both render `HealthInterval=` (from `periodSeconds`, default 10s), `HealthTimeout=` (from `timeoutSeconds`, default 1s), `HealthRetries=` (from `failureThreshold`, default 3) and `HealthStartPeriod=` (from `initialDelaySeconds`, only when set). An httpGet probe becomes a small `sh` script that requests `<scheme>://127.0.0.1:<port><path>` with the first client the image has (curl, else wget, else python3), so it needs `/bin/sh` and one of those in the image (distroless images need an exec probe); a named port is resolved against the container's ports and an unknown name is an error. `startupProbe` maps to `HealthStartupCmd=` and its own timing keys. `tcpSocket`, `grpc`, unsupported ports/headers/hosts and a `startupProbe` without a main probe are rejected with 422. See [configuration.md](configuration.md#health-checks-probes).
 - **Port semantics**: `containerPort` is internal-only (namespace network); `hostPort` publishes to host via `PublishPort=`; a ClusterIP Service never binds a host port, its ClusterIP is DNATed to the selected pods and its name resolves through aardvark-dns (see [Services](#services)). Ingress backends still reach non-hostNetwork pods by their `<pod>.<ns>` DNS name on the namespace network; an explicit `hostPort` keeps its host publish.
 - **Hostname**: a container's hostname is `spec.hostname`, otherwise the pod name cut to 63 characters, as the kubelet sets it (`HostName=`, or `--hostname` on the Podman pod); hostNetwork pods keep the node's hostname. Job and CronJob runs keep podman's default.
+- **Host aliases**: `spec.hostAliases` renders one `AddHost=<hostname>:<ip>` line per hostname, in the order given, for Pods and Deployment, DaemonSet, Job and CronJob pod templates, both single-container and pod-shaped. A podman pod carries the lines on its `.pod` unit, where podman accepts `AddHost=`. User entries come before q8s's own `ClusterFirstWithHostNet` Service aliases; duplicate hostnames keep both lines and the user's line wins in `/etc/hosts`. `ip` must be an IPv4 or IPv6 literal and each hostname an RFC 1123 subdomain; an empty address, no hostnames or any invalid value is rejected with 422.
 - **CrashLoopBackOff**: detected from restart count + non-zero exit, shown in pod status
 - **Crash-loop retry**: a failed Pod or Deployment unit under `restartPolicy: Always` or `OnFailure` is reset with `reset-failed` and started again after kubelet's exponential backoff (10 s, 20 s, 40 s, ... up to 5 min); the waiting status carries `CrashLoopBackOff` and the back-off message
 - **StartLimitBurst=5**: systemd gives up after 5 failures within 60s; the sync loop retries such a unit instead of leaving it failed

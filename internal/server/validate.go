@@ -887,6 +887,9 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec, values ...podSpecVa
 	}
 	defaultPodSpec(spec, !strings.HasPrefix(kind, "job") && !strings.HasPrefix(kind, "cronjob"))
 	defaultHostNetworkHostPorts(spec)
+	if err := validatePodHostAliases(validation.fieldPath, spec); err != nil {
+		return err
+	}
 	if err := validateHostNetworkHostPorts(validation.fieldPath, spec); err != nil {
 		return err
 	}
@@ -918,6 +921,35 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec, values ...podSpecVa
 		return err
 	}
 	return validatePodProbes(kind, spec)
+}
+
+// validatePodHostAliases checks spec.hostAliases before any value reaches an
+// AddHost= line. The ip must be a bare IPv4 or IPv6 literal and every hostname
+// an RFC 1123 subdomain. The values are written into a quadlet unit, so a
+// newline, '=' or any other text that could add a directive is rejected here
+// and again at render time.
+func validatePodHostAliases(fieldPath string, spec *corev1.PodSpec) error {
+	if spec == nil {
+		return nil
+	}
+	for i, alias := range spec.HostAliases {
+		ipField := fmt.Sprintf("%s.hostAliases[%d].ip", fieldPath, i)
+		if alias.IP == "" {
+			return fmt.Errorf("%s: Required value: must not be empty", ipField)
+		}
+		if err := quadlet.ValidateHostAliasIP(alias.IP); err != nil {
+			return fmt.Errorf("%s: Invalid value: %q: %v", ipField, alias.IP, err)
+		}
+		if len(alias.Hostnames) == 0 {
+			return fmt.Errorf("%s.hostAliases[%d].hostnames: Required value: must contain at least one hostname", fieldPath, i)
+		}
+		for j, hostname := range alias.Hostnames {
+			if err := quadlet.ValidateHostAliasHostname(hostname); err != nil {
+				return fmt.Errorf("%s.hostAliases[%d].hostnames[%d]: Invalid value: %q: %v", fieldPath, i, j, hostname, err)
+			}
+		}
+	}
+	return nil
 }
 
 // validateContainerRestartPolicies rejects a container-level restartPolicy q8s

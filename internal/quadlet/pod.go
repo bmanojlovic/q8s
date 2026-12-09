@@ -284,7 +284,7 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 		return nil, fmt.Errorf("pod has no containers")
 	}
 
-	podContent, err := renderPod(name, pod, base.serviceAliases, base.networks, base.identity)
+	podContent, err := renderPod(name, pod, base.serviceAliases, base.networks, base.identity, base.workload.HostAliases)
 	if err != nil {
 		return nil, err
 	}
@@ -365,9 +365,11 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 }
 
 // renderPod emits the [Pod] section. Only keys Podman accepts on a pod live
-// here: network, published ports, /dev/shm and labels are pod-level because
-// all containers in the pod share them.
-func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks []NetworkAttachment, identity *workloadIdentity) ([]byte, error) {
+// here: network, host aliases, published ports, /dev/shm and labels are
+// pod-level because all containers in the pod share them. hostAliases are the
+// q8s-internal ClusterFirstWithHostNet Service names; spec.hostAliases are
+// read directly from pod.
+func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks []NetworkAttachment, identity *workloadIdentity, hostAliases []HostAlias) ([]byte, error) {
 	if err := ValidateSysctls(pod.Spec); err != nil {
 		return nil, err
 	}
@@ -422,6 +424,21 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 			for _, alias := range aliases {
 				b.WriteString(fmt.Sprintf("NetworkAlias=%s\n", alias))
 			}
+		}
+	}
+
+	// AddHost belongs on the .pod: podman accepts it there for every member
+	// container. User spec.hostAliases go first and in spec order; the
+	// q8s-internal Service names follow, so a duplicate hostname keeps both
+	// lines and the user's line wins in /etc/hosts. Without user aliases the
+	// internal ones stay on the containers, exactly as before, so an
+	// existing hostNetwork pod re-renders byte-identically.
+	if len(pod.Spec.HostAliases) > 0 {
+		if err := writeUserHostAliases(&b, pod.Spec.HostAliases); err != nil {
+			return nil, err
+		}
+		if err := writeHostAliases(&b, hostAliases); err != nil {
+			return nil, err
 		}
 	}
 
@@ -623,8 +640,23 @@ func renderContainer(r containerRender) ([]byte, error) {
 	if err := writeWorkloadMount(&b, r.workload, c, podUsesUserNS(pod.Spec)); err != nil {
 		return nil, err
 	}
-	if err := writeHostAliases(&b, r.workload.HostAliases); err != nil {
-		return nil, err
+	if r.standalone {
+		// The standalone .container carries both: user aliases first, then
+		// q8s's internal ones, so a duplicate hostname keeps both lines and
+		// the user's line wins in /etc/hosts.
+		if err := writeUserHostAliases(&b, pod.Spec.HostAliases); err != nil {
+			return nil, err
+		}
+		if err := writeHostAliases(&b, r.workload.HostAliases); err != nil {
+			return nil, err
+		}
+	} else if len(pod.Spec.HostAliases) == 0 {
+		// A pod-shaped workload writes its AddHost lines on the .pod. When
+		// there are no user aliases, keep the historic per-container
+		// placement of the internal ones so existing pods do not churn.
+		if err := writeHostAliases(&b, r.workload.HostAliases); err != nil {
+			return nil, err
+		}
 	}
 
 	// Published ports and network are pod-level in the pod shape; the

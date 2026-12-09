@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -17,10 +18,59 @@ type HostAlias struct {
 	Names []string
 }
 
+// ValidateHostAliasIP checks one host alias address. The value becomes the
+// right half of a quadlet AddHost= line, so only a bare IPv4 or IPv6 literal
+// is accepted: net.ParseIP rejects whitespace, a zone suffix and any other
+// text that could break out of the line.
+func ValidateHostAliasIP(value string) error {
+	if value == "" {
+		return fmt.Errorf("must not be empty")
+	}
+	if net.ParseIP(value) == nil {
+		return fmt.Errorf("must be a valid IPv4 or IPv6 address")
+	}
+	return nil
+}
+
+// ValidateHostAliasHostname checks one /etc/hosts name using the Kubernetes
+// DNS-1123 subdomain rule. The name becomes the left half of an AddHost=
+// line, so the rule also rules out newlines, '=' and every other character
+// that could add a directive.
+func ValidateHostAliasHostname(value string) error {
+	if msgs := validation.IsDNS1123Subdomain(value); len(msgs) > 0 {
+		return fmt.Errorf("%s", strings.Join(msgs, "; "))
+	}
+	return nil
+}
+
+// writeUserHostAliases emits spec.hostAliases in the order Kubernetes keeps
+// them: one AddHost=<hostname>:<ip> line per hostname, entries in spec order
+// and hostnames in their entry's order. Unlike the q8s-internal aliases below
+// it neither sorts nor deduplicates, so two lines for the same hostname stay
+// in the file and the first one wins in /etc/hosts.
+func writeUserHostAliases(b *strings.Builder, aliases []corev1.HostAlias) error {
+	for i, alias := range aliases {
+		if err := ValidateHostAliasIP(alias.IP); err != nil {
+			return fmt.Errorf("hostAliases[%d].ip %q is invalid: %v", i, alias.IP, err)
+		}
+		if len(alias.Hostnames) == 0 {
+			return fmt.Errorf("hostAliases[%d].hostnames must contain at least one hostname", i)
+		}
+		for j, hostname := range alias.Hostnames {
+			if err := ValidateHostAliasHostname(hostname); err != nil {
+				return fmt.Errorf("hostAliases[%d].hostnames[%d] %q is invalid: %v", i, j, hostname, err)
+			}
+			fmt.Fprintf(b, "AddHost=%s:%s\n", hostname, alias.IP)
+		}
+	}
+	return nil
+}
+
 // writeHostAliases emits one AddHost=<name>:<address> line per name, sorted by
 // name and then address. Every value is validated again here because the
 // renderer also runs on objects that bypassed the API admission path. Podman's
-// AddHost syntax is host:ip, and only IPv4 is supported.
+// AddHost syntax is host:ip. The q8s-internal aliases are IPv4 addresses today,
+// but a valid IPv6 literal is rendered the same way.
 func writeHostAliases(b *strings.Builder, aliases []HostAlias) error {
 	type entry struct {
 		name string
@@ -30,20 +80,20 @@ func writeHostAliases(b *strings.Builder, aliases []HostAlias) error {
 	var entries []entry
 	for _, alias := range aliases {
 		ip := net.ParseIP(alias.IP)
-		if ip == nil || ip.To4() == nil {
-			return fmt.Errorf("host alias address %q is not a valid IPv4 address", alias.IP)
+		if ip == nil {
+			return fmt.Errorf("host alias address %q is not a valid IPv4 or IPv6 address", alias.IP)
 		}
-		ip4 := ip.To4().String()
+		address := ip.String()
 		for _, name := range alias.Names {
-			if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
-				return fmt.Errorf("host alias name %q is invalid: %s", name, strings.Join(errs, ", "))
+			if err := ValidateHostAliasHostname(name); err != nil {
+				return fmt.Errorf("host alias name %q is invalid: %v", name, err)
 			}
-			key := name + "\x00" + ip4
+			key := name + "\x00" + address
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
-			entries = append(entries, entry{name: name, ip: ip4})
+			entries = append(entries, entry{name: name, ip: address})
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool {
