@@ -66,9 +66,14 @@ func TestConfigMapAndSecretNoOpWrites(t *testing.T) {
 	rv := noopObjectRV(t, current)
 
 	events := startWatch(t, ts.URL+"/api/v1/namespaces/default/configmaps?watch=true&resourceVersion=0", "")
-	ev := nextWatchEvent(t, events)
-	if ev.Type != "ADDED" {
-		t.Fatalf("first watch event = %q, want ADDED", ev.Type)
+	// The replay carries the stored ConfigMap and the virtual
+	// kube-root-ca.crt ConfigMap as ADDED events.
+	var ev watchTestEvent
+	for i := 0; i < 2; i++ {
+		ev = nextWatchEvent(t, events)
+		if ev.Type != "ADDED" {
+			t.Fatalf("initial watch event %d = %q, want ADDED", i, ev.Type)
+		}
 	}
 
 	resp = do(t, http.MethodPut, url, current)

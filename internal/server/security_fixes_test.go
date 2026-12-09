@@ -105,7 +105,7 @@ func TestUnsupportedVolumeTypeRejected(t *testing.T) {
 	assertStatus(t, resp, http.StatusUnprocessableEntity)
 	msg := responseMessage(t, resp)
 	if !strings.Contains(msg, "spec.volumes[0]: Unsupported value: nfs") ||
-		!strings.Contains(msg, "persistentVolumeClaim, configMap, secret, emptyDir and hostPath (administrators only)") {
+		!strings.Contains(msg, "persistentVolumeClaim, configMap, secret, emptyDir, hostPath (administrators only), projected and downwardAPI") {
 		t.Fatalf("message = %q", msg)
 	}
 }

@@ -445,8 +445,45 @@ demand:
   `/var/run/q8s/sock/sa.sock` for a certificate.
 - The server reads the peer pid from the socket, maps its cgroup to a container
   id, reads the container labels and finds the stored pod. The pod must name a
-  ServiceAccount, must not set `automountServiceAccountToken: false`, and the
-  ServiceAccount must exist. Only then is a certificate issued.
+  ServiceAccount, must opt in to credentials, and the ServiceAccount must
+  exist. Only then is a certificate issued.
+
+A pod opts in when `automountServiceAccountToken` is unset or true, or, with
+`automountServiceAccountToken: false`, when it carries a `projected` volume
+with a `serviceAccountToken` source. The explicit `kube-api-access` pattern
+that operators and charts commonly ship therefore works unchanged:
+
+```yaml
+spec:
+  automountServiceAccountToken: false
+  serviceAccountName: runner
+  volumes:
+  - name: kube-api-access
+    projected:
+      defaultMode: 420
+      sources:
+      - serviceAccountToken:
+          path: token
+      - configMap:
+          name: kube-root-ca.crt
+          items:
+          - key: ca.crt
+            path: ca.crt
+      - downwardAPI:
+          items:
+          - path: namespace
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.namespace
+```
+
+q8s writes no `token` file and accepts no bearer token. The source only
+selects the q8s credential mechanism: the workload mount, the credential
+socket and `KUBECONFIG` are rendered as for an automount pod, and
+`kube-root-ca.crt` resolves to the q8s CA certificate. `audience` and
+`expirationSeconds` are accepted and ignored. A pod with
+`automountServiceAccountToken: false` and no `serviceAccountToken` source gets
+no credentials at all.
 
 q8s does not create a `default` ServiceAccount in a namespace. Pod creation is
 not blocked when the named ServiceAccount is missing; the pod starts and its
@@ -575,8 +612,9 @@ only do so when its own rules cover every rule of that ServiceAccount in the
 namespace. The same check applies to `pods/exec`, `pods/attach` and
 `pods/ephemeralcontainers` on a pod that runs as a ServiceAccount.
 Administrators are exempt, a requester that is the ServiceAccount itself is
-always allowed, and a pod that names no ServiceAccount or sets
-`automountServiceAccountToken: false` gets no credential, so it is not checked.
+always allowed, and a pod that names no ServiceAccount, or sets
+`automountServiceAccountToken: false` without a projected
+`serviceAccountToken` source, gets no credential, so it is not checked.
 Scaling through `deployments/scale` changes no pod template and stays allowed.
 
 Coverage follows Kubernetes: the ServiceAccount's rules come from the

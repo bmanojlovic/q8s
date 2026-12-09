@@ -919,7 +919,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 					b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 				}
 			case vol.ConfigMap != nil:
-				if err := validateRefName("configMap.name", vol.ConfigMap.Name); err != nil {
+				if err := validateObjectRefName("configMap.name", vol.ConfigMap.Name); err != nil {
 					return nil, err
 				}
 				if err := validateProjectedVolumeName(&vol); err != nil {
@@ -927,9 +927,14 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 				}
 				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS)
 			case vol.Secret != nil:
-				if err := validateRefName("secret.secretName", vol.Secret.SecretName); err != nil {
+				if err := validateObjectRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 					return nil, err
 				}
+				if err := validateProjectedVolumeName(&vol); err != nil {
+					return nil, err
+				}
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS)
+			case vol.Projected != nil, vol.DownwardAPI != nil:
 				if err := validateProjectedVolumeName(&vol); err != nil {
 					return nil, err
 				}

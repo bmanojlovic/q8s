@@ -7,19 +7,22 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+
+	"q8s/internal/quadlet"
 )
 
 // workloadServiceAccount returns the ServiceAccount name whose credential q8s
 // would issue for spec, and false when it would issue none. The conditions are
-// exactly the ones credentialForLabels uses: serviceAccountName must be set
-// and automountServiceAccountToken must not be false. q8s reads only
-// serviceAccountName, never the deprecated serviceAccount field, so a spec
-// that sets only the deprecated field gets no credential and needs no check.
+// exactly the ones credentialForLabels uses: serviceAccountName must be set and
+// the pod must opt in to credentials through token automount or a projected
+// serviceAccountToken source. q8s reads only serviceAccountName, never the
+// deprecated serviceAccount field, so a spec that sets only the deprecated
+// field gets no credential and needs no check.
 func workloadServiceAccount(spec *corev1.PodSpec) (string, bool) {
 	if spec == nil || spec.ServiceAccountName == "" {
 		return "", false
 	}
-	if spec.AutomountServiceAccountToken != nil && !*spec.AutomountServiceAccountToken {
+	if !quadlet.WantsServiceAccountCredentials(spec) {
 		return "", false
 	}
 	return spec.ServiceAccountName, true

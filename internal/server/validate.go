@@ -171,10 +171,11 @@ func volumeSourceType(vol corev1.Volume) string {
 }
 
 // validateVolumes rejects volume sources q8s cannot render safely. Only
-// persistentVolumeClaim, configMap, secret, emptyDir and hostPath have a
-// rendering; every other source used to fall through to a host-global named
-// volume named after the pod's volume, sharing storage across namespaces.
-func validateVolumes(spec *corev1.PodSpec) error {
+// persistentVolumeClaim, configMap, secret, emptyDir, hostPath, projected and
+// downwardAPI have a rendering; every other source used to fall through to a
+// host-global named volume named after the pod's volume, sharing storage
+// across namespaces.
+func validateVolumes(spec *corev1.PodSpec, denied map[string]string) error {
 	if spec == nil {
 		return nil
 	}
@@ -188,9 +189,9 @@ func validateVolumes(spec *corev1.PodSpec) error {
 		}
 		typ := volumeSourceType(vol)
 		switch typ {
-		case "persistentVolumeClaim", "configMap", "secret", "emptyDir", "hostPath":
+		case "persistentVolumeClaim", "configMap", "secret", "emptyDir", "hostPath", "projected", "downwardAPI":
 		default:
-			return fmt.Errorf("spec.volumes[%d]: Unsupported value: %s: q8s supports persistentVolumeClaim, configMap, secret, emptyDir and hostPath (administrators only) volumes", i, typ)
+			return fmt.Errorf("spec.volumes[%d]: Unsupported value: %s: q8s supports persistentVolumeClaim, configMap, secret, emptyDir, hostPath (administrators only), projected and downwardAPI volumes", i, typ)
 		}
 		switch {
 		case vol.Secret != nil:
@@ -201,6 +202,14 @@ func validateVolumes(spec *corev1.PodSpec) error {
 			if err := validateVolumeProjection(fmt.Sprintf("spec.volumes[%d].configMap", i), vol.ConfigMap.DefaultMode, vol.ConfigMap.Items); err != nil {
 				return err
 			}
+		case vol.Projected != nil:
+			if err := validateProjectedVolumeSource(fmt.Sprintf("spec.volumes[%d].projected", i), vol.Projected, spec, denied); err != nil {
+				return err
+			}
+		case vol.DownwardAPI != nil:
+			if err := validateDownwardAPIVolumeItems(fmt.Sprintf("spec.volumes[%d].downwardAPI", i), vol.DownwardAPI.DefaultMode, vol.DownwardAPI.Items, spec, denied); err != nil {
+				return err
+			}
 		case vol.HostPath != nil:
 			if err := validateHostPathVolume(fmt.Sprintf("spec.volumes[%d].hostPath", i), vol.HostPath); err != nil {
 				return err
@@ -208,6 +217,86 @@ func validateVolumes(spec *corev1.PodSpec) error {
 		}
 	}
 	return validateVolumeMountSubPaths(spec)
+}
+
+// validateConfigObjectName accepts a Kubernetes DNS subdomain name, the form
+// ConfigMap and Secret names take. Projected sources use it instead of the
+// stricter RFC 1123 label rule so the virtual kube-root-ca.crt ConfigMap,
+// whose dotted name is not a label, can be projected.
+func validateConfigObjectName(field, value string) error {
+	if msgs := validation.IsDNS1123Subdomain(value); len(msgs) > 0 {
+		return fmt.Errorf("%s: Invalid value: %q: %s", field, value, strings.Join(msgs, "; "))
+	}
+	return nil
+}
+
+// validateProjectedVolumeSource checks one projected volume and its sources.
+// Exactly one field may be set per source, clusterTrustBundle and
+// podCertificate are not implemented, and every item path and mode follows
+// the same rules a plain projected Secret or ConfigMap volume already
+// follows.
+func validateProjectedVolumeSource(field string, source *corev1.ProjectedVolumeSource, spec *corev1.PodSpec, denied map[string]string) error {
+	if len(source.Sources) == 0 {
+		return fmt.Errorf("%s.sources: Required value: must specify at least one source", field)
+	}
+	if source.DefaultMode != nil && (*source.DefaultMode < 0 || *source.DefaultMode > 0777) {
+		return fmt.Errorf("%s.defaultMode: Invalid value: %d: must be between 0 and 0777", field, *source.DefaultMode)
+	}
+	for i := range source.Sources {
+		projection := &source.Sources[i]
+		sourceField := fmt.Sprintf("%s.sources[%d]", field, i)
+		set := 0
+		for _, present := range []bool{
+			projection.Secret != nil,
+			projection.ConfigMap != nil,
+			projection.DownwardAPI != nil,
+			projection.ServiceAccountToken != nil,
+			projection.ClusterTrustBundle != nil,
+			projection.PodCertificate != nil,
+		} {
+			if present {
+				set++
+			}
+		}
+		switch {
+		case set == 0:
+			return fmt.Errorf("%s: Required value: must specify one of: secret, configMap, downwardAPI, serviceAccountToken", sourceField)
+		case set > 1:
+			return fmt.Errorf("%s: Forbidden: may not have more than one field specified at a time", sourceField)
+		}
+		switch {
+		case projection.Secret != nil:
+			if err := validateConfigObjectName(sourceField+".secret.name", projection.Secret.Name); err != nil {
+				return err
+			}
+			if err := validateVolumeProjection(sourceField+".secret", nil, projection.Secret.Items); err != nil {
+				return err
+			}
+		case projection.ConfigMap != nil:
+			if err := validateConfigObjectName(sourceField+".configMap.name", projection.ConfigMap.Name); err != nil {
+				return err
+			}
+			if err := validateVolumeProjection(sourceField+".configMap", nil, projection.ConfigMap.Items); err != nil {
+				return err
+			}
+		case projection.DownwardAPI != nil:
+			if err := validateDownwardAPIVolumeItems(sourceField+".downwardAPI", nil, projection.DownwardAPI.Items, spec, denied); err != nil {
+				return err
+			}
+		case projection.ServiceAccountToken != nil:
+			// audience and expirationSeconds are accepted and ignored: q8s
+			// writes no token file. The path still has to be a safe relative
+			// path so a future token writer cannot escape the volume.
+			if _, err := quadlet.ProjectedVolumeItemPath(projection.ServiceAccountToken.Path); err != nil {
+				return fmt.Errorf("%s.serviceAccountToken.path: Invalid value: %q: %v", sourceField, projection.ServiceAccountToken.Path, err)
+			}
+		case projection.ClusterTrustBundle != nil:
+			return fmt.Errorf("%s.clusterTrustBundle: Unsupported value: not supported by q8s", sourceField)
+		case projection.PodCertificate != nil:
+			return fmt.Errorf("%s.podCertificate: Unsupported value: not supported by q8s", sourceField)
+		}
+	}
+	return nil
 }
 
 // validateHostPathVolume checks one spec.volumes[i].hostPath. The path must
@@ -769,6 +858,9 @@ const annAttachAllNetworks = quadlet.AnnotationAttachAllNetworks
 type podSpecValidation struct {
 	fieldPath string
 	envDenied map[string]string
+	// volumeDenied lists downwardAPI volume field paths this workload kind
+	// cannot resolve, with the reason shown in the message.
+	volumeDenied map[string]string
 }
 
 // podTemplateSpecFieldPath is the path of the pod spec inside the object named
@@ -813,7 +905,7 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec, values ...podSpecVa
 	if err := validateWorkloadMountConflict(kind, spec); err != nil {
 		return err
 	}
-	if err := validateVolumes(spec); err != nil {
+	if err := validateVolumes(spec, validation.volumeDenied); err != nil {
 		return err
 	}
 	if err := validatePodSysctls(kind, spec); err != nil {

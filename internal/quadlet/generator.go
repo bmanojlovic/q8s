@@ -565,7 +565,7 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 					}
 				case vol.ConfigMap != nil:
-					if err := validateRefName("configMap.name", vol.ConfigMap.Name); err != nil {
+					if err := validateObjectRefName("configMap.name", vol.ConfigMap.Name); err != nil {
 						return nil, err
 					}
 					if err := validateProjectedVolumeName(&vol); err != nil {
@@ -573,9 +573,14 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 					}
 					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS)
 				case vol.Secret != nil:
-					if err := validateRefName("secret.secretName", vol.Secret.SecretName); err != nil {
+					if err := validateObjectRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 						return nil, err
 					}
+					if err := validateProjectedVolumeName(&vol); err != nil {
+						return nil, err
+					}
+					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS)
+				case vol.Projected != nil, vol.DownwardAPI != nil:
 					if err := validateProjectedVolumeName(&vol); err != nil {
 						return nil, err
 					}
@@ -977,7 +982,7 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 					}
 				case vol.ConfigMap != nil:
-					if err := validateRefName("configMap.name", vol.ConfigMap.Name); err != nil {
+					if err := validateObjectRefName("configMap.name", vol.ConfigMap.Name); err != nil {
 						return nil, err
 					}
 					if err := validateProjectedVolumeName(&vol); err != nil {
@@ -985,9 +990,14 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 					}
 					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS)
 				case vol.Secret != nil:
-					if err := validateRefName("secret.secretName", vol.Secret.SecretName); err != nil {
+					if err := validateObjectRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 						return nil, err
 					}
+					if err := validateProjectedVolumeName(&vol); err != nil {
+						return nil, err
+					}
+					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS)
+				case vol.Projected != nil, vol.DownwardAPI != nil:
 					if err := validateProjectedVolumeName(&vol); err != nil {
 						return nil, err
 					}

@@ -46,6 +46,18 @@ func volumeProjectionSource(vol *corev1.Volume) (items []corev1.KeyToPath, defau
 // volumeProjectedMode returns the effective mode of a projected volume: its
 // defaultMode, else 0644.
 func volumeProjectedMode(vol *corev1.Volume) os.FileMode {
+	if vol != nil {
+		switch {
+		case vol.Projected != nil && vol.Projected.DefaultMode != nil:
+			return os.FileMode(*vol.Projected.DefaultMode) & 0777
+		case vol.Projected != nil:
+			return defaultProjectedVolumeMode
+		case vol.DownwardAPI != nil && vol.DownwardAPI.DefaultMode != nil:
+			return os.FileMode(*vol.DownwardAPI.DefaultMode) & 0777
+		case vol.DownwardAPI != nil:
+			return defaultProjectedVolumeMode
+		}
+	}
 	_, defaultMode, _ := volumeProjectionSource(vol)
 	if defaultMode != nil {
 		return os.FileMode(*defaultMode) & 0777
@@ -53,12 +65,19 @@ func volumeProjectedMode(vol *corev1.Volume) os.FileMode {
 	return defaultProjectedVolumeMode
 }
 
-// VolumeUsesProjection reports whether a Secret or ConfigMap volume needs its
-// own projected directory: it lists items, or its effective defaultMode is
-// not 0644, or an item carries a mode. A plain volume keeps the shared
-// per-object directory so existing Volume= lines and mounted pods do not
-// change.
+// VolumeUsesProjection reports whether a volume needs its own projected
+// directory. A projected or downwardAPI volume always does, because all its
+// sources must merge into one directory. A Secret or ConfigMap volume needs
+// one when it lists items, or its effective defaultMode is not 0644, or an
+// item carries a mode; a plain volume keeps the shared per-object directory
+// so existing Volume= lines and mounted pods do not change.
 func VolumeUsesProjection(vol *corev1.Volume) bool {
+	if vol == nil {
+		return false
+	}
+	if vol.Projected != nil || vol.DownwardAPI != nil {
+		return true
+	}
 	items, defaultMode, ok := volumeProjectionSource(vol)
 	if !ok {
 		return false
@@ -72,10 +91,33 @@ func VolumeUsesProjection(vol *corev1.Volume) bool {
 	return false
 }
 
-// VolumeHostDir returns the host directory a Secret or ConfigMap volume is
-// bind-mounted from, and whether that directory is the projected per-workload
-// one. It is the single place that decides shared versus projected, so the
-// pod, Job and CronJob renderers and the server that writes the files agree.
+// VolumeProjectsSecret reports whether a volume reads a Secret, either as a
+// plain Secret volume or through a projected source. Such a volume follows
+// the Secret directory permissions (0700 base and namespace directories)
+// even when ConfigMap or downwardAPI sources share the same directory.
+func VolumeProjectsSecret(vol *corev1.Volume) bool {
+	if vol == nil {
+		return false
+	}
+	if vol.Secret != nil {
+		return true
+	}
+	if vol.Projected == nil {
+		return false
+	}
+	for i := range vol.Projected.Sources {
+		if vol.Projected.Sources[i].Secret != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// VolumeHostDir returns the host directory a Secret, ConfigMap, projected or
+// downwardAPI volume is bind-mounted from, and whether that directory is the
+// projected per-workload one. It is the single place that decides shared
+// versus projected, so the pod, Job and CronJob renderers and the server that
+// writes the files agree.
 //
 // The shared directory keeps its historic path:
 //
@@ -86,32 +128,40 @@ func VolumeUsesProjection(vol *corev1.Volume) bool {
 //
 //	<base>/<namespace>/_vol/<workload>/<volume name>
 //
-// where base is configDir for ConfigMaps and the sibling secrets directory
-// for Secrets, and workload is the generated pod/instance/job/cronjob name
-// the rendered unit belongs to.
+// where base is configDir, or the sibling secrets directory when the volume
+// contains a Secret (plain or projected), and workload is the generated
+// pod/instance/job/cronjob name the rendered unit belongs to.
 func VolumeHostDir(configDir, namespace, workload string, vol *corev1.Volume) (string, bool) {
-	_, _, ok := volumeProjectionSource(vol)
-	if !ok || configDir == "" {
+	if vol == nil || configDir == "" {
+		return "", false
+	}
+	name := ""
+	secret := VolumeProjectsSecret(vol)
+	switch {
+	case vol.Secret != nil:
+		name = vol.Secret.SecretName
+	case vol.ConfigMap != nil:
+		name = vol.ConfigMap.Name
+	case vol.Projected != nil, vol.DownwardAPI != nil:
+		// A projected or downwardAPI volume always has its own per-workload
+		// directory; there is no shared object directory to fall back to.
+	default:
 		return "", false
 	}
 	base := configDir
-	name := ""
-	if vol.Secret != nil {
+	if secret {
 		base = filepath.Join(filepath.Dir(configDir), "secrets")
-		name = vol.Secret.SecretName
-	} else {
-		name = vol.ConfigMap.Name
-	}
-	if name == "" {
-		return "", false
 	}
 	if !VolumeUsesProjection(vol) || workload == "" {
-		if vol.Secret == nil {
-			// Keep the historic ConfigMap rendering byte-identical, including
-			// any trailing slash in configDir.
-			return fmt.Sprintf("%s/%s/%s", base, namespace, name), false
+		if name == "" {
+			return "", false
 		}
-		return filepath.Join(base, namespace, name), false
+		if secret {
+			return filepath.Join(base, namespace, name), false
+		}
+		// Keep the historic ConfigMap rendering byte-identical, including
+		// any trailing slash in configDir.
+		return fmt.Sprintf("%s/%s/%s", base, namespace, name), false
 	}
 	// namespace, workload and the volume name are path elements: refuse
 	// anything that is not a plain label rather than build a path that
@@ -122,15 +172,18 @@ func VolumeHostDir(configDir, namespace, workload string, vol *corev1.Volume) (s
 	return filepath.Join(base, namespace, "_vol", workload, vol.Name), true
 }
 
-// ProjectedVolumeDefaultMode returns the effective file mode of a projected
-// volume: its defaultMode, else 0644.
+// ProjectedVolumeDefaultMode returns the effective file mode of a projected,
+// downwardAPI or per-workload Secret/ConfigMap volume: its defaultMode, else
+// 0644.
 func ProjectedVolumeDefaultMode(vol *corev1.Volume) os.FileMode {
 	return volumeProjectedMode(vol)
 }
 
-// ProjectedVolumeItems returns the files a projected volume materializes, in
-// item order. The caller must only use it when VolumeUsesProjection is true;
-// the result is empty otherwise.
+// ProjectedVolumeItems returns the files a plain Secret or ConfigMap volume
+// materializes, in item order. The caller must only use it when
+// VolumeUsesProjection is true; the result is empty otherwise. A projected or
+// downwardAPI volume merges several sources, so the server builds its file
+// plan from the individual sources instead.
 func ProjectedVolumeItems(vol *corev1.Volume) []ProjectedVolumeItem {
 	items, _, ok := volumeProjectionSource(vol)
 	if !ok {

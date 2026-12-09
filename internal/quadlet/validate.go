@@ -115,6 +115,19 @@ func validateRefName(kind, value string) error {
 	return nil
 }
 
+// objectNameRE matches the DNS subdomain form Kubernetes gives ConfigMap and
+// Secret names. Unlike nameRE it allows dots, which the virtual
+// kube-root-ca.crt ConfigMap needs. Every element stays a lowercase RFC 1123
+// label, so the value is still a single safe path element.
+var objectNameRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+
+func validateObjectRefName(kind, value string) error {
+	if value == "" || len(value) > 253 || !objectNameRE.MatchString(value) {
+		return fmt.Errorf("%s %q is invalid", kind, value)
+	}
+	return nil
+}
+
 // pathRE allows normal absolute path characters, excluding control
 // characters and double quotes (which could break out of quoted values).
 var pathRE = regexp.MustCompile(`^/[^\x00-\x1f"]*$`)

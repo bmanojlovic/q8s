@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"q8s/internal/podman"
+	"q8s/internal/quadlet"
 	"q8s/internal/store"
 	"q8s/pkg/install"
 )
@@ -227,9 +228,12 @@ type workloadRef struct {
 // workloadTarget is the live object plus the pod template fields that decide
 // whether a credential may be issued.
 type workloadTarget struct {
-	Ref                          workloadRef
-	ServiceAccount               string
-	AutomountServiceAccountToken *bool
+	Ref            workloadRef
+	ServiceAccount string
+	// WantsCredentials is true when the object opts in to q8s credentials:
+	// serviceAccountName plus token automount, or automount disabled together
+	// with a projected serviceAccountToken source.
+	WantsCredentials bool
 }
 
 // URI renders the canonical Subject Alternative Name for r.
@@ -317,9 +321,9 @@ func lookupWorkloadTarget(st *store.Store, kind, namespace, name string) (worklo
 			return workloadTarget{}, fmt.Errorf("pod %s/%s not found", namespace, name)
 		}
 		return workloadTarget{
-			Ref:                          workloadRef{Kind: kind, Namespace: namespace, Name: name, UID: string(pod.UID)},
-			ServiceAccount:               pod.Spec.ServiceAccountName,
-			AutomountServiceAccountToken: pod.Spec.AutomountServiceAccountToken,
+			Ref:              workloadRef{Kind: kind, Namespace: namespace, Name: name, UID: string(pod.UID)},
+			ServiceAccount:   pod.Spec.ServiceAccountName,
+			WantsCredentials: quadlet.WantsServiceAccountCredentials(&pod.Spec),
 		}, nil
 	case workloadKindJob:
 		job, err := st.GetJob(namespace, name)
@@ -327,9 +331,9 @@ func lookupWorkloadTarget(st *store.Store, kind, namespace, name string) (worklo
 			return workloadTarget{}, fmt.Errorf("job %s/%s not found", namespace, name)
 		}
 		return workloadTarget{
-			Ref:                          workloadRef{Kind: kind, Namespace: namespace, Name: name, UID: string(job.UID)},
-			ServiceAccount:               job.Spec.Template.Spec.ServiceAccountName,
-			AutomountServiceAccountToken: job.Spec.Template.Spec.AutomountServiceAccountToken,
+			Ref:              workloadRef{Kind: kind, Namespace: namespace, Name: name, UID: string(job.UID)},
+			ServiceAccount:   job.Spec.Template.Spec.ServiceAccountName,
+			WantsCredentials: quadlet.WantsServiceAccountCredentials(&job.Spec.Template.Spec),
 		}, nil
 	case workloadKindCronJob:
 		cj, err := st.GetCronJob(namespace, name)
@@ -338,9 +342,9 @@ func lookupWorkloadTarget(st *store.Store, kind, namespace, name string) (worklo
 		}
 		template := cj.Spec.JobTemplate.Spec.Template.Spec
 		return workloadTarget{
-			Ref:                          workloadRef{Kind: kind, Namespace: namespace, Name: name, UID: string(cj.UID)},
-			ServiceAccount:               template.ServiceAccountName,
-			AutomountServiceAccountToken: template.AutomountServiceAccountToken,
+			Ref:              workloadRef{Kind: kind, Namespace: namespace, Name: name, UID: string(cj.UID)},
+			ServiceAccount:   template.ServiceAccountName,
+			WantsCredentials: quadlet.WantsServiceAccountCredentials(&template),
 		}, nil
 	default:
 		return workloadTarget{}, fmt.Errorf("unsupported workload kind %q", kind)
@@ -388,7 +392,7 @@ func (s *Server) credentialForLabels(labels map[string]string) ([]byte, error) {
 	if target.ServiceAccount == "" {
 		return nil, fmt.Errorf("%s %s/%s does not request a service account", ref.Kind, ref.Namespace, ref.Name)
 	}
-	if target.AutomountServiceAccountToken != nil && !*target.AutomountServiceAccountToken {
+	if !target.WantsCredentials {
 		return nil, fmt.Errorf("%s %s/%s disables service account credentials", ref.Kind, ref.Namespace, ref.Name)
 	}
 	if _, err := s.config.Store.GetServiceAccount(ref.Namespace, target.ServiceAccount); err != nil {

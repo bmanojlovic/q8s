@@ -35,8 +35,8 @@ const (
 
 // WorkloadMount carries the host workload directory and the pod's opt-in
 // decision into quadlet generation. Dir is the host directory written by q8s
-// serve; an empty Dir disables the feature. Enabled is true when the pod set
-// serviceAccountName and did not set automountServiceAccountToken to false.
+// serve; an empty Dir disables the feature. Enabled is true when
+// WantsServiceAccountCredentials reports an opt-in.
 type WorkloadMount struct {
 	Dir     string
 	BinDir  string
@@ -56,9 +56,45 @@ type WorkloadMount struct {
 // directory. It is the single place that decides whether the pod opted in, so
 // every render path agrees on the rule.
 func WorkloadMountFor(spec *corev1.PodSpec, dir, binDir string) WorkloadMount {
-	enabled := spec != nil && spec.ServiceAccountName != "" &&
-		(spec.AutomountServiceAccountToken == nil || *spec.AutomountServiceAccountToken)
+	enabled := WantsServiceAccountCredentials(spec)
 	return WorkloadMount{Dir: dir, BinDir: binDir, Enabled: enabled}
+}
+
+// WantsServiceAccountCredentials reports whether a pod spec opts in to the
+// q8s workload credentials. A serviceAccountName is required, and the pod
+// either leaves automountServiceAccountToken enabled (the default) or, with
+// automount explicitly false, carries a projected volume with a
+// serviceAccountToken source. That source writes no file in q8s: it only
+// states the pod's intent to use the workload mount and KUBECONFIG, which is
+// how the explicit kube-api-access pattern works without token files.
+func WantsServiceAccountCredentials(spec *corev1.PodSpec) bool {
+	if spec == nil || spec.ServiceAccountName == "" {
+		return false
+	}
+	if spec.AutomountServiceAccountToken == nil || *spec.AutomountServiceAccountToken {
+		return true
+	}
+	return podSpecProjectsServiceAccountToken(spec)
+}
+
+// podSpecProjectsServiceAccountToken reports whether any projected volume
+// lists a serviceAccountToken source.
+func podSpecProjectsServiceAccountToken(spec *corev1.PodSpec) bool {
+	if spec == nil {
+		return false
+	}
+	for i := range spec.Volumes {
+		projected := spec.Volumes[i].Projected
+		if projected == nil {
+			continue
+		}
+		for j := range projected.Sources {
+			if projected.Sources[j].ServiceAccountToken != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // active reports whether the workload mount should be rendered.

@@ -1345,6 +1345,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
 			return
 		}
+		s.refreshDownwardAPIVolumesForPod(updated)
 		s.redeployPodQuadlet(updated)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
@@ -2248,6 +2249,10 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 	}
 }
 
+func (s *Server) rejectVirtualConfigMapWrite(w http.ResponseWriter) {
+	s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s is managed by q8s", kubeRootCAName)
+}
+
 // --- ConfigMaps ---
 
 func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, name string) {
@@ -2265,11 +2270,24 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 	switch r.Method {
 	case http.MethodGet:
 		if name == "" {
-			respondList(w, r, s, func() []*corev1.ConfigMap { return s.config.Store.ConfigMaps(ns) }, configMapsToTable,
+			watch := r.URL.Query().Get("watch") == "true"
+			rv := s.rootCAConfigMapVersion(watch)
+			respondList(w, r, s, func() []*corev1.ConfigMap {
+				return s.configMapsWithRootCA(ns, s.config.Store.ConfigMaps(ns), rv)
+			}, configMapsToTable,
 				func(items []corev1.ConfigMap) *corev1.ConfigMapList {
 					return &corev1.ConfigMapList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"}, Items: items}
 				})
 		} else {
+			if name == kubeRootCAName {
+				cm := s.rootCAConfigMap(ns, s.rv())
+				if isTableRequest(r) {
+					encodeTable(w, configMapsToTable([]*corev1.ConfigMap{cm}, s.rv()))
+					return
+				}
+				encode(w, cm, http.StatusOK)
+				return
+			}
 			cm, err := s.config.Store.GetConfigMap(ns, name)
 			if err != nil {
 				s.respondStatus(w, http.StatusNotFound, "NotFound", "%s", err.Error())
@@ -2284,6 +2302,10 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 	case http.MethodPost:
 		var cm corev1.ConfigMap
 		if !s.decodeOrRespond(w, r, &cm) {
+			return
+		}
+		if cm.Name == kubeRootCAName {
+			s.rejectVirtualConfigMapWrite(w)
 			return
 		}
 		cm.APIVersion = "v1"
@@ -2336,6 +2358,10 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 		s.unlockAndRefreshCronJobs(unlock, ns, "", created.Name)
 		encode(w, created, http.StatusCreated)
 	case http.MethodPut:
+		if name == kubeRootCAName {
+			s.rejectVirtualConfigMapWrite(w)
+			return
+		}
 		unlock := s.lockObject("ConfigMap", ns, name)
 		defer unlock()
 		var cm corev1.ConfigMap
@@ -2388,6 +2414,10 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 		s.unlockAndRefreshCronJobs(unlock, ns, "", updated.Name)
 		encode(w, updated, http.StatusOK)
 	case http.MethodPatch:
+		if name == kubeRootCAName {
+			s.rejectVirtualConfigMapWrite(w)
+			return
+		}
 		unlock := s.lockObject("ConfigMap", ns, name)
 		defer unlock()
 		cm, err := s.config.Store.GetConfigMap(ns, name)
@@ -2465,6 +2495,10 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 		s.unlockAndRefreshCronJobs(unlock, ns, "", updated.Name)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
+		if name == kubeRootCAName {
+			s.rejectVirtualConfigMapWrite(w)
+			return
+		}
 		policy, ok := s.deletePropagation(w, r)
 		if !ok {
 			return
@@ -3598,7 +3632,9 @@ func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request, resou
 				return &corev1.PersistentVolumeClaimList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PersistentVolumeClaimList"}, Items: items}
 			})
 	case "configmaps":
-		respondList(w, r, s, s.config.Store.AllConfigMaps, configMapsToTable,
+		watch := r.URL.Query().Get("watch") == "true"
+		rv := s.rootCAConfigMapVersion(watch)
+		respondList(w, r, s, func() []*corev1.ConfigMap { return s.allConfigMapsWithRootCA(rv) }, configMapsToTable,
 			func(items []corev1.ConfigMap) *corev1.ConfigMapList {
 				return &corev1.ConfigMapList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMapList"}, Items: items}
 			})
@@ -7470,7 +7506,7 @@ func (s *Server) resolveEnvFrom(pod *corev1.Pod) (*corev1.Pod, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	s.writeWorkloadProjectedVolumes(pod.Namespace, pod.Name, &copied.Spec)
+	s.writeWorkloadProjectedVolumes(pod.Namespace, pod.Name, &copied.Spec, facts)
 	return copied, envFile, nil
 }
 
@@ -7493,7 +7529,7 @@ func (s *Server) resolvedJobEnv(job *batchv1.Job) (*batchv1.Job, string, error) 
 	if err != nil {
 		return nil, "", err
 	}
-	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), &resolved.Spec.Template.Spec)
+	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), &resolved.Spec.Template.Spec, facts)
 	return resolved, envFile, nil
 }
 
@@ -7517,7 +7553,7 @@ func (s *Server) resolvedCronJobEnv(cj *batchv1.CronJob) (*batchv1.CronJob, stri
 	if err != nil {
 		return nil, "", err
 	}
-	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), spec)
+	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), spec, facts)
 	return resolved, envFile, nil
 }
 
@@ -7621,7 +7657,7 @@ func (s *Server) resolveContainerEnv(ns string, containers []corev1.Container, s
 				continue
 			}
 			if ref := ev.ValueFrom.ConfigMapKeyRef; ref != nil {
-				cm, err := s.config.Store.GetConfigMap(ns, ref.Name)
+				cm, err := s.getConfigMap(ns, ref.Name)
 				v, ok := "", false
 				if err == nil {
 					v, ok = cm.Data[ref.Key]
@@ -7675,7 +7711,7 @@ func (s *Server) resolveContainerEnv(ns string, containers []corev1.Container, s
 		for _, ef := range c.EnvFrom {
 			prefix := ef.Prefix
 			if ef.ConfigMapRef != nil {
-				cm, err := s.config.Store.GetConfigMap(ns, ef.ConfigMapRef.Name)
+				cm, err := s.getConfigMap(ns, ef.ConfigMapRef.Name)
 				if err != nil {
 					if ef.ConfigMapRef.Optional != nil && *ef.ConfigMapRef.Optional {
 						continue

@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -33,6 +34,12 @@ const (
 
 	downwardLabelPrefix      = "metadata.labels['"
 	downwardAnnotationPrefix = "metadata.annotations['"
+
+	// Whole-map form fields. A downwardAPI volume can write a whole label or
+	// annotation map as one key="value" line per entry; the single-key form
+	// above writes one unquoted value.
+	downwardFieldMetadataLabelsMap      = "metadata.labels"
+	downwardFieldMetadataAnnotationsMap = "metadata.annotations"
 )
 
 var downwardEnvFieldPaths = []string{
@@ -56,6 +63,36 @@ var downwardEnvResourceFields = []string{
 	"requests.cpu",
 	"requests.memory",
 	"requests.ephemeral-storage",
+}
+
+// downwardVolumeFieldPaths are the ObjectFieldSelector paths Kubernetes
+// allows in a downwardAPI volume. Unlike env, a volume cannot expose the pod
+// status or the pod spec fields (status.podIP, status.hostIP, spec.nodeName,
+// spec.serviceAccountName); Kubernetes rejects them and so does q8s.
+var downwardVolumeFieldPaths = []string{
+	downwardFieldMetadataAnnotationsMap,
+	downwardFieldMetadataAnnots,
+	downwardFieldMetadataLabelsMap,
+	downwardFieldMetadataLabels,
+	downwardFieldMetadataName,
+	downwardFieldMetadataNamespace,
+	downwardFieldMetadataUID,
+}
+
+// downwardMapFile renders a whole label or annotation map the way Kubernetes
+// writes it into a downwardAPI file: one key="value" line per entry, keys
+// sorted, the value quoted with Go %q semantics.
+func downwardMapFile(values map[string]string) []byte {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	lines := make([]string, 0, len(keys))
+	for _, key := range keys {
+		lines = append(lines, fmt.Sprintf("%s=%q", key, values[key]))
+	}
+	return []byte(strings.Join(lines, "\n"))
 }
 
 // downwardQuotedList renders a supported-values list the way the Kubernetes
@@ -195,6 +232,88 @@ func validateEnvResourceFieldRef(field string, ref *corev1.ResourceFieldSelector
 	return nil
 }
 
+// validateDownwardAPIVolumeItems checks the items of a downwardAPI volume.
+// field is the location of the volume source (spec.volumes[0].downwardAPI or
+// a projected source) and prefixes the Kubernetes-style message.
+func validateDownwardAPIVolumeItems(field string, defaultMode *int32, items []corev1.DownwardAPIVolumeFile, spec *corev1.PodSpec, denied map[string]string) error {
+	if defaultMode != nil && (*defaultMode < 0 || *defaultMode > 0777) {
+		return fmt.Errorf("%s.defaultMode: Invalid value: %d: must be between 0 and 0777", field, *defaultMode)
+	}
+	containerNames := make(map[string]bool)
+	if spec != nil {
+		for _, c := range quadlet.AllContainers(spec) {
+			containerNames[c.Name] = true
+		}
+	}
+	for i := range items {
+		item := &items[i]
+		itemField := fmt.Sprintf("%s.items[%d]", field, i)
+		if _, err := quadlet.ProjectedVolumeItemPath(item.Path); err != nil {
+			return fmt.Errorf("%s.path: Invalid value: %q: %v", itemField, item.Path, err)
+		}
+		if item.Mode != nil && (*item.Mode < 0 || *item.Mode > 0777) {
+			return fmt.Errorf("%s.mode: Invalid value: %d: must be between 0 and 0777", itemField, *item.Mode)
+		}
+		switch {
+		case item.FieldRef != nil && item.ResourceFieldRef != nil:
+			return fmt.Errorf("%s: Forbidden: may not have more than one field specified at a time", itemField)
+		case item.FieldRef != nil:
+			if err := validateVolumeFieldRef(itemField+".fieldRef", item.FieldRef, denied); err != nil {
+				return err
+			}
+		case item.ResourceFieldRef != nil:
+			if err := validateVolumeResourceFieldRef(itemField+".resourceFieldRef", item.ResourceFieldRef, containerNames); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("%s: Required value: must specify one of: fieldRef, resourceFieldRef", itemField)
+		}
+	}
+	return nil
+}
+
+// validateVolumeFieldRef checks a downwardAPI volume fieldRef against the
+// paths Kubernetes allows in a volume. It rejects status.podIP and the other
+// env-only paths with the Kubernetes supported-values message.
+func validateVolumeFieldRef(field string, ref *corev1.ObjectFieldSelector, denied map[string]string) error {
+	if ref.APIVersion != "" && ref.APIVersion != "v1" {
+		return fmt.Errorf("%s.apiVersion: Invalid value: %q: not a valid version", field, ref.APIVersion)
+	}
+	if ref.FieldPath == "" {
+		return fmt.Errorf("%s.fieldPath: Required value: must specify a fieldPath", field)
+	}
+	supported := false
+	for _, candidate := range downwardVolumeFieldPaths {
+		if ref.FieldPath == candidate {
+			supported = true
+			break
+		}
+	}
+	if _, ok := downwardMapKey(ref.FieldPath, downwardLabelPrefix); ok {
+		supported = true
+	}
+	if _, ok := downwardMapKey(ref.FieldPath, downwardAnnotationPrefix); ok {
+		supported = true
+	}
+	if !supported {
+		return fmt.Errorf("%s.fieldPath: Unsupported value: %q: supported values: %s", field, ref.FieldPath, downwardQuotedList(downwardVolumeFieldPaths))
+	}
+	if reason, ok := denied[ref.FieldPath]; ok {
+		return fmt.Errorf("%s.fieldPath: Unsupported value: %q: %s", field, ref.FieldPath, reason)
+	}
+	return nil
+}
+
+// validateVolumeResourceFieldRef checks a downwardAPI volume
+// resourceFieldRef. Kubernetes requires containerName there, because a volume
+// has no implicit container context.
+func validateVolumeResourceFieldRef(field string, ref *corev1.ResourceFieldSelector, containerNames map[string]bool) error {
+	if ref.ContainerName == "" {
+		return fmt.Errorf("%s.containerName: Required value: must specify a containerName in a downwardAPI volume", field)
+	}
+	return validateEnvResourceFieldRef(field, ref, containerNames)
+}
+
 // cronJobPodSpecValidation rejects the downward API env field paths whose
 // value is only known when a CronJob run starts. A hostNetwork run pod always
 // reports the node InternalIP, so its pod address stays resolvable.
@@ -211,6 +330,10 @@ func cronJobPodSpecValidation(spec *corev1.PodSpec) podSpecValidation {
 	return podSpecValidation{
 		fieldPath: "spec.jobTemplate.spec.template.spec",
 		envDenied: denied,
+		volumeDenied: map[string]string{
+			downwardFieldMetadataName: "the pod name of a CronJob run is only known when the run starts",
+			downwardFieldMetadataUID:  "the pod UID of a CronJob run is only known when the run starts",
+		},
 	}
 }
 

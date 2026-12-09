@@ -73,7 +73,7 @@ See [Host access](rbac.md#host-access).
 | `services` | get, list, create, patch, delete | Allocates an immutable ClusterIP from the Service CIDR; ClusterIP DNAT and Service DNS; headless Services keep pod aliases; ingress backend resolution; never binds a host port except `type: NodePort` |
 | `endpoints` | get, list, watch | Read-only view derived from Services and Pods, short name `ep`; no object is stored; writes answer 405 |
 | `persistentvolumeclaims` | get, list, create, update, patch, delete | Named Podman volume; storageClass selects mount mode |
-| `configmaps` | get, list, create, update, patch, delete | Files at `{configDir}/{ns}/{name}/`; `data` and `binaryData` values, 1 MiB total |
+| `configmaps` | get, list, create, update, patch, delete | Files at `{configDir}/{ns}/{name}/`; `data` and `binaryData` values, 1 MiB total; every namespace also serves the virtual read-only `kube-root-ca.crt` |
 | `secrets` | get, list, create, patch, delete | Files at `{secretDir}/{ns}/{name}/` (mode 0600); `data` and `stringData` values, 1 MiB total |
 | `serviceaccounts` | get, list, create, update, patch, delete | Identity for pod credentials; no token Secrets |
 | `events` | get, list, watch | In-memory, last 500, server-generated |
@@ -604,8 +604,66 @@ spec:
 ### Pod volumes
 
 A Pod or pod template accepts these volume sources: `persistentVolumeClaim`,
-`configMap`, `secret`, `emptyDir` and `hostPath`. Any other source such as
-`nfs`, `projected`, `downwardAPI` or `csi` is rejected with 422.
+`configMap`, `secret`, `emptyDir`, `hostPath`, `projected` and `downwardAPI`.
+Any other source such as `nfs` or `csi` is rejected with 422.
+
+### Projected and downwardAPI volumes
+
+A `projected` volume materializes its `sources` into one directory, in source
+order. `configMap`, `secret` and `downwardAPI` sources are supported. When two
+sources name the same relative path the later source wins, as in Kubernetes.
+`items`, `defaultMode` and per-item `mode` are honoured; a source without
+`items` projects every ConfigMap or Secret key at its own name. A missing
+source object contributes no file (the mount can stay partly or completely
+empty), and `optional` is accepted. When any source is a `secret`, the whole
+directory follows the Secret rules: a 0700 Secret base and namespace directory
+and the per-workload directory below the Secret tree.
+
+A standalone `downwardAPI` volume, and a `downwardAPI` projection source,
+supports these item field paths:
+
+- `metadata.name`, `metadata.namespace` and `metadata.uid`;
+- `metadata.labels` and `metadata.annotations`, written as a whole-map file:
+one `key="value"` line per entry, keys sorted, the value quoted like Go `%q`;
+- `metadata.labels['<KEY>']` and `metadata.annotations['<KEY>']`, written as the
+single unquoted value;
+- `resourceFieldRef` for `limits.*` and `requests.*`. As in Kubernetes,
+`containerName` is required in a volume (it is optional in env).
+
+A Deployment instance gets its own instance pod name and UID, exactly like the
+downward API env values. The pod `status` and `spec` fields that env supports
+(`status.podIP`, `status.hostIP`, `spec.nodeName`, `spec.serviceAccountName`)
+are not allowed in a volume; they are rejected with 422 and the Kubernetes
+supported-values message. A CronJob's run pod name and UID are only known when
+the run starts, so those volume items are rejected like their env equivalents.
+
+When a ConfigMap or Secret source changes, every projected directory that reads
+it is rewritten. When a pod's labels or annotations change, the affected
+downwardAPI files are rewritten in the same PATCH request, without re-rendering
+or restarting the container. A Deployment pod-template change reaches the
+files through the replicas the update re-renders. Files are written with an
+atomic rename, so a container never reads a partial file.
+
+A `serviceAccountToken` projection source is accepted but writes **no file**:
+q8s deliberately has no bearer token. It is the pod's opt-in to the q8s
+workload credentials (the read-only workload mount and `KUBECONFIG` with the
+exec credential plugin), so the `kube-api-access` pattern works together with
+`automountServiceAccountToken: false`. `audience` and `expirationSeconds` are
+accepted and ignored. See
+[ServiceAccounts in pods](rbac.md#serviceaccounts-in-pods) for the credential
+mechanism. `clusterTrustBundle` and `podCertificate` sources are not supported
+and are rejected with 422.
+
+### The kube-root-ca.crt ConfigMap
+
+`kube-root-ca.crt` is a virtual, read-only ConfigMap present in every
+namespace. Its `data` contains one key, `ca.crt`, with the q8s CA certificate
+in PEM form. It has a deterministic UID and the namespace's creation
+timestamp, it is never stored in `store.json`, and it appears in every
+ConfigMap GET, LIST and watch. Writing, patching or deleting it answers 422
+with `kube-root-ca.crt is managed by q8s`. It can be mounted as a `configMap`
+volume or used as a `configMap` source in a `projected` volume; the files are
+rewritten on the next q8s start when the CA certificate changes.
 
 A `hostPath` volume is administrator-only host access, like a privileged
 container or `hostPID`: a non-administrator who creates, updates or
@@ -810,8 +868,11 @@ its pod IP, which is the node InternalIP). Labels and annotations resolve from
 the pod or pod template at render time; a later patch of a running pod's
 labels or annotations is not propagated into env, as in Kubernetes.
 
-A `downwardAPI` volume is still rejected with 422; only env `fieldRef` and
-`resourceFieldRef` are supported by this section.
+A `downwardAPI` volume supports its own field path rules, described under
+[Projected and downwardAPI volumes](#projected-and-downwardapi-volumes).
+The pod status and spec paths that env accepts are not allowed there. A pod
+label or annotation patch rewrites the mounted downwardAPI files, although a
+running container's env keeps the value it started with.
 
 ## Container lifecycle hooks
 

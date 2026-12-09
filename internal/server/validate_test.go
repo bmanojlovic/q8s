@@ -231,7 +231,7 @@ func TestValidateVolumesHostPath(t *testing.T) {
 					}},
 				}},
 			}
-			err := validateVolumes(spec)
+			err := validateVolumes(spec, nil)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -315,7 +315,7 @@ func TestValidateVolumesSubPath(t *testing.T) {
 			} else {
 				spec.Containers = []corev1.Container{container}
 			}
-			err := validateVolumes(spec)
+			err := validateVolumes(spec, nil)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)

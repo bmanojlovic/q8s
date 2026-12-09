@@ -62,7 +62,7 @@ func (s *Server) firstMissingEnvRef(ns string, containers []corev1.Container) (m
 				if optionalValue(ref.Optional) {
 					continue
 				}
-				cm, err := s.config.Store.GetConfigMap(ns, ref.Name)
+				cm, err := s.getConfigMap(ns, ref.Name)
 				if err != nil {
 					return configMapNotFoundMessage(ref.Name), true
 				}
@@ -92,7 +92,7 @@ func (s *Server) firstMissingEnvRef(ns string, containers []corev1.Container) (m
 				if optionalValue(ef.ConfigMapRef.Optional) {
 					continue
 				}
-				if _, err := s.config.Store.GetConfigMap(ns, ef.ConfigMapRef.Name); err != nil {
+				if _, err := s.getConfigMap(ns, ef.ConfigMapRef.Name); err != nil {
 					return configMapNotFoundMessage(ef.ConfigMapRef.Name), true
 				}
 			}
@@ -138,7 +138,7 @@ func (s *Server) firstMissingVolumeRef(ns string, spec *corev1.PodSpec) (message
 			if optionalValue(vol.ConfigMap.Optional) {
 				continue
 			}
-			cm, err := s.config.Store.GetConfigMap(ns, vol.ConfigMap.Name)
+			cm, err := s.getConfigMap(ns, vol.ConfigMap.Name)
 			if err != nil {
 				return configMapNotFoundMessage(vol.ConfigMap.Name), true
 			}
