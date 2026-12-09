@@ -5074,8 +5074,8 @@ func (s *Server) generateTraefikConfig(ing *networkingv1.Ingress) {
 			if rule.Host != "" {
 				ruleParts = append(ruleParts, fmt.Sprintf("Host(`%s`)", rule.Host))
 			}
-			if path.Path != "" && path.Path != "/" {
-				ruleParts = append(ruleParts, fmt.Sprintf("PathPrefix(`%s`)", path.Path))
+			if pathRule := ingressPathRule(path); pathRule != "" {
+				ruleParts = append(ruleParts, pathRule)
 			}
 			routerRule := "PathPrefix(`/`)"
 			if len(ruleParts) > 0 {
@@ -8476,4 +8476,25 @@ func (s *Server) waitForPreStopUnit(unit string) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+// ingressPathRule returns the Traefik path matcher for one Ingress path.
+// pathType Exact becomes Path(`p`), also for "/": dropping it would turn an
+// exact "/" into a catch-all for the whole host. Prefix and
+// ImplementationSpecific become PathPrefix(`p`), as in Traefik's own
+// Kubernetes Ingress provider; "/" (or no path) needs no matcher there.
+// Named deviation: PathPrefix matches by string, so Prefix "/foo" also
+// matches "/foobar", where Kubernetes matches whole path elements only.
+func ingressPathRule(path networkingv1.HTTPIngressPath) string {
+	p := path.Path
+	if path.PathType != nil && *path.PathType == networkingv1.PathTypeExact {
+		if p == "" {
+			p = "/"
+		}
+		return fmt.Sprintf("Path(`%s`)", p)
+	}
+	if p == "" || p == "/" {
+		return ""
+	}
+	return fmt.Sprintf("PathPrefix(`%s`)", p)
 }

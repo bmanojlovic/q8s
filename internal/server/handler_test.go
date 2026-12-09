@@ -5724,3 +5724,36 @@ func TestDeploymentMergePatchReplacesLists(t *testing.T) {
 		t.Fatalf("ports after merge patch = %+v, want hostPort 11884 and none", ports)
 	}
 }
+
+// TestIngressPathTypeRules pins pathType handling: an Exact "/" used to be
+// rendered as Host(...) alone, a catch-all for every path on the host.
+func TestIngressPathTypeRules(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, pathType, want string
+	}{
+		{"exact-root", "/", "Exact", "rule: \"Host(`example.com`) && Path(`/`)\""},
+		{"exact-sub", "/mail", "Exact", "rule: \"Host(`example.com`) && Path(`/mail`)\""},
+		{"prefix-root", "/", "Prefix", "rule: \"Host(`example.com`)\""},
+		{"prefix-sub", "/api", "Prefix", "rule: \"Host(`example.com`) && PathPrefix(`/api`)\""},
+		{"impl-sub", "/api", "ImplementationSpecific", "rule: \"Host(`example.com`) && PathPrefix(`/api`)\""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, traefikDir := ingressTestServer(t)
+			body := ingressBody("default", tc.name, "example.com", "myservice", 80)
+			rule := body["spec"].(map[string]interface{})["rules"].([]interface{})[0].(map[string]interface{})
+			p := rule["http"].(map[string]interface{})["paths"].([]interface{})[0].(map[string]interface{})
+			p["path"] = tc.path
+			p["pathType"] = tc.pathType
+			resp := post(t, ts.URL+"/apis/networking.k8s.io/v1/namespaces/default/ingresses", body)
+			assertStatus(t, resp, http.StatusCreated)
+			resp.Body.Close()
+			cfg, err := os.ReadFile(filepath.Join(traefikDir, "default_"+tc.name+".yaml"))
+			if err != nil {
+				t.Fatalf("traefik config not written: %v", err)
+			}
+			if !strings.Contains(string(cfg), tc.want) {
+				t.Fatalf("want %s in:\n%s", tc.want, cfg)
+			}
+		})
+	}
+}

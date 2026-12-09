@@ -69,6 +69,18 @@ http:
 
 File location: `~/.local/share/q8s/traefik/{namespace}_{name}.yaml`
 
+Path matchers follow `pathType`:
+
+| pathType | path | Traefik matcher |
+|---|---|---|
+| `Exact` | `/x` (also `/`) | `` Path(`/x`) ``: only that path |
+| `Prefix`, `ImplementationSpecific` | `/x` | `` PathPrefix(`/x`) `` |
+| `Prefix`, `ImplementationSpecific` | `/` | none: every path on the host |
+
+Deviation: `PathPrefix` matches by string, as in Traefik's own Kubernetes
+Ingress provider, so `Prefix` `/foo` also matches `/foobar`; Kubernetes
+matches whole path elements only.
+
 ## How it works
 
 ```
