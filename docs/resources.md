@@ -708,7 +708,8 @@ special, so podman fails to start the container when the source is missing,
 and that is the visible error.
 
 A Pod or Deployment replica that references a missing non-optional
-`configMap` or `secret` through `env[].valueFrom`, `envFrom[]` or a volume is
+`configMap` or `secret` through `env[].valueFrom`, `envFrom[]`, a volume or a
+`projected` volume source is
 stored and visible in `kubectl get pods`, but no quadlet or unit is written.
 Its STATUS is `CreateContainerConfigError` for an env reference and
 `ContainerCreating` for a volume, with the Kubernetes message (`secret

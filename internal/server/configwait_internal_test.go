@@ -400,3 +400,64 @@ func TestConfigRefWaitSecretVolumeDirectory(t *testing.T) {
 		t.Fatalf("unexpected Secret volume directory %q", got)
 	}
 }
+
+// TestConfigRefWaitMissingProjectedSource: a projected volume waits for its
+// non-optional Secret source like a plain secret volume (tic-2b41), while an
+// optional ConfigMap source and the virtual kube-root-ca.crt never hold it.
+func TestConfigRefWaitMissingProjectedSource(t *testing.T) {
+	st := store.New()
+	base := t.TempDir()
+	srv := &Server{config: Config{
+		Store:      st,
+		QuadletDir: t.TempDir(),
+		ConfigDir:  filepath.Join(base, "configmaps"),
+	}}
+	var starts []string
+	srv.startUnitHook = func(name string) { starts = append(starts, name) }
+	optional := true
+
+	postPodDirect(t, srv, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name:         "app",
+				Image:        "demo-app:1",
+				VolumeMounts: []corev1.VolumeMount{{Name: "bundle", MountPath: "/bundle"}},
+			}},
+			Volumes: []corev1.Volume{{
+				Name: "bundle",
+				VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+					Sources: []corev1.VolumeProjection{
+						{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "maybe"}, Optional: &optional}},
+						{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "creds"}, Items: []corev1.KeyToPath{{Key: "token", Path: "token"}}}},
+					},
+				}},
+			}},
+		},
+	})
+
+	path := filepath.Join(srv.config.QuadletDir, "default_app.container")
+	if fileExists(t, path) {
+		t.Fatalf("pod with a missing projected Secret source was rendered")
+	}
+	cwAssertPodWait(t, cwGetPod(t, st, "default", "app"), configWaitVolumeReason, `secret "creds" not found`)
+
+	// The Secret exists but lacks the listed key: still waiting.
+	cwCreateSecret(t, st, "default", "creds", map[string]string{"other": "x"})
+	srv.StartPodsWaitingForConfigRefs()
+	if fileExists(t, path) {
+		t.Fatalf("pod was rendered although the projected item key is missing")
+	}
+
+	if err := st.DeleteSecret("default", "creds"); err != nil {
+		t.Fatal(err)
+	}
+	cwCreateSecret(t, st, "default", "creds", map[string]string{"token": "value"})
+	srv.StartPodsWaitingForConfigRefs()
+	if !fileExists(t, path) {
+		t.Fatalf("pod was not rendered after its projected Secret source existed")
+	}
+	if want := []string{"default_app.service"}; !reflect.DeepEqual(starts, want) {
+		t.Fatalf("starts = %v, want %v", starts, want)
+	}
+}

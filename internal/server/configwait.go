@@ -118,40 +118,75 @@ func (s *Server) firstMissingVolumeRef(ns string, spec *corev1.PodSpec) (message
 		vol := &spec.Volumes[i]
 		switch {
 		case vol.Secret != nil:
-			if optionalValue(vol.Secret.Optional) {
-				continue
-			}
-			sec, err := s.config.Store.GetSecret(ns, vol.Secret.SecretName)
-			if err != nil {
-				return secretNotFoundMessage(vol.Secret.SecretName), true
-			}
-			for _, item := range vol.Secret.Items {
-				if _, found := sec.Data[item.Key]; found {
-					continue
-				}
-				if _, found := sec.StringData[item.Key]; found {
-					continue
-				}
-				return secretKeyMessage(item.Key, ns, vol.Secret.SecretName), true
+			if msg, missing := s.missingSecretSource(ns, vol.Secret.SecretName, vol.Secret.Optional, vol.Secret.Items); missing {
+				return msg, true
 			}
 		case vol.ConfigMap != nil:
-			if optionalValue(vol.ConfigMap.Optional) {
-				continue
+			if msg, missing := s.missingConfigMapSource(ns, vol.ConfigMap.Name, vol.ConfigMap.Optional, vol.ConfigMap.Items); missing {
+				return msg, true
 			}
-			cm, err := s.getConfigMap(ns, vol.ConfigMap.Name)
-			if err != nil {
-				return configMapNotFoundMessage(vol.ConfigMap.Name), true
-			}
-			for _, item := range vol.ConfigMap.Items {
-				if _, found := cm.Data[item.Key]; found {
-					continue
+		case vol.Projected != nil:
+			// A projected volume waits for its non-optional Secret and
+			// ConfigMap sources exactly like the plain volumes do; the
+			// kubelet does not mount it half-filled either.
+			for _, src := range vol.Projected.Sources {
+				if src.Secret != nil {
+					if msg, missing := s.missingSecretSource(ns, src.Secret.Name, src.Secret.Optional, src.Secret.Items); missing {
+						return msg, true
+					}
 				}
-				if _, found := cm.BinaryData[item.Key]; found {
-					continue
+				if src.ConfigMap != nil {
+					if msg, missing := s.missingConfigMapSource(ns, src.ConfigMap.Name, src.ConfigMap.Optional, src.ConfigMap.Items); missing {
+						return msg, true
+					}
 				}
-				return configMapKeyMessage(item.Key, ns, vol.ConfigMap.Name), true
 			}
 		}
+	}
+	return "", false
+}
+
+// missingSecretSource reports why a non-optional Secret volume source (plain
+// or projected) cannot be resolved yet: the Secret or one of its items is
+// missing.
+func (s *Server) missingSecretSource(ns, name string, optional *bool, items []corev1.KeyToPath) (string, bool) {
+	if optionalValue(optional) {
+		return "", false
+	}
+	sec, err := s.config.Store.GetSecret(ns, name)
+	if err != nil {
+		return secretNotFoundMessage(name), true
+	}
+	for _, item := range items {
+		if _, found := sec.Data[item.Key]; found {
+			continue
+		}
+		if _, found := sec.StringData[item.Key]; found {
+			continue
+		}
+		return secretKeyMessage(item.Key, ns, name), true
+	}
+	return "", false
+}
+
+// missingConfigMapSource is missingSecretSource for a ConfigMap source. The
+// virtual kube-root-ca.crt resolves through getConfigMap like a stored one.
+func (s *Server) missingConfigMapSource(ns, name string, optional *bool, items []corev1.KeyToPath) (string, bool) {
+	if optionalValue(optional) {
+		return "", false
+	}
+	cm, err := s.getConfigMap(ns, name)
+	if err != nil {
+		return configMapNotFoundMessage(name), true
+	}
+	for _, item := range items {
+		if _, found := cm.Data[item.Key]; found {
+			continue
+		}
+		if _, found := cm.BinaryData[item.Key]; found {
+			continue
+		}
+		return configMapKeyMessage(item.Key, ns, name), true
 	}
 	return "", false
 }
