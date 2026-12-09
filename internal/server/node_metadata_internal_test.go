@@ -514,3 +514,26 @@ func TestNodeSelectorMatches(t *testing.T) {
 		})
 	}
 }
+
+// A PUT of the whole node ignores status, as in Kubernetes: the node status is
+// live, so a body read a moment ago must not be refused for it.
+func TestNodePutIgnoresStatus(t *testing.T) {
+	srv, _ := newReviewServer(t)
+	current := getSyntheticNode(t, srv)
+	sent := current.DeepCopy()
+	sent.ResourceVersion = ""
+	sent.Labels["example.com/y"] = "2"
+	sent.Status.NodeInfo.KernelVersion = "stale-kernel"
+	body, err := json.Marshal(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := nodeWrite(t, srv, http.MethodPut, "/api/v1/nodes/"+nodeName(), "application/json", string(body))
+	updated := decodeNodeResponse(t, rec)
+	if updated.Labels["example.com/y"] != "2" {
+		t.Fatalf("PUT labels = %v, want example.com/y=2", updated.Labels)
+	}
+	if updated.Status.NodeInfo.KernelVersion == "stale-kernel" {
+		t.Fatal("PUT changed the node status")
+	}
+}

@@ -384,10 +384,10 @@ func (s *Server) handleNodeWrite(w http.ResponseWriter, r *http.Request, name st
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", nodeMetadataOnlyMessage)
 			return
 		}
-		if hasStatus && !equality.Semantic.DeepEqual(current.Status, updated.Status) {
-			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", nodeMetadataOnlyMessage)
-			return
-		}
+		// As in Kubernetes, a PUT of the main resource ignores status: it
+		// changes only through the status subresource. The node status is
+		// live (heartbeat, free memory), so a body read a moment ago would
+		// otherwise be refused at random.
 		desired = current.DeepCopy()
 		if meta, ok := raw["metadata"].(map[string]interface{}); ok {
 			_, labelsPresent = meta["labels"]
