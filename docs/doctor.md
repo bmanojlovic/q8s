@@ -459,6 +459,27 @@ podman cannot list or inspect the networks, the check is informational and
 says `skipped: <reason>`. Rootful mode does not run this check because
 aardvark-dns runs in the host network namespace there.
 
+### `aardvark-dns`
+
+Rootless only. A rootless network namespace can be recreated (all containers
+stopped, pasta exits, a new pasta and netns come up) while an aardvark-dns
+process from the old namespace survives. netavark then sees the old pid alive
+and starts no new aardvark-dns, so Service names on q8s bridge networks do not
+resolve.
+
+The check reads
+`/run/user/<uid>/containers/networks/rootless-netns/rootless-netns-conn.pid`
+and
+`/run/user/<uid>/containers/networks/aardvark-dns/aardvark.pid`, then compares
+the process start times from `/proc/<pid>/stat`. An aardvark-dns that is gone,
+was replaced by another program with the same pid, or started before the
+current pasta is a warn. No netns, no aardvark pid file, or an aardvark-dns
+that started with or after the current pasta is ok.
+
+`q8s serve` replaces a stale process on its next sync pass. By hand, kill the
+reported pid and restart one q8s pod unit so netavark starts a fresh
+aardvark-dns in the current netns. Never run `podman network reload`.
+
 ## Summary
 
 The five summary lines are always present and are derived from the checks:

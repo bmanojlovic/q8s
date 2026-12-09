@@ -260,6 +260,7 @@ func Run(env Env) Report {
 	r.Checks = append(r.Checks, checkNetworks(env))
 	if !env.Rootful {
 		r.Checks = append(r.Checks, checkNetworkDNS(env))
+		r.Checks = append(r.Checks, checkAardvark(env))
 	}
 	r.Checks = append(r.Checks, checkOrphanedEnvFiles(env))
 	r.Checks = append(r.Checks, checkHookBinary(env))
@@ -1483,6 +1484,31 @@ func checkNetworkDNS(env Env) Check {
 	}
 	c.Loss = "external lookups from pods on these networks time out when the host resolver is a loopback address; Service and pod names still resolve. A q8s restart adds the forwarder automatically."
 	c.Fix = strings.Join(fix, "\n")
+	return c
+}
+
+// checkAardvark reports a rootless aardvark-dns process that survived a
+// recreated rootless network namespace. netavark then leaves the old process
+// in place instead of starting a new one, and Service names on q8s bridge
+// networks stop resolving. Rootful mode has no rootless netns and does not run
+// this check.
+func checkAardvark(env Env) Check {
+	c := Check{ID: "aardvark-dns", Title: "aardvark-dns"}
+	status := svcnet.CheckAardvark(svcnet.RootlessNetworksRunDir(env.UID), env.readFile, env.readDir)
+	if !status.Stale {
+		c.Status = StatusOK
+		c.Detail = "no stale aardvark-dns process"
+		c.Gain = "Service names resolve on every q8s bridge network"
+		return c
+	}
+	c.Status = StatusWarn
+	c.Detail = status.Reason
+	c.Loss = "Service names on q8s bridge networks do not resolve until aardvark-dns runs in the current rootless network namespace"
+	if status.Running {
+		c.Fix = fmt.Sprintf("q8s serve replaces it on its next sync pass; by hand: kill %d and restart one q8s pod unit (never `podman network reload`)", status.AardvarkPID)
+	} else {
+		c.Fix = "q8s serve replaces it on its next sync pass; by hand: restart one q8s pod unit (never `podman network reload`)"
+	}
 	return c
 }
 

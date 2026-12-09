@@ -31,6 +31,8 @@ type ContainerInfo struct {
 	Labels    map[string]string `json:"Labels"`
 	// Pod is the ID of the Podman pod the container belongs to, "" if none.
 	Pod string `json:"Pod"`
+	// Networks are the Podman network names the container is attached to.
+	Networks []string `json:"Networks"`
 }
 
 func (c ContainerInfo) Name() string {

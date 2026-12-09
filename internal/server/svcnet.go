@@ -65,9 +65,12 @@ func (s *Server) ApplyServiceNetwork(ctx context.Context) {
 // touches the host only when something changed or the nft table disappeared
 // (a recreated netns). The rootless Service proxy is diffed from the store on
 // the same pass; it opens nothing when the desired set is unchanged.
+// CheckStaleAardvark looks for an aardvark-dns process from an older rootless
+// netns and repairs it in the background.
 func (s *Server) SyncServiceNetwork() {
 	s.scheduleServiceNetwork("")
 	s.SyncServiceProxy()
+	s.CheckStaleAardvark()
 }
 
 // serviceNetworkChanged schedules an apply after a Service write or a pod

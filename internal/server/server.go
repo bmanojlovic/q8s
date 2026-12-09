@@ -148,6 +148,9 @@ type Server struct {
 	hostLoopbackWarn sync.Once
 	// svcProxy owns the rootless Service proxy listeners and helper lifecycle.
 	svcProxy svcProxyState
+	// aardvark guards the stale rootless aardvark-dns check and repair; see
+	// aardvark.go.
+	aardvark aardvarkState
 	// workloadCreds reuses the certificate issued per workload object; see
 	// workloadCredCache in workload.go.
 	workloadCreds workloadCredCache
