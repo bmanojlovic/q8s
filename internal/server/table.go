@@ -299,6 +299,7 @@ var endpointsColumns = []columnDef{
 	{Name: "Age", Type: "string", Description: "Time since creation", Priority: 0},
 }
 
+//lint:ignore SA1019 q8s serves core/v1 Endpoints on purpose (see endpoints.go).
 func endpointsToTable(endpoints []*corev1.Endpoints, rv string) *table {
 	t := newTable(rv, endpointsColumns)
 	for _, ep := range endpoints {
@@ -316,6 +317,8 @@ func endpointsToTable(endpoints []*corev1.Endpoints, rv string) *table {
 
 // endpointsCell renders ready ip:port pairs the way kubectl does, showing at
 // most three and then a "+ N more..." entry.
+//
+//lint:ignore SA1019 q8s serves core/v1 Endpoints on purpose (see endpoints.go).
 func endpointsCell(ep *corev1.Endpoints) string {
 	var values []string
 	for _, subset := range ep.Subsets {

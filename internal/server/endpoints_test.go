@@ -1,3 +1,5 @@
+//lint:file-ignore SA1019 q8s serves core/v1 Endpoints on purpose: clients such as external-dns still read them.
+
 package server_test
 
 import (
