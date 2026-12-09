@@ -280,7 +280,13 @@ func TestNodePutFullObjectKeepsMetadata(t *testing.T) {
 		current.Labels = make(map[string]string)
 	}
 	current.Labels["example.com/x"] = "1"
-	body, err := json.Marshal(current)
+	// The node's resourceVersion follows its live content (heartbeat times,
+	// free memory and disk), so on a busy machine it can move between the GET
+	// and the PUT. This test is about metadata, not the optimistic lock: send
+	// an unconditional update.
+	sent := current.DeepCopy()
+	sent.ResourceVersion = ""
+	body, err := json.Marshal(sent)
 	if err != nil {
 		t.Fatal(err)
 	}
