@@ -248,8 +248,13 @@ func (s *Server) listCustomResources(w http.ResponseWriter, r *http.Request, def
 		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "unable to parse labelSelector: %s", err.Error())
 		return
 	}
+	fieldSel, err := parseFieldSelector(r.URL.Query().Get("fieldSelector"), "")
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		return
+	}
 	items := s.config.CRStore.ListObjects(def.Group, def.Plural, namespace)
-	items = filterCustomObjects(items, r, labelSel)
+	items = filterCustomObjects(items, labelSel, fieldSel)
 	rv := s.config.CRStore.ResourceVersionString()
 	if isTableRequest(r) {
 		encodeTable(w, customResourcesToTable(def, version, items, rv))
@@ -517,9 +522,8 @@ func normalizeCustomObject(obj *unstructured.Unstructured, group, version, kind 
 	obj.SetKind(kind)
 }
 
-func filterCustomObjects(items []*unstructured.Unstructured, r *http.Request, labelSel k8slabels.Selector) []*unstructured.Unstructured {
-	fieldReqs := parseFieldSelector(r.URL.Query().Get("fieldSelector"))
-	if labelSel.Empty() && len(fieldReqs) == 0 {
+func filterCustomObjects(items []*unstructured.Unstructured, labelSel k8slabels.Selector, fieldSel fieldSelector) []*unstructured.Unstructured {
+	if labelSel.Empty() && fieldSel.empty() {
 		return items
 	}
 	out := make([]*unstructured.Unstructured, 0, len(items))
@@ -527,7 +531,7 @@ func filterCustomObjects(items []*unstructured.Unstructured, r *http.Request, la
 		if !matchesSelector(item.GetLabels(), labelSel) {
 			continue
 		}
-		if len(fieldReqs) > 0 && !matchesFields(item, fieldReqs) {
+		if !fieldSel.matches(item) {
 			continue
 		}
 		out = append(out, item)
@@ -555,6 +559,11 @@ func (s *Server) serveCustomWatch(w http.ResponseWriter, r *http.Request, def *c
 		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "unable to parse labelSelector: %s", err.Error())
 		return
 	}
+	fieldSel, err := parseFieldSelector(q.Get("fieldSelector"), "")
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		return
+	}
 	sendInitial := q.Get("sendInitialEvents") == "true"
 	events, err := s.config.CRStore.Watch(r.Context(), def.Group, def.Plural, namespace, crstore.WatchOptions{
 		StartRV:           startRV,
@@ -580,7 +589,6 @@ func (s *Server) serveCustomWatch(w http.ResponseWriter, r *http.Request, def *c
 	if flusher != nil {
 		flusher.Flush()
 	}
-	fieldReqs := parseFieldSelector(q.Get("fieldSelector"))
 	tableWatch := isTableRequest(r)
 	wroteColumns := false
 	enc := json.NewEncoder(w)
@@ -603,7 +611,7 @@ func (s *Server) serveCustomWatch(w http.ResponseWriter, r *http.Request, def *c
 				if !matchesSelector(ev.Object.GetLabels(), labelSel) {
 					continue
 				}
-				if len(fieldReqs) > 0 && !matchesFields(ev.Object, fieldReqs) {
+				if !fieldSel.matches(ev.Object) {
 					continue
 				}
 			}

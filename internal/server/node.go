@@ -296,15 +296,29 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	fieldSel, err := parseFieldSelector(r.URL.Query().Get("fieldSelector"), "Node")
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		return
+	}
 	node := s.nodeObject()
+	matched := fieldSel.matches(node)
 	if isTableRequest(r) {
+		if !matched {
+			encodeTable(w, newTable(node.ResourceVersion, nodeColumns))
+			return
+		}
 		encodeTable(w, nodeToTable(node, node.ResourceVersion))
 		return
+	}
+	items := []corev1.Node{}
+	if matched {
+		items = append(items, *node)
 	}
 	encode(w, &corev1.NodeList{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
 		ListMeta: metav1.ListMeta{ResourceVersion: node.ResourceVersion},
-		Items:    []corev1.Node{*node},
+		Items:    items,
 	}, http.StatusOK)
 }
 
@@ -565,7 +579,11 @@ func (s *Server) serveNodeWatch(w http.ResponseWriter, r *http.Request, name str
 	}
 	sendInitial := q.Get("sendInitialEvents") == "true"
 	startWithInitial := q.Get("resourceVersion") == "0" || sendInitial
-	fieldReqs := parseFieldSelector(q.Get("fieldSelector"))
+	fieldSel, err := parseFieldSelector(q.Get("fieldSelector"), "Node")
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		return
+	}
 	tableWatch := isTableRequest(r)
 
 	initial := s.nodeObject()
@@ -577,7 +595,7 @@ func (s *Server) serveNodeWatch(w http.ResponseWriter, r *http.Request, name str
 		if name != "" && node.Name != name {
 			return false
 		}
-		return matchesFields(node, fieldReqs)
+		return fieldSel.matches(node)
 	}
 
 	w.Header().Set("Content-Type", "application/json")

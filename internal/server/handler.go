@@ -29,6 +29,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	jsonser "k8s.io/apimachinery/pkg/runtime/serializer/json"
@@ -342,52 +343,6 @@ type watchItem[Item any] interface {
 	metav1.Object
 }
 
-// fieldReq is one metadata.name / metadata.namespace term of a fieldSelector.
-type fieldReq struct {
-	field, value string
-	not          bool
-}
-
-// parseFieldSelector keeps the metadata.name and metadata.namespace terms of
-// a fieldSelector ("a=b", "a==b", "a!=b", comma separated). Other fields
-// (spec.nodeName, status.phase) are ignored as before: there is one node, and
-// ignoring a phase filter only returns more than asked. kubectl run waits for
-// its pod with metadata.name=<pod>; without this filter any other running
-// pod in the namespace satisfied that wait.
-func parseFieldSelector(sel string) []fieldReq {
-	var reqs []fieldReq
-	for _, term := range strings.Split(sel, ",") {
-		var req fieldReq
-		var ok bool
-		if req.field, req.value, ok = strings.Cut(term, "!="); ok {
-			req.not = true
-		} else if req.field, req.value, ok = strings.Cut(term, "=="); !ok {
-			if req.field, req.value, ok = strings.Cut(term, "="); !ok {
-				continue
-			}
-		}
-		req.field = strings.TrimSpace(req.field)
-		req.value = strings.TrimSpace(req.value)
-		if req.field == "metadata.name" || req.field == "metadata.namespace" {
-			reqs = append(reqs, req)
-		}
-	}
-	return reqs
-}
-
-func matchesFields(o metav1.Object, reqs []fieldReq) bool {
-	for _, req := range reqs {
-		got := o.GetName()
-		if req.field == "metadata.namespace" {
-			got = o.GetNamespace()
-		}
-		if (got == req.value) == req.not {
-			return false
-		}
-	}
-	return true
-}
-
 // respondList handles the table/list/watch response pattern common to all
 // list endpoints. listFn is called once for a plain list or table response;
 // for a watch request (?watch=true) it is called repeatedly to diff
@@ -451,13 +406,20 @@ func respondListCompare[Item any, PI watchItem[Item], List runtime.Object](
 			return filtered
 		}
 	}
-	if reqs := parseFieldSelector(r.URL.Query().Get("fieldSelector")); len(reqs) > 0 {
+	gvk := makeList(nil).GetObjectKind().GroupVersionKind()
+	gvk.Kind = strings.TrimSuffix(gvk.Kind, "List")
+	fieldSel, err := parseFieldSelector(r.URL.Query().Get("fieldSelector"), gvk.Kind)
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		return
+	}
+	if !fieldSel.empty() {
 		inner := listFn
 		listFn = func() []PI {
 			all := inner()
 			filtered := make([]PI, 0, len(all))
 			for _, item := range all {
-				if matchesFields(item, reqs) {
+				if fieldSel.matches(item) {
 					filtered = append(filtered, item)
 				}
 			}
@@ -465,8 +427,6 @@ func respondListCompare[Item any, PI watchItem[Item], List runtime.Object](
 		}
 	}
 	if r.URL.Query().Get("watch") == "true" {
-		gvk := makeList(nil).GetObjectKind().GroupVersionKind()
-		gvk.Kind = strings.TrimSuffix(gvk.Kind, "List")
 		serveWatch(w, r, s, listFn, toTable, gvk.GroupVersion().String(), gvk.Kind, same)
 		return
 	}
@@ -3099,21 +3059,20 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, ns string)
 }
 
 // eventInvolvedObjectFilter keeps the involvedObject.name, .namespace and
-// .kind terms of an events fieldSelector; kubectl describe selects an
-// object's events with them. involvedObject.uid is ignored: q8s records some
-// events before the object's UID is known, and name plus kind is unique.
+// .kind equality terms of an events fieldSelector; kubectl describe selects an
+// object's events with them. It is an early filter only: respondList validates
+// the whole selector and applies every other supported event field.
+// involvedObject.uid is ignored: q8s records some events before the object's
+// UID is known, and name plus kind is unique.
 func eventInvolvedObjectFilter(sel string) map[string]string {
 	terms := map[string]string{}
-	for _, term := range strings.Split(sel, ",") {
-		field, value, ok := strings.Cut(term, "==")
-		if !ok {
-			if field, value, ok = strings.Cut(term, "="); !ok || strings.HasSuffix(field, "!") {
-				continue
-			}
-		}
-		switch field = strings.TrimSpace(field); field {
-		case "involvedObject.name", "involvedObject.namespace", "involvedObject.kind":
-			terms[field] = strings.TrimSpace(value)
+	parsed, err := fields.ParseSelector(sel)
+	if err != nil {
+		return terms
+	}
+	for _, field := range []string{"involvedObject.name", "involvedObject.namespace", "involvedObject.kind"} {
+		if value, found := parsed.RequiresExactMatch(field); found {
+			terms[field] = value
 		}
 	}
 	return terms

@@ -365,7 +365,8 @@ with the `k8s.io/initial-events-end` bookmark. While a watch is open the node
 is rebuilt at a short interval (and whenever the store changes), and a content
 change is sent as `MODIFIED`. Bookmarks are sent periodically when
 `allowWatchBookmarks=true`, `timeoutSeconds` is honored, `fieldSelector`
-filters on `metadata.name`, and Table watches serve `kubectl get nodes -w`.
+filters on `metadata.name` and `spec.unschedulable`, and Table watches serve
+`kubectl get nodes -w`.
 No polling runs when no node watch is open.
 
 ## Version endpoint

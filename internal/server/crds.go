@@ -136,6 +136,11 @@ func withEmbeddedCRDStatus(items []map[string]interface{}) []map[string]interfac
 }
 
 func (s *Server) listCRDs(w http.ResponseWriter, r *http.Request) {
+	fieldSel, err := parseFieldSelector(r.URL.Query().Get("fieldSelector"), "")
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		return
+	}
 	items, ok := s.embeddedCRDItems(w)
 	if !ok {
 		return
@@ -143,7 +148,7 @@ func (s *Server) listCRDs(w http.ResponseWriter, r *http.Request) {
 	for _, obj := range s.config.CRStore.ListCRDs() {
 		items = append(items, obj.Object)
 	}
-	items = filterCRDItems(items, parseFieldSelector(r.URL.Query().Get("fieldSelector")))
+	items = filterCRDItems(items, fieldSel)
 	rv := s.config.CRStore.ResourceVersionString()
 	if isTableRequest(r) {
 		encodeTable(w, crdsToTable(items, rv))
@@ -434,6 +439,11 @@ func (s *Server) serveCRDWatch(w http.ResponseWriter, r *http.Request) {
 			startRV = n
 		}
 	}
+	fieldSel, err := parseFieldSelector(q.Get("fieldSelector"), "")
+	if err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		return
+	}
 	events, err := s.config.CRStore.Watch(r.Context(), "apiextensions.k8s.io", "customresourcedefinitions", "", crstore.WatchOptions{
 		StartRV:           startRV,
 		NoStartRV:         !hasRV,
@@ -463,13 +473,12 @@ func (s *Server) serveCRDWatch(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	// kubectl wait crd/<name> watches with fieldSelector=metadata.name=<name>;
 	// without the filter it saw the other CRDs and reported NotFound.
-	fieldReqs := parseFieldSelector(q.Get("fieldSelector"))
 	initial := (hasRV && startRV == 0) || q.Get("sendInitialEvents") == "true"
 	if initial {
 		// The embedded Traefik CRDs never change, so they are not part of the
 		// event history. They still belong in the initial watch state.
 		if items, ok := s.embeddedCRDItemsNoWrite(); ok {
-			for _, item := range filterCRDItems(items, fieldReqs) {
+			for _, item := range filterCRDItems(items, fieldSel) {
 				rv := s.config.CRStore.ResourceVersionString()
 				if md, ok := item["metadata"].(map[string]interface{}); ok {
 					md["resourceVersion"] = rv
@@ -505,7 +514,7 @@ func (s *Server) serveCRDWatch(w http.ResponseWriter, r *http.Request) {
 			if tableWatch && ev.Type == "BOOKMARK" {
 				continue
 			}
-			if ev.Type != "BOOKMARK" && len(fieldReqs) > 0 && !matchesFields(ev.Object, fieldReqs) {
+			if ev.Type != "BOOKMARK" && !fieldSel.matches(ev.Object) {
 				continue
 			}
 			var raw []byte
@@ -562,15 +571,15 @@ func crdMetadata(item map[string]interface{}) metav1.ObjectMeta {
 	return meta
 }
 
-// filterCRDItems keeps the CRD documents that match the metadata.name and
-// metadata.namespace terms of a fieldSelector.
-func filterCRDItems(items []map[string]interface{}, reqs []fieldReq) []map[string]interface{} {
-	if len(reqs) == 0 {
+// filterCRDItems keeps the CRD documents that match the fieldSelector. CRDs
+// support only metadata.name and metadata.namespace.
+func filterCRDItems(items []map[string]interface{}, fieldSel fieldSelector) []map[string]interface{} {
+	if fieldSel.empty() {
 		return items
 	}
 	out := make([]map[string]interface{}, 0, len(items))
 	for _, item := range items {
-		if matchesFields(&unstructured.Unstructured{Object: item}, reqs) {
+		if fieldSel.matches(&unstructured.Unstructured{Object: item}) {
 			out = append(out, item)
 		}
 	}

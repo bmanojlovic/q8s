@@ -125,9 +125,9 @@ rebuilt at a short interval, so a change to its conditions, addresses,
 capacity or allocatable resources, pod CIDRs or labels arrives as `MODIFIED`.
 With no watcher there is no polling. `allowWatchBookmarks=true` adds periodic
 `BOOKMARK` events, `timeoutSeconds` closes the stream, and `fieldSelector`
-matches `metadata.name`. A watch on `/api/v1/nodes/<name>?watch=true` is the
-same stream restricted to that node, and `kubectl get nodes -w` uses Table
-watch events.
+matches `metadata.name` and `spec.unschedulable`. A watch on
+`/api/v1/nodes/<name>?watch=true` is the same stream restricted to that node,
+and `kubectl get nodes -w` uses Table watch events.
 
 The node's `resourceVersion` advances only when the object content changes.
 Repeated reads of an unchanged node return the same version, so a client can
@@ -1219,6 +1219,36 @@ The embedded Traefik CRD list remains so clients that build type information
 from CRD schemas (Terraform's `kubernetes_manifest`, for example) can plan
 Traefik Middleware, TLSOption and IngressRouteTCP objects.
 
+## Field selectors
+
+List and watch requests accept `fieldSelector`, parsed with the Kubernetes
+field selector parser. The operators `=`, `==` and `!=` work on every
+supported field. An empty value selects everything. A malformed value, or a
+term on a field the kind does not support, answers 400 BadRequest with the
+message `field label not supported: <field>` for an unsupported field, as
+kube-apiserver does.
+
+Every kind supports `metadata.name` and `metadata.namespace`. In addition:
+
+| Kind | Supported fields |
+|---|---|
+| Pod | `spec.nodeName`, `spec.restartPolicy`, `spec.schedulerName`, `spec.serviceAccountName`, `spec.hostNetwork` (`true`/`false`), `status.phase`, `status.podIP`, `status.nominatedNodeName` |
+| Secret | `type` |
+| Namespace | `status.phase` |
+| Node | `spec.unschedulable` (`true`/`false`) |
+| Job | `status.successful` (decimal string) |
+| ReplicaSet | `status.replicas` (decimal string) |
+| Event | `involvedObject.kind`, `involvedObject.namespace`, `involvedObject.name`, `involvedObject.uid`, `involvedObject.apiVersion`, `involvedObject.resourceVersion`, `involvedObject.fieldPath`, `reason`, `reportingComponent`, `source`, `type` |
+
+Events accept `involvedObject.uid`, `involvedObject.resourceVersion` and
+`involvedObject.fieldPath` but do not filter on them, because q8s records some
+events before the object's UID is known. This keeps `kubectl describe pod`
+working: it selects an object's events with `involvedObject.name`,
+`involvedObject.namespace` and `involvedObject.uid`.
+
+Custom resources and CustomResourceDefinitions support only `metadata.name`
+and `metadata.namespace`; any other field answers 400.
+
 ## Pod subresources
 
 | Subresource | kubectl command | Notes |
@@ -1232,6 +1262,7 @@ Traefik Middleware, TLSOption and IngressRouteTCP objects.
 
 - **Watch**: all list endpoints support `?watch=true` (kubectl get -w, Freelens, k9s)
 - **Label selectors**: `key=value`, `key==value`, `key!=value`, `key`, `!key` on all list endpoints
+- **Field selectors**: the Kubernetes field label sets per kind (see [Field selectors](#field-selectors)); an unsupported field answers 400 instead of returning every object
 - **Patch**: JSON merge patch and strategic merge patch (array-merge-by-name for containers/env/volumes); RFC 6902 JSON Patch (`application/json-patch+json`) on all resources; Terraform's provider patches Secret `data` keys and container/spec changes this way
 - **Server-side apply**: `PATCH` with `Content-Type: application/apply-patch+yaml` is translated to a create or merge patch. q8s has no managed fields, so apply uses a single-manager model: the applier owns `spec`, `data`, `binaryData`, `stringData`, `metadata.labels` and `metadata.annotations`. `fieldManager` and `force` are accepted and ignored. Server-side apply honours
 `dryRun=All` on new and existing objects.
