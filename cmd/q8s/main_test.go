@@ -1590,6 +1590,28 @@ func TestParseInstallArgsCertificateFlags(t *testing.T) {
 	}
 }
 
+func TestParseInstallArgsPodSecurityDefault(t *testing.T) {
+	for _, args := range [][]string{
+		{"--pod-security-default", "restricted"},
+		{"--pod-security-default=restricted"},
+	} {
+		cfg, err := parseInstallArgs(args, 6443)
+		if err != nil {
+			t.Fatalf("parseInstallArgs(%v): %v", args, err)
+		}
+		if cfg.PodSecurity.Enforce != "restricted" {
+			t.Errorf("parseInstallArgs(%v) enforce = %q, want restricted", args, cfg.PodSecurity.Enforce)
+		}
+	}
+
+	if _, err := parseInstallArgs([]string{"--pod-security-default=nope"}, 6443); err == nil {
+		t.Fatal("an invalid --pod-security-default was accepted")
+	}
+	if _, err := parseInstallArgs([]string{"--pod-security-default"}, 6443); err == nil {
+		t.Fatal("--pod-security-default without a value was accepted")
+	}
+}
+
 func TestParseInstallArgsRejectsRegenerateCerts(t *testing.T) {
 	_, err := parseInstallArgs([]string{"--regenerate-certs"}, 6443)
 	if err == nil {

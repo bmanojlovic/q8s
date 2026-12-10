@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"q8s/internal/names"
 	"q8s/internal/store"
 )
 
@@ -33,6 +34,21 @@ func hostAccessPod(name, namespace string) *corev1.Pod {
 			Containers: []corev1.Container{{Name: "main", Image: "nginx:1.25"}},
 		},
 	}
+}
+
+// restrictedPod is a pod that satisfies the restricted Pod Security level.
+func restrictedPod(name, namespace string) *corev1.Pod {
+	pod := hostAccessPod(name, namespace)
+	nonRoot := true
+	pod.Spec.SecurityContext = &corev1.PodSecurityContext{
+		RunAsNonRoot:   &nonRoot,
+		SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}
+	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
+		AllowPrivilegeEscalation: boolPtr(false),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+	}
+	return pod
 }
 
 func privilegedPod(name, namespace string) *corev1.Pod {
@@ -62,7 +78,7 @@ func hostUsersPod(name, namespace string) *corev1.Pod {
 func sysctlPod(name, namespace string) *corev1.Pod {
 	pod := hostAccessPod(name, namespace)
 	pod.Spec.SecurityContext = &corev1.PodSecurityContext{
-		Sysctls: []corev1.Sysctl{{Name: "net.ipv4.tcp_rmem", Value: "4096 87380 6291456"}},
+		Sysctls: []corev1.Sysctl{{Name: "net.ipv4.tcp_sack", Value: "0"}},
 	}
 	return pod
 }
@@ -185,6 +201,13 @@ func hostPathPVC(name, namespace string) *corev1.PersistentVolumeClaim {
 
 func int32Ptr(n int32) *int32 { return &n }
 
+// allowEdit lets a user create and update workloads in namespace, the way the
+// built-in edit ClusterRole does for the kinds used here.
+func allowEdit(t *testing.T, s *Server, namespace, user string) {
+	t.Helper()
+	createRoleBindingForTest(t, s, namespace, user+"-edit", "ClusterRole", "edit", userSubject(user))
+}
+
 func newHostAccessTestEnv(t *testing.T) (*hostAccessTestEnv, *testCA) {
 	t.Helper()
 	ca := newTestCA(t)
@@ -204,152 +227,58 @@ func (e *hostAccessTestEnv) URL(path string) string {
 	return e.ts.URL + path
 }
 
-func TestNonAdminCannotCreateHostAccessObjects(t *testing.T) {
+// TestNonAdminPodHostAccessIsPodSecurity checks the Pod write path: every
+// host access field is refused by the namespace's Pod Security level now,
+// not by the old q8s host-access rule.
+func TestNonAdminPodHostAccessIsPodSecurity(t *testing.T) {
 	env, ca := newHostAccessTestEnv(t)
 	alice := tlsClient(ca.issue(t, "alice", nil))
 	admin := tlsClient(ca.issue(t, "root", []string{"system:masters"}))
-	createRoleBindingForTest(t, env.srv, "team", "alice-edit", "ClusterRole", "edit",
-		rbacv1.Subject{Kind: "User", Name: "alice"})
+	allowEdit(t, env.srv, "team", "alice")
 
 	cases := []struct {
 		name       string
-		path       string
 		body       func(string) interface{}
-		exists     func(*store.Store, string) bool
 		wantReason string
 	}{
 		{
-			name: "privileged pod",
-			path: "/api/v1/namespaces/team/pods",
-			body: func(name string) interface{} { return privilegedPod(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetPod("team", name)
-				return err == nil
-			},
-			wantReason: "spec.containers[0].securityContext.privileged",
+			name:       "privileged pod",
+			body:       func(name string) interface{} { return privilegedPod(name, "team") },
+			wantReason: "privileged",
 		},
 		{
-			name: "hostPID pod",
-			path: "/api/v1/namespaces/team/pods",
-			body: func(name string) interface{} { return hostPIDPod(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetPod("team", name)
-				return err == nil
-			},
-			wantReason: "spec.hostPID",
+			name:       "hostPID pod",
+			body:       func(name string) interface{} { return hostPIDPod(name, "team") },
+			wantReason: "host namespaces",
 		},
 		{
-			name: "hostNetwork pod",
-			path: "/api/v1/namespaces/team/pods",
-			body: func(name string) interface{} { return hostNetworkPod(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetPod("team", name)
-				return err == nil
-			},
-			wantReason: "spec.hostNetwork",
+			name:       "hostNetwork pod",
+			body:       func(name string) interface{} { return hostNetworkPod(name, "team") },
+			wantReason: "host namespaces",
 		},
 		{
-			name: "hostUsers pod",
-			path: "/api/v1/namespaces/team/pods",
-			body: func(name string) interface{} { return hostUsersPod(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetPod("team", name)
-				return err == nil
-			},
-			wantReason: "spec.hostUsers",
+			name:       "hostUsers pod",
+			body:       func(name string) interface{} { return hostUsersPod(name, "team") },
+			wantReason: "hostUsers=true",
 		},
 		{
-			name: "hostPath pod",
-			path: "/api/v1/namespaces/team/pods",
-			body: func(name string) interface{} { return hostPathPod(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetPod("team", name)
-				return err == nil
-			},
-			wantReason: "spec.volumes[0].hostPath",
+			name:       "hostPath pod",
+			body:       func(name string) interface{} { return hostPathPod(name, "team") },
+			wantReason: "hostPath volumes",
 		},
 		{
-			name: "unsafe sysctl pod",
-			path: "/api/v1/namespaces/team/pods",
-			body: func(name string) interface{} { return sysctlPod(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetPod("team", name)
-				return err == nil
-			},
-			wantReason: "spec.securityContext.sysctls[0]",
-		},
-		{
-			name: "hostPath deployment",
-			path: "/apis/apps/v1/namespaces/team/deployments",
-			body: func(name string) interface{} { return hostPathDeployment(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetDeployment("team", name)
-				return err == nil
-			},
-			wantReason: "spec.volumes[0].hostPath",
-		},
-		{
-			name: "privileged deployment",
-			path: "/apis/apps/v1/namespaces/team/deployments",
-			body: func(name string) interface{} { return privilegedDeployment(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetDeployment("team", name)
-				return err == nil
-			},
-			wantReason: "spec.containers[0].securityContext.privileged",
-		},
-		{
-			name: "privileged daemonset",
-			path: "/apis/apps/v1/namespaces/team/daemonsets",
-			body: func(name string) interface{} { return privilegedDaemonSet(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				dep, err := st.GetDeployment("team", name)
-				return err == nil && dep.Annotations["q8s.io/daemonset"] == "true"
-			},
-			wantReason: "spec.containers[0].securityContext.privileged",
-		},
-		{
-			name: "privileged job",
-			path: "/apis/batch/v1/namespaces/team/jobs",
-			body: func(name string) interface{} { return privilegedJob(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetJob("team", name)
-				return err == nil
-			},
-			wantReason: "spec.containers[0].securityContext.privileged",
-		},
-		{
-			name: "privileged cronjob",
-			path: "/apis/batch/v1/namespaces/team/cronjobs",
-			body: func(name string) interface{} { return privilegedCronJob(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetCronJob("team", name)
-				return err == nil
-			},
-			wantReason: "spec.containers[0].securityContext.privileged",
-		},
-		{
-			name: "hostpath pvc",
-			path: "/api/v1/namespaces/team/persistentvolumeclaims",
-			body: func(name string) interface{} { return hostPathPVC(name, "team") },
-			exists: func(st *store.Store, name string) bool {
-				_, err := st.GetPVC("team", name)
-				return err == nil
-			},
-			wantReason: `spec.storageClassName "hostpath"`,
+			name:       "unsafe sysctl pod",
+			body:       func(name string) interface{} { return sysctlPod(name, "team") },
+			wantReason: "sysctls",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "denied-" + strings.ReplaceAll(strings.ToLower(tc.name), " ", "-")
-			resp := doAs(t, alice, http.MethodPost, env.URL(tc.path), tc.body(name))
-			if tc.wantReason == "spec.hostNetwork" {
-				requireHostNetworkForbidden(t, resp, name, "team")
-			} else {
-				requireHostAccessForbidden(t, resp, name, tc.wantReason)
-			}
-			if tc.exists(env.st, name) {
+			resp := doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), tc.body(name))
+			requirePodSecurityForbidden(t, resp, "pods", name, tc.wantReason)
+			if _, err := env.st.GetPod("team", name); err == nil {
 				t.Fatalf("%s was stored after a forbidden create", name)
 			}
 		})
@@ -365,24 +294,119 @@ func TestNonAdminCannotCreateHostAccessObjects(t *testing.T) {
 	for _, tc := range cases {
 		t.Run("admin "+tc.name, func(t *testing.T) {
 			name := "admin-" + strings.ReplaceAll(strings.ToLower(tc.name), " ", "-")
-			requireStatus(t, doAs(t, admin, http.MethodPost, env.URL(tc.path), tc.body(name)), http.StatusCreated)
-			if !tc.exists(env.st, name) {
+			requireStatus(t, doAs(t, admin, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), tc.body(name)), http.StatusCreated)
+			if _, err := env.st.GetPod("team", name); err != nil {
 				t.Fatalf("%s was not stored for an administrator", name)
 			}
 		})
 	}
 }
 
+// TestNonAdminWorkloadHostAccessIsHeldBack checks the workload write path:
+// the object is stored with a Warning, but no unit is rendered for it.
+func TestNonAdminWorkloadHostAccessIsHeldBack(t *testing.T) {
+	env, ca := newHostAccessTestEnv(t)
+	alice := tlsClient(ca.issue(t, "alice", nil))
+	allowEdit(t, env.srv, "team", "alice")
+
+	cases := []struct {
+		name      string
+		path      string
+		body      func(string) interface{}
+		exists    func(string) bool
+		container string
+	}{
+		{
+			name: "privileged deployment",
+			path: "/apis/apps/v1/namespaces/team/deployments",
+			body: func(name string) interface{} { return privilegedDeployment(name, "team") },
+			exists: func(name string) bool {
+				_, err := env.st.GetDeployment("team", name)
+				return err == nil
+			},
+			container: names.Host(names.KindPodContainerFile, "team", "held-deployment-0", ""),
+		},
+		{
+			name: "privileged daemonset",
+			path: "/apis/apps/v1/namespaces/team/daemonsets",
+			body: func(name string) interface{} { return privilegedDaemonSet(name, "team") },
+			exists: func(name string) bool {
+				_, err := env.st.GetDeployment("team", name)
+				return err == nil
+			},
+			container: names.Host(names.KindPodContainerFile, "team", "held-daemonset-0", ""),
+		},
+		{
+			name: "privileged job",
+			path: "/apis/batch/v1/namespaces/team/jobs",
+			body: func(name string) interface{} { return privilegedJob(name, "team") },
+			exists: func(name string) bool {
+				_, err := env.st.GetJob("team", name)
+				return err == nil
+			},
+		},
+		{
+			name: "privileged cronjob",
+			path: "/apis/batch/v1/namespaces/team/cronjobs",
+			body: func(name string) interface{} { return privilegedCronJob(name, "team") },
+			exists: func(name string) bool {
+				_, err := env.st.GetCronJob("team", name)
+				return err == nil
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "held-" + strings.Split(tc.name, " ")[1]
+			resp := doAs(t, alice, http.MethodPost, env.URL(tc.path), tc.body(name))
+			if resp.StatusCode != http.StatusCreated {
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				t.Fatalf("status = %d, want 201: %s", resp.StatusCode, body)
+			}
+			if got := resp.Header.Get("Warning"); !strings.Contains(got, "would violate PodSecurity") {
+				t.Fatalf("Warning = %q, want a PodSecurity warning", got)
+			}
+			resp.Body.Close()
+			if !tc.exists(name) {
+				t.Fatalf("%s was not stored", name)
+			}
+			if tc.container != "" {
+				if _, err := os.Stat(filepath.Join(env.quadletDir, tc.container)); err == nil {
+					t.Fatalf("%s wrote a quadlet file for a held-back workload", name)
+				}
+			}
+		})
+	}
+}
+
+// TestNonAdminCannotCreateHostAccessNonPods keeps the parts of host access
+// that are not pods and stay administrator-only.
+func TestNonAdminCannotCreateHostAccessNonPods(t *testing.T) {
+	env, ca := newHostAccessTestEnv(t)
+	alice := tlsClient(ca.issue(t, "alice", nil))
+	admin := tlsClient(ca.issue(t, "root", []string{"system:masters"}))
+	allowEdit(t, env.srv, "team", "alice")
+
+	resp := doAs(t, alice, http.MethodPost,
+		env.URL("/api/v1/namespaces/team/persistentvolumeclaims"), hostPathPVC("denied-pvc", "team"))
+	requireHostAccessForbidden(t, resp, "denied-pvc", `spec.storageClassName "hostpath"`)
+	if _, err := env.st.GetPVC("team", "denied-pvc"); err == nil {
+		t.Fatal("hostpath PVC was stored after a forbidden create")
+	}
+	requireStatus(t, doAs(t, admin, http.MethodPost,
+		env.URL("/api/v1/namespaces/team/persistentvolumeclaims"), hostPathPVC("admin-pvc", "team")), http.StatusCreated)
+}
+
 func TestHostAccessDryRunIsChecked(t *testing.T) {
 	env, ca := newHostAccessTestEnv(t)
 	alice := tlsClient(ca.issue(t, "alice", nil))
 	admin := tlsClient(ca.issue(t, "root", []string{"system:masters"}))
-	createRoleBindingForTest(t, env.srv, "team", "alice-edit", "ClusterRole", "edit",
-		rbacv1.Subject{Kind: "User", Name: "alice"})
+	allowEdit(t, env.srv, "team", "alice")
 
 	pod := privilegedPod("dry-run", "team")
 	resp := doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods?dryRun=All"), pod)
-	requireHostAccessForbidden(t, resp, "dry-run", "spec.containers[0].securityContext.privileged")
+	requirePodSecurityForbidden(t, resp, "pods", "dry-run", "privileged")
 	if _, err := env.st.GetPod("team", "dry-run"); err == nil {
 		t.Fatal("dry-run request stored the pod")
 	}
@@ -397,8 +421,7 @@ func TestHostAccessPatchAndScaleChecks(t *testing.T) {
 	env, ca := newHostAccessTestEnv(t)
 	alice := tlsClient(ca.issue(t, "alice", nil))
 	admin := tlsClient(ca.issue(t, "root", []string{"system:masters"}))
-	createRoleBindingForTest(t, env.srv, "team", "alice-edit", "ClusterRole", "edit",
-		rbacv1.Subject{Kind: "User", Name: "alice"})
+	allowEdit(t, env.srv, "team", "alice")
 
 	requireStatus(t, doAs(t, admin, http.MethodPost,
 		env.URL("/apis/apps/v1/namespaces/team/deployments"), privilegedDeployment("host-dep", "team")),
@@ -407,7 +430,7 @@ func TestHostAccessPatchAndScaleChecks(t *testing.T) {
 		env.URL("/api/v1/namespaces/team/pods"), hostAccessPod("plain", "team")),
 		http.StatusCreated)
 
-	t.Run("image-only patch of a privileged deployment", func(t *testing.T) {
+	t.Run("image-only patch of a privileged deployment is held back", func(t *testing.T) {
 		body := map[string]interface{}{
 			"spec": map[string]interface{}{
 				"template": map[string]interface{}{
@@ -418,21 +441,24 @@ func TestHostAccessPatchAndScaleChecks(t *testing.T) {
 			},
 		}
 		resp := doAs(t, alice, http.MethodPatch, env.URL("/apis/apps/v1/namespaces/team/deployments/host-dep"), body)
-		requireHostAccessForbidden(t, resp, "host-dep", "spec.containers[0].securityContext.privileged")
-
+		requireStatus(t, resp, http.StatusOK)
+		if got := resp.Header.Get("Warning"); !strings.Contains(got, "would violate PodSecurity") {
+			t.Fatalf("Warning = %q, want a PodSecurity warning", got)
+		}
+		resp.Body.Close()
 		dep, err := env.st.GetDeployment("team", "host-dep")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := dep.Spec.Template.Spec.Containers[0].Image; got != "nginx:1.25" {
-			t.Fatalf("forbidden patch changed the image to %q", got)
+		if podSecurityBlockedMessage(dep) == "" {
+			t.Fatal("held-back patch did not mark the deployment")
 		}
 	})
 
 	t.Run("patch setting hostPID", func(t *testing.T) {
 		body := map[string]interface{}{"spec": map[string]interface{}{"hostPID": true}}
 		resp := doAs(t, alice, http.MethodPatch, env.URL("/api/v1/namespaces/team/pods/plain"), body)
-		requireHostAccessForbidden(t, resp, "plain", "spec.hostPID")
+		requirePodSecurityForbidden(t, resp, "pods", "plain", "host namespaces")
 
 		pod, err := env.st.GetPod("team", "plain")
 		if err != nil {
@@ -473,6 +499,13 @@ func TestHostAccessPatchAndScaleChecks(t *testing.T) {
 			},
 		}
 		requireStatus(t, doAs(t, admin, http.MethodPatch, env.URL("/apis/apps/v1/namespaces/team/deployments/host-dep"), body), http.StatusOK)
+		dep, err := env.st.GetDeployment("team", "host-dep")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if podSecurityBlockedMessage(dep) != "" {
+			t.Fatal("administrator patch left the deployment held back")
+		}
 	})
 }
 
@@ -502,30 +535,32 @@ func requireHostAccessForbidden(t *testing.T, resp *http.Response, name, wantRea
 	}
 }
 
-// requireHostNetworkForbidden checks the 403 for a hostNetwork-only object
-// submitted without the host network permission: it must name the permission
-// and the namespace where it is missing.
-func requireHostNetworkForbidden(t *testing.T, resp *http.Response, name, namespace string) {
+// requirePodSecurityForbidden checks the Pod Security 403 on a Pod write: the
+// kube-apiserver message shape and every wanted reason.
+func requirePodSecurityForbidden(t *testing.T, resp *http.Response, resource, name string, wantReasons ...string) {
 	t.Helper()
 	if resp.StatusCode != http.StatusForbidden {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		t.Fatalf("status = %d, want 403: %s", resp.StatusCode, body)
 	}
+	if got := resp.Header.Get("Warning"); got != "" {
+		resp.Body.Close()
+		t.Fatalf("forbidden response carries Warning %q, want none", got)
+	}
 	body := statusBody(t, resp)
 	if body["reason"] != "Forbidden" {
 		t.Fatalf("reason = %v, want Forbidden", body["reason"])
 	}
 	message, _ := body["message"].(string)
-	if !strings.Contains(message, "uses host access (spec.hostNetwork)") {
-		t.Fatalf("message = %q, want hostNetwork host access refusal", message)
+	wantPrefix := resource + ` "` + name + `" is forbidden: violates PodSecurity "`
+	if !strings.Contains(message, wantPrefix) {
+		t.Fatalf("message = %q, want prefix %q", message, wantPrefix)
 	}
-	if !strings.Contains(message, `"`+name+`"`) {
-		t.Fatalf("message = %q, want object name %q", message, name)
-	}
-	wantSuffix := `which needs an administrator or the permission "use hostnetworks.q8s.io" in namespace "` + namespace + `"`
-	if !strings.HasSuffix(message, wantSuffix) {
-		t.Fatalf("message = %q, want suffix %q", message, wantSuffix)
+	for _, reason := range wantReasons {
+		if !strings.Contains(message, reason) {
+			t.Fatalf("message = %q, want reason %q", message, reason)
+		}
 	}
 }
 
@@ -533,8 +568,7 @@ func TestApplyHostAccessAndFallbackAuthorization(t *testing.T) {
 	env, ca := newHostAccessTestEnv(t)
 	alice := tlsClient(ca.issue(t, "alice", nil))
 	bob := tlsClient(ca.issue(t, "bob", nil))
-	createRoleBindingForTest(t, env.srv, "team", "alice-edit", "ClusterRole", "edit",
-		rbacv1.Subject{Kind: "User", Name: "alice"})
+	allowEdit(t, env.srv, "team", "alice")
 	createRoleForTest(t, env.srv, "team", "pod-patch", rbacv1.PolicyRule{
 		APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"patch"},
 	})
@@ -555,7 +589,7 @@ spec:
 	t.Run("apply of a privileged pod", func(t *testing.T) {
 		resp := doRawAs(t, alice, http.MethodPatch, env.URL("/api/v1/namespaces/team/pods/applied-privileged"),
 			"application/apply-patch+yaml", privilegedYAML)
-		requireHostAccessForbidden(t, resp, "applied-privileged", "spec.hostPID")
+		requirePodSecurityForbidden(t, resp, "pods", "applied-privileged", "host namespaces")
 		if _, err := env.st.GetPod("team", "applied-privileged"); err == nil {
 			t.Fatal("forbidden apply created the pod")
 		}
@@ -601,8 +635,7 @@ spec:
 func TestPOSTToNamedObjectURLIsMethodNotAllowed(t *testing.T) {
 	env, ca := newHostAccessTestEnv(t)
 	alice := tlsClient(ca.issue(t, "alice", nil))
-	createRoleBindingForTest(t, env.srv, "team", "alice-edit", "ClusterRole", "edit",
-		rbacv1.Subject{Kind: "User", Name: "alice"})
+	allowEdit(t, env.srv, "team", "alice")
 
 	resp := doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods/debug"),
 		hostAccessPod("debug", "team"))
@@ -636,14 +669,14 @@ func doRawAs(t *testing.T, client *http.Client, method, url, contentType, body s
 }
 
 // TestNodeDebugPodShape: the whole Pod shape kubectl debug node/<node>
-// creates is accepted for an administrator, and the generated unit mounts the
-// host root without an SELinux relabel.
+// creates is refused for a non-administrator by Pod Security and accepted for
+// an administrator, whose generated unit mounts the host root without an
+// SELinux relabel.
 func TestNodeDebugPodShape(t *testing.T) {
 	env, ca := newHostAccessTestEnv(t)
 	alice := tlsClient(ca.issue(t, "alice", nil))
 	admin := tlsClient(ca.issue(t, "root", []string{"system:masters"}))
-	createRoleBindingForTest(t, env.srv, "team", "alice-edit", "ClusterRole", "edit",
-		rbacv1.Subject{Kind: "User", Name: "alice"})
+	allowEdit(t, env.srv, "team", "alice")
 
 	privileged := true
 	pod := &corev1.Pod{
@@ -674,7 +707,7 @@ func TestNodeDebugPodShape(t *testing.T) {
 	}
 
 	resp := doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), pod)
-	requireHostAccessForbidden(t, resp, "node-debug", "spec.volumes[0].hostPath")
+	requirePodSecurityForbidden(t, resp, "pods", "node-debug", "privileged", "hostPath volumes")
 	if _, err := env.st.GetPod("team", "node-debug"); err == nil {
 		t.Fatal("node debug pod was stored after a forbidden create")
 	}

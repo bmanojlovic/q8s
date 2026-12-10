@@ -514,36 +514,6 @@ func TestServiceAccountEscalationCountsGroupAndAggregatedRules(t *testing.T) {
 	})
 }
 
-func TestServiceAccountEscalationCoversHostNetworkPermission(t *testing.T) {
-	env, ca := newHostAccessTestEnv(t)
-	setupSAEscalationRBAC(t, env.srv)
-	weak := newSAActor(t, ca, "weak")
-	hostUser := tlsClient(ca.issue(t, "hostuser", nil))
-
-	hostRule := rbacv1.PolicyRule{APIGroups: []string{hostNetworkAPIGroup}, Resources: []string{hostNetworkResource}, Verbs: []string{hostNetworkVerb}}
-	addClusterRole(t, env.srv, "hostnet-role", nil, hostRule)
-	addClusterRoleBinding(t, env.srv, "hostnet-binding", "hostnet-role",
-		rbacv1.Subject{Kind: "ServiceAccount", Name: "hostnet", Namespace: "demo"})
-
-	t.Run("the host network permission must be covered", func(t *testing.T) {
-		resp := weak.do(t, http.MethodPost,
-			env.URL("/api/v1/namespaces/demo/pods"), saEscalationPod("pod-hostnet", "demo", "hostnet"))
-		requireForbiddenContaining(t, resp,
-			"cannot run a workload as ServiceAccount \"hostnet\"", "use hostnetworks.q8s.io")
-	})
-
-	t.Run("a caller with the host network permission covers it", func(t *testing.T) {
-		addClusterRole(t, env.srv, "host-user-role", nil,
-			rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"create"}},
-			hostRule,
-		)
-		addClusterRoleBinding(t, env.srv, "host-user-binding", "host-user-role", userSubject("hostuser"))
-		requireStatus(t, doAs(t, hostUser, http.MethodPost,
-			env.URL("/api/v1/namespaces/demo/pods"), saEscalationPod("pod-hostuser", "demo", "hostnet")),
-			http.StatusCreated)
-	})
-}
-
 func TestPolicyRulesCover(t *testing.T) {
 	rule := func(group string, resources, verbs, names []string) rbacv1.PolicyRule {
 		return rbacv1.PolicyRule{APIGroups: []string{group}, Resources: resources, Verbs: verbs, ResourceNames: names}
@@ -619,12 +589,6 @@ func TestPolicyRulesCover(t *testing.T) {
 			owner:   []rbacv1.PolicyRule{rule("", []string{"pods"}, []string{"get"}, nil)},
 			servant: []rbacv1.PolicyRule{{NonResourceURLs: []string{"/healthz"}, Verbs: []string{"get"}}},
 			want:    false,
-		},
-		{
-			name:    "the host network permission is covered like any other rule",
-			owner:   []rbacv1.PolicyRule{{APIGroups: []string{hostNetworkAPIGroup}, Resources: []string{hostNetworkResource}, Verbs: []string{hostNetworkVerb}}},
-			servant: []rbacv1.PolicyRule{{APIGroups: []string{hostNetworkAPIGroup}, Resources: []string{hostNetworkResource}, Verbs: []string{hostNetworkVerb}}},
-			want:    true,
 		},
 	}
 	for _, tc := range cases {

@@ -52,6 +52,10 @@ type InstallConfig struct {
 	// added to a container that requests one. A nil map keeps the existing
 	// value.
 	Devices map[string]string
+	// PodSecurity sets the cluster-wide Pod Security Admission defaults. A
+	// zero value keeps the existing configuration (or the built-in baseline
+	// defaults).
+	PodSecurity PodSecurityConfig
 	// RotateCA replaces the CA, the server key pair and the admin client key
 	// pair. Every issued kubeconfig becomes invalid.
 	RotateCA bool
@@ -74,6 +78,9 @@ type PersistentConfig struct {
 	// Devices maps extended resource names to host device paths, for example
 	// {"example.com/ttyUSB0": "/dev/ttyUSB0"}.
 	Devices map[string]string `json:"devices,omitempty"`
+	// PodSecurity sets the Pod Security Admission defaults a namespace
+	// without pod-security.kubernetes.io labels uses.
+	PodSecurity PodSecurityConfig `json:"podSecurity,omitempty"`
 }
 
 // ConfigPath returns the path to config.json for the given dataDir.
@@ -97,6 +104,13 @@ func LoadConfig(dataDir string) (PersistentConfig, error) {
 	}
 	if err := ValidateDevices(cfg.Devices); err != nil {
 		return PersistentConfig{}, fmt.Errorf("invalid devices in %s: %w", ConfigPath(dataDir), err)
+	}
+	// The section is kept as written so a re-install can tell an explicitly
+	// configured level from the default. PodSecurityConfig.Normalized and
+	// PodSecurityConfig.PodSecurityPolicy apply the defaults, and the server
+	// normalizes the value it receives.
+	if err := ValidatePodSecurity(cfg.PodSecurity.Normalized()); err != nil {
+		return PersistentConfig{}, fmt.Errorf("invalid podSecurity in %s: %w", ConfigPath(dataDir), err)
 	}
 	return cfg, nil
 }
@@ -653,6 +667,13 @@ func Install(cfg InstallConfig) error {
 	}
 	if err := ValidateDevices(pcfg.Devices); err != nil {
 		return fmt.Errorf("invalid devices in %s: %w", ConfigPath(dataDir), err)
+	}
+	// The Pod Security defaults survive re-installs. A value passed in the
+	// InstallConfig replaces the matching stored field; a level that stays
+	// empty follows the enforce level (see PodSecurityConfig.Normalized).
+	pcfg.PodSecurity = mergePodSecurity(existing.PodSecurity, cfg.PodSecurity)
+	if err := ValidatePodSecurity(pcfg.PodSecurity); err != nil {
+		return fmt.Errorf("invalid podSecurity in %s: %w", ConfigPath(dataDir), err)
 	}
 
 	// SANs: merge new flags with previously persisted ones.

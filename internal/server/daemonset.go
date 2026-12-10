@@ -10,7 +10,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"q8s/internal/quadlet"
 )
 
 // daemonSetMarkerAnnotation marks a stored Deployment that is served as a
@@ -147,40 +146,42 @@ func (s *Server) daemonSetsWithStatus(ns string) []*appsv1.DaemonSet {
 }
 
 // validateDaemonSetWrite runs every check a Deployment write runs, on the
-// Deployment the DaemonSet converts to.
-func (s *Server) validateDaemonSetWrite(w http.ResponseWriter, r *http.Request, dep *appsv1.Deployment) bool {
+// Deployment the DaemonSet converts to, and applies the
+// write-time Pod Security decision to the stored Deployment shape. blocked
+// reports whether the pod template violates the namespace's enforce level;
+// the caller stores the object either way but renders no unit for it.
+func (s *Server) validateDaemonSetWrite(w http.ResponseWriter, r *http.Request, dep *appsv1.Deployment) (ok bool, blocked bool, blockedMessage string) {
 	defaultDaemonSet(dep)
 	if err := validateName("namespace", dep.Namespace); err != nil {
 		s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
-		return false
+		return false, false, ""
 	}
 	if err := validateName("name", dep.Name); err != nil {
 		s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
-		return false
+		return false, false, ""
 	}
 	if err := validateSingleContainer("daemonset spec.template.spec", &dep.Spec.Template.Spec, true); err != nil {
 		s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
-		return false
+		return false, false, ""
 	}
 	if err := validateDeploymentLabels(dep); err != nil {
 		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
-		return false
+		return false, false, ""
 	}
 	if err := validatePodAnnotations("daemonset spec.template", &dep.Spec.Template.Spec, dep.Spec.Template.Labels, dep.Spec.Template.Annotations, deploymentReplicas(dep)); err != nil {
 		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
-		return false
+		return false, false, ""
 	}
 	if err := s.deploymentHostPortConflict(dep); err != nil {
 		s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
-		return false
+		return false, false, ""
 	}
-	if s.rejectHostAccess(w, r, "DaemonSet", dep.Namespace, dep.Name, quadlet.HostAccessReasons(dep.Spec.Template.Spec, dep.Spec.Template.Annotations)) {
-		return false
-	}
+	blocked, blockedMessage = s.workloadPodSecurity(w, r, "DaemonSet", dep.Namespace, dep.Name, &dep.Spec.Template.ObjectMeta, &dep.Spec.Template.Spec)
+	setPodSecurityBlocked(dep, blockedMessage)
 	if s.rejectServiceAccountEscalation(w, r, "daemonsets", dep.Namespace, dep.Name, &dep.Spec.Template.Spec, "run a workload as ServiceAccount") {
-		return false
+		return false, false, ""
 	}
-	return true
+	return true, blocked, blockedMessage
 }
 
 // syncDaemonSetReplicas recomputes every stored DaemonSet's replica count
@@ -190,6 +191,9 @@ func (s *Server) validateDaemonSetWrite(w http.ResponseWriter, r *http.Request, 
 func (s *Server) syncDaemonSetReplicas() {
 	for _, dep := range s.config.Store.AllDeployments() {
 		if !isDaemonSetDeployment(dep) {
+			continue
+		}
+		if podSecurityBlockedMessage(dep) != "" {
 			continue
 		}
 		desired := s.daemonSetReplicas(dep)
@@ -283,7 +287,8 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 		dep := daemonSetToDeployment(&ds)
 		replicas := s.daemonSetReplicas(dep)
 		dep.Spec.Replicas = &replicas
-		if !s.validateDaemonSetWrite(w, r, dep) {
+		ok, blocked, blockedMessage := s.validateDaemonSetWrite(w, r, dep)
+		if !ok {
 			return
 		}
 		unlock := s.lockObject("Deployment", ns, dep.Name)
@@ -308,7 +313,11 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
 			return
 		}
-		s.generateDeploymentQuadlets(created)
+		if blocked {
+			s.recordPodSecurityFailedCreate("DaemonSet", ns, created.Name, deploymentPodName(created.Name), created.UID, blockedMessage)
+		} else {
+			s.generateDeploymentQuadlets(created)
+		}
 		s.regenerateIngressConfigs(created.Namespace)
 		s.svcProxyChanged()
 		encode(w, s.withDaemonSetStatus(created), http.StatusCreated)
@@ -327,7 +336,8 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 		dep := daemonSetToDeployment(&ds)
 		replicas := s.daemonSetReplicas(dep)
 		dep.Spec.Replicas = &replicas
-		if !s.validateDaemonSetWrite(w, r, dep) {
+		ok, blocked, blockedMessage := s.validateDaemonSetWrite(w, r, dep)
+		if !ok {
 			return
 		}
 		existing, err := s.config.Store.GetDeployment(ns, name)
@@ -346,7 +356,11 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
-		s.applyDeploymentUpdate(existing, updated, oldR)
+		if blocked {
+			s.recordPodSecurityFailedCreate("DaemonSet", ns, updated.Name, deploymentPodName(updated.Name), updated.UID, blockedMessage)
+		} else {
+			s.applyDeploymentUpdate(existing, updated, oldR)
+		}
 		s.regenerateIngressConfigs(updated.Namespace)
 		s.svcProxyChanged()
 		encode(w, s.withDaemonSetStatus(updated), http.StatusOK)
@@ -398,7 +412,8 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 		patched := daemonSetToDeployment(&patchedDS)
 		replicas := s.daemonSetReplicas(patched)
 		patched.Spec.Replicas = &replicas
-		if !s.validateDaemonSetWrite(w, r, patched) {
+		ok, blocked, blockedMessage := s.validateDaemonSetWrite(w, r, patched)
+		if !ok {
 			return
 		}
 		if dry {
@@ -411,7 +426,11 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
 			return
 		}
-		s.applyDeploymentUpdate(dep, updated, oldR)
+		if blocked {
+			s.recordPodSecurityFailedCreate("DaemonSet", ns, updated.Name, deploymentPodName(updated.Name), updated.UID, blockedMessage)
+		} else {
+			s.applyDeploymentUpdate(dep, updated, oldR)
+		}
 		s.regenerateIngressConfigs(updated.Namespace)
 		s.svcProxyChanged()
 		encode(w, s.withDaemonSetStatus(updated), http.StatusOK)

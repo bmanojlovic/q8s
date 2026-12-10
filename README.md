@@ -13,6 +13,7 @@ kubectl  ─── HTTPS/mTLS ──▶  q8s  ──▶  Podman Quadlets + syste
 - `kubectl describe node` — full output with conditions, capacity, lease
 - Pods, Deployments (scale, rollout restart, env), Services, ConfigMaps, Secrets, ServiceAccounts, Jobs, CronJobs, Namespaces
 - RBAC: user kubeconfigs, Roles and Bindings, impersonation, certificate revocation ([docs/rbac.md](docs/rbac.md))
+- Pod Security Admission: `pod-security.kubernetes.io/*` namespace labels, `q8s install --pod-security-default`, warn/audit ([docs/pod-security.md](docs/pod-security.md))
 - ServiceAccounts with on-demand pod credentials and no token Secrets ([details](docs/rbac.md#serviceaccounts-in-pods))
 - `kubectl auth can-i`, `kubectl auth can-i --list` and `kubectl auth whoami`
 - Synchronous store saves with gzip snapshots and recovery from a corrupt store ([details](docs/architecture.md#state-persistence))

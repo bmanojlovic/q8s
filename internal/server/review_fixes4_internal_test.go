@@ -330,21 +330,25 @@ func TestAttachAllNetworksIsHostAccess(t *testing.T) {
 	}
 
 	cases := []struct {
-		name   string
-		object string
-		do     func() *http.Response
+		name       string
+		object     string
+		blocked    bool
+		wantStatus int
+		do         func() *http.Response
 	}{
 		{
-			name:   "pod create",
-			object: "pod-created",
+			name:       "pod create",
+			object:     "pod-created",
+			wantStatus: http.StatusForbidden,
 			do: func() *http.Response {
 				return doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"),
 					reviewAttachAllPod("pod-created", "team"))
 			},
 		},
 		{
-			name:   "pod patch",
-			object: "pod-base",
+			name:       "pod patch",
+			object:     "pod-base",
+			wantStatus: http.StatusForbidden,
 			do: func() *http.Response {
 				return doAs(t, alice, http.MethodPatch, env.URL("/api/v1/namespaces/team/pods/pod-base"),
 					map[string]interface{}{"metadata": map[string]interface{}{
@@ -353,40 +357,48 @@ func TestAttachAllNetworksIsHostAccess(t *testing.T) {
 			},
 		},
 		{
-			name:   "pod apply new",
-			object: "pod-applied-new",
+			name:       "pod apply new",
+			object:     "pod-applied-new",
+			wantStatus: http.StatusForbidden,
 			do: func() *http.Response {
 				return doRawAs(t, alice, http.MethodPatch, podApplyPath("pod-applied-new"),
 					"application/apply-patch+yaml", reviewAttachAllPodYAML("pod-applied-new", "team"))
 			},
 		},
 		{
-			name:   "pod apply existing",
-			object: "pod-base",
+			name:       "pod apply existing",
+			object:     "pod-base",
+			wantStatus: http.StatusForbidden,
 			do: func() *http.Response {
 				return doRawAs(t, alice, http.MethodPatch, podApplyPath("pod-base"),
 					"application/apply-patch+yaml", reviewAttachAllPodYAML("pod-base", "team"))
 			},
 		},
 		{
-			name:   "deployment create",
-			object: "dep-created",
+			name:       "deployment create",
+			object:     "dep-created",
+			blocked:    true,
+			wantStatus: http.StatusCreated,
 			do: func() *http.Response {
 				return doAs(t, alice, http.MethodPost, env.URL("/apis/apps/v1/namespaces/team/deployments"),
 					reviewAttachAllDeployment("dep-created", "team"))
 			},
 		},
 		{
-			name:   "deployment update",
-			object: "dep-base",
+			name:       "deployment update",
+			object:     "dep-base",
+			blocked:    true,
+			wantStatus: http.StatusOK,
 			do: func() *http.Response {
 				return doAs(t, alice, http.MethodPut, env.URL("/apis/apps/v1/namespaces/team/deployments/dep-base"),
 					reviewAttachAllDeployment("dep-base", "team"))
 			},
 		},
 		{
-			name:   "deployment patch",
-			object: "dep-base",
+			name:       "deployment patch",
+			object:     "dep-base",
+			blocked:    true,
+			wantStatus: http.StatusOK,
 			do: func() *http.Response {
 				return doAs(t, alice, http.MethodPatch, env.URL("/apis/apps/v1/namespaces/team/deployments/dep-base"),
 					map[string]interface{}{"spec": map[string]interface{}{"template": map[string]interface{}{
@@ -397,16 +409,20 @@ func TestAttachAllNetworksIsHostAccess(t *testing.T) {
 			},
 		},
 		{
-			name:   "deployment apply new",
-			object: "dep-applied-new",
+			name:       "deployment apply new",
+			object:     "dep-applied-new",
+			blocked:    true,
+			wantStatus: http.StatusCreated,
 			do: func() *http.Response {
 				return doRawAs(t, alice, http.MethodPatch, depApplyPath("dep-applied-new"),
 					"application/apply-patch+yaml", reviewAttachAllDeploymentYAML("dep-applied-new", "team"))
 			},
 		},
 		{
-			name:   "deployment apply existing",
-			object: "dep-base",
+			name:       "deployment apply existing",
+			object:     "dep-base",
+			blocked:    true,
+			wantStatus: http.StatusOK,
 			do: func() *http.Response {
 				return doRawAs(t, alice, http.MethodPatch, depApplyPath("dep-base"),
 					"application/apply-patch+yaml", reviewAttachAllDeploymentYAML("dep-base", "team"))
@@ -416,7 +432,23 @@ func TestAttachAllNetworksIsHostAccess(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := tc.do()
-			requireHostAccessForbidden(t, resp, tc.object, "attach-all-networks")
+			if !tc.blocked {
+				requirePodSecurityForbidden(t, resp, "pods", tc.object, "q8s.io/attach-all-networks annotation")
+				return
+			}
+			requireStatus(t, resp, tc.wantStatus)
+			if got := resp.Header.Get("Warning"); !strings.Contains(got, "q8s.io/attach-all-networks annotation") {
+				resp.Body.Close()
+				t.Fatalf("Warning = %q, want the attach-all-networks warning", got)
+			}
+			resp.Body.Close()
+			dep, err := env.st.GetDeployment("team", tc.object)
+			if err != nil {
+				t.Fatalf("deployment %s was not stored: %v", tc.object, err)
+			}
+			if podSecurityBlockedMessage(dep) == "" {
+				t.Fatalf("deployment %s was not held back", tc.object)
+			}
 		})
 	}
 
@@ -447,7 +479,7 @@ func TestApplyHostAccessCheckedByHandlers(t *testing.T) {
 			resp := doRawAs(t, alice, http.MethodPatch,
 				env.URL("/api/v1/namespaces/team/pods/"+name),
 				"application/apply-patch+yaml", reviewPrivilegedPodYAML(name, "team"))
-			requireHostAccessForbidden(t, resp, name, "spec.hostPID")
+			requirePodSecurityForbidden(t, resp, "pods", name, "host namespaces")
 		})
 	}
 	if _, err := env.st.GetPod("team", "apply-privileged-new"); err == nil {

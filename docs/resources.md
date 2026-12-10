@@ -57,11 +57,13 @@ validation runs when the unit is rendered, so an object that bypassed the API
 cannot put an unsafe value into a quadlet line.
 
 Adding a capability outside the Kubernetes Pod Security Standards baseline set
-is administrator-only host access. The baseline set is exactly `AUDIT_WRITE`,
+is refused by the `baseline` level. The baseline set is exactly `AUDIT_WRITE`,
 `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `MKNOD`,
 `NET_BIND_SERVICE`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID` and `SYS_CHROOT`.
-`add: [ALL]` is host access too. Dropping a capability is never host access.
-See [Host access](rbac.md#host-access).
+`add: [ALL]` violates it too. Dropping a capability is never a violation. An
+administrator, or a namespace labelled
+`pod-security.kubernetes.io/enforce: privileged`, may add any capability; see
+[Pod Security Admission](pod-security.md).
 
 ## core/v1
 
@@ -412,9 +414,10 @@ pod. `status` is computed on read from the stored replica count and the pod,
 and `kubectl get daemonsets` shows DESIRED, CURRENT, READY, UP-TO-DATE,
 AVAILABLE and NODE SELECTOR.
 
-DaemonSets follow the same administrator rules as Deployments: privileged,
-hostPID, hostPath and the other host access reasons need an administrator, or
-the host network permission when `hostNetwork` is the only one.
+DaemonSets follow the same Pod Security rules as Deployments: a pod template
+that violates the namespace's `enforce` level is stored with a Warning and no
+unit is rendered until it passes; see
+[Pod Security Admission](pod-security.md#workloads).
 `serviceAccountName` escalation, name generation, quota of generated names,
 socket and hostPort conflicts, validation and dry-run deletion behave exactly
 as for a Deployment. A DaemonSet and a Deployment cannot share a namespace and
@@ -681,12 +684,12 @@ with `kube-root-ca.crt is managed by q8s`. It can be mounted as a `configMap`
 volume or used as a `configMap` source in a `projected` volume; the files are
 rewritten on the next q8s start when the CA certificate changes.
 
-A `hostPath` volume is administrator-only host access, like a privileged
-container or `hostPID`: a non-administrator who creates, updates or
-patches a Pod, Deployment, Job or CronJob with one gets 403 Forbidden.
-`hostNetwork` is the one host access field an administrator can delegate to
-a non-administrator with the
-[host network permission](rbac.md#the-host-network-permission). It is
+A `hostPath` volume violates the `baseline` Pod Security level, like a
+privileged container, `hostPID` or `hostNetwork`: a non-administrator who
+creates such a Pod gets 403 Forbidden, and a workload template that uses one
+is stored but not started. An administrator, or a namespace labelled
+`pod-security.kubernetes.io/enforce: privileged`, may use it; see
+[Pod Security Admission](pod-security.md). It is
 rendered as a plain host bind mount, `Volume=<path>:<mountPath>`, plus `:ro`
 when the volume mount is read-only. q8s never adds an SELinux relabel option
 (`z` or `Z`) to a `hostPath` volume, because relabelling `/` or a system
@@ -764,9 +767,10 @@ start. Kubernetes creates an empty directory in that case, so this is a
 deliberate difference.
 
 For a `hostPath` volume or a `hostpath` class PVC, the source is
-`<host path>/<subPath>` with the same options as without `subPath`. Host
-access remains administrator-only, and the SELinux relabel behaviour of the
-PVC class is unchanged.
+`<host path>/<subPath>` with the same options as without `subPath`. A
+`hostPath` volume violates the `baseline` Pod Security level (creating the
+`hostpath` PVC itself stays administrator-only), and the SELinux relabel
+behaviour of the PVC class is unchanged.
 
 For a standard or `standard-shared` PVC, for a PVC with an unknown storage
 class, and for an `emptyDir`, the volume is a named Podman volume. Quadlet's
@@ -1021,8 +1025,8 @@ Scheduling follows Kubernetes on the single node:
   A finished pod keeps its device until the pod object is deleted.
 
 Device discovery, hot-plug, quantities greater than one and sharing one device
-between pods are not implemented. `privileged` and `hostPath` remain
-administrator-only and are unrelated to this feature.
+between pods are not implemented. `privileged` and `hostPath` violate the
+`baseline` Pod Security level and are unrelated to this feature.
 
 ## Host ports and hostNetwork container ports
 
@@ -1274,7 +1278,7 @@ and `metadata.namespace`; any other field answers 400.
 - **Host devices**: a request of exactly 1 for a device configured in `devices` → `AddDevice=<host path>` (see [Extended resources and host devices](#extended-resources-and-host-devices)). The node advertises one of each and a second consumer waits until the first pod is deleted.
 - **Shared memory**: an `emptyDir` with `medium: Memory` mounted at `/dev/shm` → `ShmSize=<bytes>` from `sizeLimit`; no `Volume=` line is generated for it. Without a `sizeLimit`, nothing is emitted.
 - **Ulimits**: pod annotation `q8s.io/ulimits` (for example `memlock=-1:-1,nofile=65536`) → one `Ulimit=<item>` line per comma separated item. Items must match `name=soft[:hard]` and are rejected otherwise.
-- **Sysctls**: `spec.securityContext.sysctls` accepts the Kubernetes safe set for every user; other namespaced sysctls (`net.*`, `kernel.shm*`, `kernel.msg*`, `kernel.sem`, `fs.mqueue.*`) are administrator-only host access, and non-namespaced names (`vm.*`, `kernel.panic`) are rejected with 422. A single-container pod renders one `Sysctl=<name>=<value>` line per entry in `[Container]`; a multi-container pod renders `PodmanArgs=--sysctl=<name>=<value>` on the `.pod`, because the sysctl belongs to the namespaces its containers share. `net.*` with `hostNetwork: true` and IPC sysctls with `hostIPC: true` are rejected with 422.
+- **Sysctls**: `spec.securityContext.sysctls` accepts namespaced sysctls; whether a namespaced name outside the safe set is allowed depends on the namespace's Pod Security level (see [Pod Security Admission](pod-security.md)), and non-namespaced names (`vm.*`, `kernel.panic`) are rejected with 422. A single-container pod renders one `Sysctl=<name>=<value>` line per entry in `[Container]`; a multi-container pod renders `PodmanArgs=--sysctl=<name>=<value>` on the `.pod`, because the sysctl belongs to the namespaces its containers share. `net.*` with `hostNetwork: true` and IPC sysctls with `hostIPC: true` are rejected with 422.
 - **Health checks**: `livenessProbe` owns the container's single podman health check (`HealthCmd=` in JSON exec form, plus `HealthOnFailure=kill` so the unit's `Restart=` actually restarts a failed container); otherwise `readinessProbe` supplies a status-only check. Both render `HealthInterval=` (from `periodSeconds`, default 10s), `HealthTimeout=` (from `timeoutSeconds`, default 1s), `HealthRetries=` (from `failureThreshold`, default 3) and `HealthStartPeriod=` (from `initialDelaySeconds`, only when set). An httpGet probe becomes a small `sh` script that requests `<scheme>://127.0.0.1:<port><path>` with the first client the image has (curl, else wget, else python3), so it needs `/bin/sh` and one of those in the image (distroless images need an exec probe); a named port is resolved against the container's ports and an unknown name is an error. `startupProbe` maps to `HealthStartupCmd=` and its own timing keys. `tcpSocket`, `grpc`, unsupported ports/headers/hosts and a `startupProbe` without a main probe are rejected with 422. See [configuration.md](configuration.md#health-checks-probes).
 - **Port semantics**: `containerPort` is internal-only (namespace network); `hostPort` publishes to host via `PublishPort=`; a ClusterIP Service never binds a host port, its ClusterIP is DNATed to the selected pods and its name resolves through aardvark-dns (see [Services](#services)). Ingress backends still reach non-hostNetwork pods by their `<pod>.<ns>` DNS name on the namespace network; an explicit `hostPort` keeps its host publish.
 - **Hostname**: a container's hostname is `spec.hostname`, otherwise the pod name cut to 63 characters, as the kubelet sets it (`HostName=`, or `--hostname` on the Podman pod); hostNetwork pods keep the node's hostname. Job and CronJob runs keep podman's default.

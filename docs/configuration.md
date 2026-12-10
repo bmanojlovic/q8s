@@ -158,6 +158,42 @@ Reload rules with `sudo udevadm control --reload-rules` (and re-plug the
 device). `q8s doctor` reports a configured device that is missing, is not a
 character device, or is not read-write for the q8s user.
 
+## Pod Security
+
+q8s follows Kubernetes Pod Security Admission. Namespace labels
+(`pod-security.kubernetes.io/enforce`, `warn` and `audit`, each with an
+optional `-version`) choose the level for that namespace. A namespace without
+labels uses the cluster defaults, which `q8s install` sets:
+
+```sh
+q8s install --pod-security-default=restricted
+```
+
+The defaults are `baseline` for enforce and `privileged` (no checks) for warn
+and audit, as in the Kubernetes AdmissionConfiguration defaults, with version
+`latest`. A `podSecurity` section in `config.json` can set each level and
+version separately:
+
+```json
+{
+  "podSecurity": {
+    "enforce": "baseline",
+    "enforceVersion": "latest",
+    "warn": "privileged",
+    "warnVersion": "latest",
+    "audit": "privileged",
+    "auditVersion": "latest"
+  }
+}
+```
+
+`warn` and `audit` default to `privileged` when they are not set. A workload
+whose template violates the enforce level gets a Warning regardless. An invalid level or
+version stops the server at startup with a message naming the field. See
+[Pod Security Admission](pod-security.md) for the levels, the administrator
+exemption, the q8s-only host access that requires `privileged`, and the
+workload hold-back behaviour.
+
 ## kubectl setup
 
 After `q8s install` prints the commands, run them:
@@ -279,7 +315,15 @@ q8s credential # exec credential plugin used inside pods
   "extraSANDNS": ["myhost"],
   "serviceCIDR": "172.30.0.0/16",
   "hostGatewayIP": "169.254.1.2",
-  "devices": {"example.com/ttyUSB0": "/dev/ttyUSB0"}
+  "devices": {"example.com/ttyUSB0": "/dev/ttyUSB0"},
+  "podSecurity": {
+    "enforce": "baseline",
+    "enforceVersion": "latest",
+    "warn": "privileged",
+    "warnVersion": "latest",
+    "audit": "privileged",
+    "auditVersion": "latest"
+  }
 }
 ```
 
@@ -293,6 +337,9 @@ q8s credential # exec credential plugin used inside pods
   a re-install
 - **Devices** maps extended resource names to host device paths; it survives a
   re-install and is validated when `config.json` is loaded
+- **PodSecurity** sets the Pod Security Admission defaults for namespaces
+  without labels; it survives a re-install, `--pod-security-default` replaces
+  the enforce level, and an invalid value is refused at startup
 - **SANs** survive cert regeneration — no need to re-pass `--san-ip`/`--san-dns`
 - Port can be overridden per-invocation with `Q8S_PORT` env var
 - **Idempotency**: re-running `q8s install` or `q8s kubeconfig` with unchanged
@@ -402,25 +449,23 @@ Host path storage is available to administrators only: a non-administrator creat
 
 The pod fields `securityContext.privileged: true`, `hostPID`, `hostIPC`,
 `hostNetwork` and `hostUsers: true` reach host namespaces or switch off the
-rootful user namespace. So do namespaced sysctls outside the Kubernetes safe
-set (`net.*`, `kernel.shm*`, `kernel.msg*`, `kernel.sem`, `fs.mqueue.*`) and
-added capabilities outside the Kubernetes Pod Security Standards baseline set
-(see [Container capabilities](resources.md#container-capabilities)). They
-are rendered as podman flags and are available to administrators only: a
-non-administrator creating or patching such a Pod, Deployment, Job or CronJob
-gets 403 Forbidden, even when the change itself does not touch the field. A
-workload whose only host access is `hostNetwork: true` is the exception: an
-administrator can delegate it with the
-[host network permission](rbac.md#the-host-network-permission). See
+rootful user namespace. So do namespaced sysctls outside the Pod Security
+Standards safe set and added capabilities outside the baseline set (see
+[Container capabilities](resources.md#container-capabilities)). They are
+rendered as podman flags and are checked by
+[Pod Security Admission](pod-security.md): a Pod that violates the namespace's
+`enforce` level gets 403 Forbidden, even when the change itself does not touch
+the field, and a violating workload template is stored but not started.
+`hostNetwork`, `hostPID` and `hostPath` are forbidden at the default
+`baseline` level; `hostUsers: true` is allowed only at `privileged`. See
 [Host access](rbac.md#host-access).
 
-The safe sysctls (`kernel.shm_rmid_forced`, `net.ipv4.ip_local_port_range`,
-`net.ipv4.tcp_syncookies`, `net.ipv4.ping_group_range`,
-`net.ipv4.ip_unprivileged_port_start`, `net.ipv4.ip_local_reserved_ports` and
-the `net.ipv4.tcp_keepalive_*`/`tcp_fin_timeout` names) are available to every
-user. q8s rejects non-namespaced sysctls with 422, and rejects any `net.*`
-sysctl together with `hostNetwork: true` or an IPC sysctl together with
-`hostIPC: true`. A single-container pod gets `Sysctl=<name>=<value>` lines; a
+Namespaced sysctls are judged by the namespace's Pod Security level: an entry
+outside the level's allowed set (for `baseline`, for example
+`net.ipv4.tcp_sack`) is refused with 403 for a Pod and holds a workload
+template back; see [Pod Security Admission](pod-security.md). q8s rejects
+non-namespaced sysctls with 422, and rejects any `net.*` sysctl together with
+`hostNetwork: true` or an IPC sysctl together with `hostIPC: true`. A single-container pod gets `Sysctl=<name>=<value>` lines; a
 multi-container pod gets `PodmanArgs=--sysctl=<name>=<value>` on its `.pod`
 unit, so the setting reaches the namespaces the containers share.
 

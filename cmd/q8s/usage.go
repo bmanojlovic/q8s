@@ -16,6 +16,8 @@ Flags:
   --server <url>       Server URL for kubeconfig (default: https://localhost:{port})
   --service-cidr <cidr> IPv4 range for Service ClusterIPs (default: 172.30.0.0/16)
   --host-gateway-ip <ip> Address rootless pods use to reach the host (default: 169.254.1.2)
+  --pod-security-default <level>  Pod Security default for namespaces without labels:
+                       privileged, baseline or restricted (default: baseline)
   --reissue-server-cert  Re-issue the server certificate, keeping the CA and keys
   --rotate-ca          Replace the CA and every certificate (invalidates kubeconfigs)
   -h, --help

@@ -1175,7 +1175,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Pod", ns, pod.Name, quadlet.HostAccessReasons(pod.Spec, pod.Annotations)) {
+		if s.admitPodSecurity(w, r, ns, pod.Name, &pod.ObjectMeta, &pod.Spec) {
 			return
 		}
 		if s.rejectServiceAccountEscalation(w, r, "pods", ns, pod.Name, &pod.Spec, "run a workload as ServiceAccount") {
@@ -1321,7 +1321,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Pod", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec, patched.Annotations)) {
+		if s.admitPodSecurity(w, r, ns, patched.Name, &patched.ObjectMeta, &patched.Spec) {
 			return
 		}
 		if s.rejectServiceAccountEscalation(w, r, "pods", ns, patched.Name, &patched.Spec, "run a workload as ServiceAccount") {
@@ -3188,6 +3188,26 @@ func (s *Server) withDeploymentStatus(dep *appsv1.Deployment) *appsv1.Deployment
 	d.Status.ReadyReplicas = ready
 	d.Status.AvailableReplicas = ready
 	d.Status.UpdatedReplicas = desired
+	// Conditions are derived on read, like the rest of the status: q8s has
+	// no Deployment controller. Progressing is deliberately absent because
+	// q8s has no progress deadline to report against.
+	since := d.CreationTimestamp
+	available := appsv1.DeploymentCondition{
+		Type:               appsv1.DeploymentAvailable,
+		LastUpdateTime:     since,
+		LastTransitionTime: since,
+	}
+	if ready >= desired {
+		available.Status = corev1.ConditionTrue
+		available.Reason = "MinimumReplicasAvailable"
+	} else {
+		available.Status = corev1.ConditionFalse
+		available.Reason = "MinimumReplicasUnavailable"
+	}
+	d.Status.Conditions = []appsv1.DeploymentCondition{available}
+	if message := podSecurityBlockedMessage(d); message != "" {
+		d.Status.Conditions = append(d.Status.Conditions, deploymentReplicaFailureCondition(d, message))
+	}
 	return d
 }
 
@@ -3290,9 +3310,8 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Deployment", ns, dep.Name, quadlet.HostAccessReasons(dep.Spec.Template.Spec, dep.Spec.Template.Annotations)) {
-			return
-		}
+		blocked, blockedMessage := s.workloadPodSecurity(w, r, "Deployment", ns, dep.Name, &dep.Spec.Template.ObjectMeta, &dep.Spec.Template.Spec)
+		setPodSecurityBlocked(&dep, blockedMessage)
 		if s.rejectServiceAccountEscalation(w, r, "deployments", ns, dep.Name, &dep.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
@@ -3323,7 +3342,11 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
 			return
 		}
-		s.generateDeploymentQuadlets(created)
+		if blocked {
+			s.recordPodSecurityFailedCreate("Deployment", ns, created.Name, deploymentPodName(created.Name), created.UID, blockedMessage)
+		} else {
+			s.generateDeploymentQuadlets(created)
+		}
 		s.regenerateIngressConfigs(ns)
 		s.svcProxyChanged()
 		encode(w, created, http.StatusCreated)
@@ -3370,9 +3393,8 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Deployment", ns, dep.Name, quadlet.HostAccessReasons(dep.Spec.Template.Spec, dep.Spec.Template.Annotations)) {
-			return
-		}
+		blocked, blockedMessage := s.workloadPodSecurity(w, r, "Deployment", ns, dep.Name, &dep.Spec.Template.ObjectMeta, &dep.Spec.Template.Spec)
+		setPodSecurityBlocked(&dep, blockedMessage)
 		if s.rejectServiceAccountEscalation(w, r, "deployments", ns, dep.Name, &dep.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
@@ -3392,7 +3414,11 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
 		}
-		s.applyDeploymentUpdate(existing, updated, oldR)
+		if blocked {
+			s.recordPodSecurityFailedCreate("Deployment", ns, updated.Name, deploymentPodName(updated.Name), updated.UID, blockedMessage)
+		} else {
+			s.applyDeploymentUpdate(existing, updated, oldR)
+		}
 		s.regenerateIngressConfigs(ns)
 		s.svcProxyChanged()
 		encode(w, updated, http.StatusOK)
@@ -3470,9 +3496,8 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Deployment", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec.Template.Spec, patched.Spec.Template.Annotations)) {
-			return
-		}
+		blocked, blockedMessage := s.workloadPodSecurity(w, r, "Deployment", ns, patched.Name, &patched.Spec.Template.ObjectMeta, &patched.Spec.Template.Spec)
+		setPodSecurityBlocked(&patched, blockedMessage)
 		if s.rejectServiceAccountEscalation(w, r, "deployments", ns, patched.Name, &patched.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
@@ -3486,7 +3511,11 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
 			return
 		}
-		s.applyDeploymentUpdate(dep, updated, oldR)
+		if blocked {
+			s.recordPodSecurityFailedCreate("Deployment", ns, updated.Name, deploymentPodName(updated.Name), updated.UID, blockedMessage)
+		} else {
+			s.applyDeploymentUpdate(dep, updated, oldR)
+		}
 		s.regenerateIngressConfigs(ns)
 		s.svcProxyChanged()
 		encode(w, updated, http.StatusOK)
@@ -3740,6 +3769,9 @@ func (s *Server) handleNamespacePatch(w http.ResponseWriter, r *http.Request, na
 		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 		return
 	}
+	if !s.validatePodSecurityLabels(w, "Namespace", patched.Name, patched.Labels) {
+		return
+	}
 	if dry {
 		s.dryRunUpdated(&patched, ns)
 		encode(w, &patched, http.StatusOK)
@@ -3750,6 +3782,7 @@ func (s *Server) handleNamespacePatch(w http.ResponseWriter, r *http.Request, na
 		s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
 		return
 	}
+	s.namespacePodSecurityChanged(w, ns, updated)
 	encode(w, updated, http.StatusOK)
 }
 
@@ -3775,6 +3808,9 @@ func (s *Server) handleNamespaceCreate(w http.ResponseWriter, r *http.Request) {
 		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 		return
 	}
+	if !s.validatePodSecurityLabels(w, "Namespace", ns.Name, ns.Labels) {
+		return
+	}
 	unlock := s.lockObject("Namespace", "", ns.Name)
 	defer unlock()
 	if dry {
@@ -3794,6 +3830,7 @@ func (s *Server) handleNamespaceCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	s.generateNamespaceNetwork(created.Name)
 	s.attachNamespaceNetwork(created.Name)
+	s.namespacePodSecurityChanged(w, nil, created)
 	encode(w, created, http.StatusCreated)
 }
 
@@ -4078,9 +4115,8 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Job", ns, job.Name, quadlet.HostAccessReasons(job.Spec.Template.Spec, job.Spec.Template.Annotations)) {
-			return
-		}
+		blocked, blockedMessage := s.workloadPodSecurity(w, r, "Job", ns, job.Name, &job.Spec.Template.ObjectMeta, &job.Spec.Template.Spec)
+		setPodSecurityBlocked(&job, blockedMessage)
 		if s.rejectServiceAccountEscalation(w, r, "jobs", ns, job.Name, &job.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
@@ -4109,7 +4145,11 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			created = stored
 		}
 		if ipReady {
-			s.generateJobQuadlet(created)
+			if blocked {
+				s.recordPodSecurityFailedCreate("Job", ns, created.Name, jobPodName(created.Name), created.UID, blockedMessage)
+			} else {
+				s.generateJobQuadlet(created)
+			}
 		}
 		encode(w, created, http.StatusCreated)
 	case http.MethodPut:
@@ -4150,9 +4190,8 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Job", ns, job.Name, quadlet.HostAccessReasons(job.Spec.Template.Spec, job.Spec.Template.Annotations)) {
-			return
-		}
+		blocked, blockedMessage := s.workloadPodSecurity(w, r, "Job", ns, job.Name, &job.Spec.Template.ObjectMeta, &job.Spec.Template.Spec)
+		setPodSecurityBlocked(&job, blockedMessage)
 		if s.rejectServiceAccountEscalation(w, r, "jobs", ns, job.Name, &job.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
@@ -4190,6 +4229,9 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
+		}
+		if blocked {
+			s.recordPodSecurityFailedCreate("Job", ns, updated.Name, jobPodName(updated.Name), updated.UID, blockedMessage)
 		}
 		encode(w, updated, http.StatusOK)
 	case http.MethodPatch:
@@ -4259,9 +4301,8 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "Job", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec.Template.Spec, patched.Spec.Template.Annotations)) {
-			return
-		}
+		blocked, blockedMessage := s.workloadPodSecurity(w, r, "Job", ns, patched.Name, &patched.Spec.Template.ObjectMeta, &patched.Spec.Template.Spec)
+		setPodSecurityBlocked(&patched, blockedMessage)
 		if s.rejectServiceAccountEscalation(w, r, "jobs", ns, patched.Name, &patched.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
@@ -4277,7 +4318,9 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
 			return
 		}
-		if s.config.QuadletDir != "" {
+		if blocked {
+			s.recordPodSecurityFailedCreate("Job", ns, updated.Name, jobPodName(updated.Name), updated.UID, blockedMessage)
+		} else if s.config.QuadletDir != "" {
 			if resolved, envFile, err := s.resolvedJobEnv(updated); err == nil {
 				if files, err := quadlet.JobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec)); err == nil {
 					s.deployJobFiles(updated, files, nil)
@@ -4399,9 +4442,8 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "CronJob", ns, cj.Name, quadlet.HostAccessReasons(cj.Spec.JobTemplate.Spec.Template.Spec, cj.Spec.JobTemplate.Spec.Template.Annotations)) {
-			return
-		}
+		blocked, blockedMessage := s.workloadPodSecurity(w, r, "CronJob", ns, cj.Name, &cj.Spec.JobTemplate.Spec.Template.ObjectMeta, &cj.Spec.JobTemplate.Spec.Template.Spec)
+		setPodSecurityBlocked(&cj, blockedMessage)
 		if s.rejectServiceAccountEscalation(w, r, "cronjobs", ns, cj.Name, &cj.Spec.JobTemplate.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
@@ -4422,7 +4464,11 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStoreError(w, err, http.StatusConflict, "AlreadyExists")
 			return
 		}
-		s.generateCronJobQuadlets(created)
+		if blocked {
+			s.recordPodSecurityFailedCreate("CronJob", ns, created.Name, jobPodName(created.Name), created.UID, blockedMessage)
+		} else {
+			s.generateCronJobQuadlets(created)
+		}
 		encode(w, created, http.StatusCreated)
 	case http.MethodPut:
 		// Full-resource replace (kubectl replace / client-go Update()).
@@ -4466,9 +4512,8 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "CronJob", ns, cj.Name, quadlet.HostAccessReasons(cj.Spec.JobTemplate.Spec.Template.Spec, cj.Spec.JobTemplate.Spec.Template.Annotations)) {
-			return
-		}
+		blocked, blockedMessage := s.workloadPodSecurity(w, r, "CronJob", ns, cj.Name, &cj.Spec.JobTemplate.Spec.Template.ObjectMeta, &cj.Spec.JobTemplate.Spec.Template.Spec)
+		setPodSecurityBlocked(&cj, blockedMessage)
 		if s.rejectServiceAccountEscalation(w, r, "cronjobs", ns, cj.Name, &cj.Spec.JobTemplate.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
@@ -4492,7 +4537,11 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
 			return
 		}
-		s.generateCronJobQuadlets(updated)
+		if blocked {
+			s.recordPodSecurityFailedCreate("CronJob", ns, updated.Name, jobPodName(updated.Name), updated.UID, blockedMessage)
+		} else {
+			s.generateCronJobQuadlets(updated)
+		}
 		encode(w, updated, http.StatusOK)
 	case http.MethodPatch:
 		unlock := s.lockObject("CronJob", ns, name)
@@ -4565,9 +4614,8 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
-		if s.rejectHostAccess(w, r, "CronJob", ns, patched.Name, quadlet.HostAccessReasons(patched.Spec.JobTemplate.Spec.Template.Spec, patched.Spec.JobTemplate.Spec.Template.Annotations)) {
-			return
-		}
+		blocked, blockedMessage := s.workloadPodSecurity(w, r, "CronJob", ns, patched.Name, &patched.Spec.JobTemplate.Spec.Template.ObjectMeta, &patched.Spec.JobTemplate.Spec.Template.Spec)
+		setPodSecurityBlocked(&patched, blockedMessage)
 		if s.rejectServiceAccountEscalation(w, r, "cronjobs", ns, patched.Name, &patched.Spec.JobTemplate.Spec.Template.Spec, "run a workload as ServiceAccount") {
 			return
 		}
@@ -4581,7 +4629,11 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStoreError(w, err, http.StatusInternalServerError, "InternalError")
 			return
 		}
-		s.generateCronJobQuadlets(updated)
+		if blocked {
+			s.recordPodSecurityFailedCreate("CronJob", ns, updated.Name, jobPodName(updated.Name), updated.UID, blockedMessage)
+		} else {
+			s.generateCronJobQuadlets(updated)
+		}
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
 		policy, ok := s.deletePropagation(w, r)
@@ -5165,6 +5217,11 @@ func (s *Server) RestoreEnvFiles() {
 		return
 	}
 	for _, dep := range s.config.Store.AllDeployments() {
+		if podSecurityBlockedMessage(dep) != "" {
+			// Held back by Pod Security at write time. Startup reconcile must
+			// not re-evaluate pod security, so it leaves the object alone.
+			continue
+		}
 		for i := int32(0); i < deploymentReplicas(dep); i++ {
 			pod := s.materializeDeploymentInstance(dep, i)
 			if _, _, err := s.resolveEnvFrom(pod); err != nil {
@@ -5288,6 +5345,11 @@ func (s *Server) ReconcileQuadlets() {
 	// the same startup that brings the units back.
 	s.syncDaemonSetReplicas()
 	for _, dep := range s.config.Store.AllDeployments() {
+		if podSecurityBlockedMessage(dep) != "" {
+			// Held back by Pod Security at write time. Startup reconcile must
+			// not re-evaluate pod security, so it leaves the object alone.
+			continue
+		}
 		for i := int32(0); i < deploymentReplicas(dep); i++ {
 			instanceName := quadlet.DeploymentInstanceName(dep.Name, i)
 			f := filepath.Join(quadletDir, names.Host(names.KindPodContainerFile, dep.Namespace, instanceName, ""))
@@ -5465,6 +5527,9 @@ func (s *Server) ReconcileQuadlets() {
 	}
 
 	for _, job := range s.config.Store.AllJobs() {
+		if podSecurityBlockedMessage(job) != "" {
+			continue
+		}
 		// Existing Job units are re-rendered too, so an upgrade that changes
 		// rendering (e.g. the UserNS size) reaches them; only a missing unit
 		// is started. A Job that still has no fixed address (an upgrade from
@@ -5520,6 +5585,9 @@ func (s *Server) ReconcileQuadlets() {
 		timerDir = quadletDir
 	}
 	for _, cj := range s.config.Store.AllCronJobs() {
+		if podSecurityBlockedMessage(cj) != "" {
+			continue
+		}
 		cf := filepath.Join(quadletDir, names.Host(names.KindCronJobFile, cj.Namespace, cj.Name))
 		tf := filepath.Join(timerDir, names.Host(names.KindCronJobTimer, cj.Namespace, cj.Name))
 		if claim, _, missingClaim := s.firstMissingClaim(cj.Namespace, cj.Spec.JobTemplate.Spec.Template.Spec); missingClaim && missing(cf) {
@@ -6218,6 +6286,9 @@ func (s *Server) generateJobQuadlet(job *batchv1.Job) bool {
 	if s.config.QuadletDir == "" {
 		return false
 	}
+	if podSecurityBlockedMessage(job) != "" {
+		return false
+	}
 	if current, ipReady := s.ensureJobPodIP(job); !ipReady {
 		return false
 	} else if current != nil {
@@ -6326,6 +6397,9 @@ func (s *Server) renderCronJobQuadlets(cj *batchv1.CronJob) bool {
 func (s *Server) deployCronJobQuadlets(cj *batchv1.CronJob, start bool) bool {
 	quadletDir := s.config.QuadletDir
 	if quadletDir == "" {
+		return false
+	}
+	if podSecurityBlockedMessage(cj) != "" {
 		return false
 	}
 	if claim, _, missing := s.firstMissingClaim(cj.Namespace, cj.Spec.JobTemplate.Spec.Template.Spec); missing {
@@ -6833,6 +6907,12 @@ func (s *Server) withNodePortPublish(pod *corev1.Pod) *corev1.Pod {
 
 func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, restart bool) bool {
 	if s.config.QuadletDir == "" {
+		return false
+	}
+	if podSecurityBlockedMessage(dep) != "" {
+		// Held back by Pod Security at write time. No render path, including
+		// the wait helpers, may start it; only a later write or a namespace
+		// relabel clears the marker.
 		return false
 	}
 	instanceName := quadlet.DeploymentInstanceName(dep.Name, i)

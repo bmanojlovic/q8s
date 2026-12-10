@@ -108,8 +108,8 @@ func discoveredGVKs(t *testing.T, baseURL string) []discoveredGVK {
 				continue
 			}
 			if !slices.Contains(resource.Verbs, "get") {
-				// A virtual resource such as hostnetworks.q8s.io (verb "use"
-				// only) has no object, so there is no schema to publish.
+				// A resource without get has no object to publish a schema
+				// for.
 				continue
 			}
 			gvk := discoveredGVK{Group: group, Version: version, Kind: resource.Kind}

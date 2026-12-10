@@ -13,12 +13,14 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/pod-security-admission/policy"
 	"q8s/internal/cronruns"
 	"q8s/internal/crstore"
 	"q8s/internal/quadlet"
 	"q8s/internal/store"
 	"q8s/internal/svcnet"
 	"q8s/internal/systemd"
+	"q8s/pkg/install"
 )
 
 // Config holds server configuration.
@@ -87,6 +89,9 @@ type Config struct {
 	// The node advertises one of each, a workload that requests one gets it in
 	// its quadlet, and a second consumer waits until the first pod is deleted.
 	Devices map[string]string
+	// PodSecurity holds the cluster-wide Pod Security Admission defaults for
+	// namespaces without pod-security.kubernetes.io labels.
+	PodSecurity install.PodSecurityConfig
 }
 
 // Server is the k8s-compatible API server.
@@ -157,6 +162,10 @@ type Server struct {
 	// leases is the in-memory coordination.k8s.io/v1 Lease store. Leases are
 	// deliberately not persisted; see leases.go.
 	leases leaseStore
+	// podSecurity is the Pod Security Standards evaluator, built once. The
+	// once lets a Server built by a test without New create it lazily.
+	podSecurity     policy.Evaluator
+	podSecurityOnce sync.Once
 }
 
 // maxRequestBodyBytes caps request bodies (same order of magnitude as real
@@ -174,6 +183,10 @@ func New(cfg Config) (*Server, error) {
 	cfg.Store.SetNode(nodeName(), getInternalIP())
 	if err := quadlet.ValidateDevices(cfg.Devices); err != nil {
 		return nil, fmt.Errorf("invalid devices: %w", err)
+	}
+	cfg.PodSecurity = cfg.PodSecurity.Normalized()
+	if err := install.ValidatePodSecurity(cfg.PodSecurity); err != nil {
+		return nil, fmt.Errorf("invalid pod security configuration: %w", err)
 	}
 	if len(cfg.CertPEM) == 0 || len(cfg.KeyPEM) == 0 {
 		return nil, fmt.Errorf("TLS certificate and key are required")
@@ -404,8 +417,6 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/apis/networking.k8s.io/v1", s.handleNetworkingV1)
 	s.mux.HandleFunc("/apis/discovery.k8s.io", s.handleDiscoveryRoot)
 	s.mux.HandleFunc("/apis/discovery.k8s.io/v1", s.handleDiscoveryV1)
-	s.mux.HandleFunc("/apis/q8s.io", s.handleQ8sRoot)
-	s.mux.HandleFunc("/apis/q8s.io/v1", s.handleQ8sV1)
 	s.mux.HandleFunc("/apis/traefik.io", s.handleTraefikRoot)
 	s.mux.HandleFunc("/apis/traefik.io/v1alpha1", s.handleTraefikV1Alpha1)
 	s.mux.HandleFunc("/apis/rbac.authorization.k8s.io", s.handleRBACRoot)

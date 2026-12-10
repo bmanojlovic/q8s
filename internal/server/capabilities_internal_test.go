@@ -174,15 +174,11 @@ func TestHostAccessCapabilities(t *testing.T) {
 	alice := tlsClient(ca.issue(t, "alice", nil))
 	admin := tlsClient(ca.issue(t, "root", []string{"system:masters"}))
 	allowEdit(t, env.srv, "team", "alice")
-	addHostNetworkClusterRole(t, env.srv, "q8s-hostnetwork")
-	createRoleBindingForTest(t, env.srv, "team", "alice-hostnetwork", "ClusterRole", "q8s-hostnetwork",
-		userSubject("alice"))
 
 	t.Run("non-admin add NET_ADMIN is forbidden", func(t *testing.T) {
 		resp := doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"),
 			capabilityPod("cap-net-admin", "team", capabilitySet([]string{"NET_ADMIN"}, nil)))
-		requireHostAccessForbidden(t, resp, "cap-net-admin",
-			"spec.containers[0].securityContext.capabilities.add[NET_ADMIN]")
+		requirePodSecurityForbidden(t, resp, "pods", "cap-net-admin", "NET_ADMIN")
 		if _, err := env.st.GetPod("team", "cap-net-admin"); err == nil {
 			t.Fatal("pod with NET_ADMIN was stored for a non-administrator")
 		}
@@ -191,15 +187,13 @@ func TestHostAccessCapabilities(t *testing.T) {
 	t.Run("non-admin add CAP_NET_ADMIN is forbidden", func(t *testing.T) {
 		resp := doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"),
 			capabilityPod("cap-prefixed", "team", capabilitySet([]string{"CAP_NET_ADMIN"}, nil)))
-		requireHostAccessForbidden(t, resp, "cap-prefixed",
-			"spec.containers[0].securityContext.capabilities.add[CAP_NET_ADMIN]")
+		requirePodSecurityForbidden(t, resp, "pods", "cap-prefixed", "CAP_NET_ADMIN")
 	})
 
 	t.Run("non-admin add ALL is forbidden", func(t *testing.T) {
 		resp := doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"),
 			capabilityPod("cap-all", "team", capabilitySet([]string{"ALL"}, nil)))
-		requireHostAccessForbidden(t, resp, "cap-all",
-			"spec.containers[0].securityContext.capabilities.add[ALL]")
+		requirePodSecurityForbidden(t, resp, "pods", "cap-all", "ALL")
 	})
 
 	t.Run("non-admin add baseline CHOWN is allowed", func(t *testing.T) {
@@ -212,17 +206,17 @@ func TestHostAccessCapabilities(t *testing.T) {
 			capabilityPod("cap-drop-all", "team", capabilitySet(nil, []string{"ALL"}))), http.StatusCreated)
 	})
 
-	t.Run("hostNetwork with NET_ADMIN is still administrator-only", func(t *testing.T) {
+	t.Run("hostNetwork with NET_ADMIN is still forbidden", func(t *testing.T) {
 		pod := capabilityPod("cap-host-net", "team", capabilitySet([]string{"NET_ADMIN"}, nil))
 		pod.Spec.HostNetwork = true
 		resp := doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), pod)
-		requireHostAccessForbidden(t, resp, "cap-host-net",
-			"spec.containers[0].securityContext.capabilities.add[NET_ADMIN]")
+		requirePodSecurityForbidden(t, resp, "pods", "cap-host-net", "NET_ADMIN", "host namespaces")
 	})
 
-	t.Run("hostNetwork alone stays delegated", func(t *testing.T) {
-		requireStatus(t, doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"),
-			hostNetworkPod("cap-host-net-only", "team")), http.StatusCreated)
+	t.Run("hostNetwork alone is forbidden at baseline", func(t *testing.T) {
+		resp := doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"),
+			hostNetworkPod("cap-host-net-only", "team"))
+		requirePodSecurityForbidden(t, resp, "pods", "cap-host-net-only", "host namespaces")
 	})
 
 	t.Run("administrator may add NET_ADMIN", func(t *testing.T) {
@@ -241,11 +235,22 @@ func TestHostAccessCapabilities(t *testing.T) {
 		requireStatus(t, doAs(t, admin, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), pod), http.StatusCreated)
 	})
 
-	t.Run("deployment template follow the same rule", func(t *testing.T) {
+	t.Run("deployment template is stored and held back", func(t *testing.T) {
 		resp := doAs(t, alice, http.MethodPost, env.URL("/apis/apps/v1/namespaces/team/deployments"),
 			capabilityDeployment("cap-dep", "team", capabilitySet([]string{"NET_ADMIN"}, nil)))
-		requireHostAccessForbidden(t, resp, "cap-dep",
-			"spec.containers[0].securityContext.capabilities.add[NET_ADMIN]")
+		requireStatus(t, resp, http.StatusCreated)
+		if got := resp.Header.Get("Warning"); !strings.Contains(got, "NET_ADMIN") {
+			resp.Body.Close()
+			t.Fatalf("Warning = %q, want the NET_ADMIN warning", got)
+		}
+		resp.Body.Close()
+		dep, err := env.st.GetDeployment("team", "cap-dep")
+		if err != nil {
+			t.Fatalf("deployment was not stored: %v", err)
+		}
+		if podSecurityBlockedMessage(dep) == "" {
+			t.Fatal("violating deployment template was not held back")
+		}
 	})
 }
 
@@ -266,8 +271,8 @@ func TestClusterAdminBindingIsAdministrator(t *testing.T) {
 	}
 	requireStatus(t, doAs(t, alice, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), pod("alice-otbr")),
 		http.StatusCreated)
-	requireHostAccessForbidden(t, doAs(t, bob, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), pod("bob-otbr")),
-		"bob-otbr", "spec.containers[0].securityContext.capabilities.add[NET_ADMIN]")
+	requirePodSecurityForbidden(t, doAs(t, bob, http.MethodPost, env.URL("/api/v1/namespaces/team/pods"), pod("bob-otbr")),
+		"pods", "bob-otbr", "NET_ADMIN")
 
 	if !env.srv.isAdministrator(userInfo{Name: "alice"}) {
 		t.Fatal("alice bound to cluster-admin by a ClusterRoleBinding is not an administrator")

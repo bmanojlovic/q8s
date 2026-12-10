@@ -25,6 +25,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/pod-security-admission/api"
 	"q8s/internal/cronruns"
 	"q8s/internal/crstore"
 	"q8s/internal/fsutil"
@@ -213,6 +214,14 @@ func parseInstallArgs(args []string, port int) (install.InstallConfig, error) {
 				return cfg, fmt.Errorf("invalid --host-gateway-ip %q: %w", args[i], err)
 			}
 			cfg.HostGatewayIP = args[i]
+		case "--pod-security-default":
+			i++
+			if i >= len(args) {
+				return cfg, fmt.Errorf("--pod-security-default requires a value")
+			}
+			if err := setPodSecurityDefault(&cfg, args[i]); err != nil {
+				return cfg, err
+			}
 		case "--rotate-ca":
 			cfg.RotateCA = true
 		case "--reissue-server-cert":
@@ -220,10 +229,27 @@ func parseInstallArgs(args []string, port int) (install.InstallConfig, error) {
 		case "--regenerate-certs":
 			return cfg, fmt.Errorf("--regenerate-certs has been removed: use --rotate-ca to replace the CA and all certificates, or run q8s install without it to re-issue the server certificate")
 		default:
+			if value, ok := strings.CutPrefix(args[i], "--pod-security-default="); ok {
+				if err := setPodSecurityDefault(&cfg, value); err != nil {
+					return cfg, err
+				}
+				continue
+			}
 			return cfg, fmt.Errorf("unknown flag: %s", args[i])
 		}
 	}
 	return cfg, nil
+}
+
+// setPodSecurityDefault sets the enforce default of the Pod Security
+// configuration. Warn and audit follow the enforce level unless config.json
+// names them explicitly (see install.PodSecurityConfig.Normalized).
+func setPodSecurityDefault(cfg *install.InstallConfig, value string) error {
+	if _, err := api.ParseLevel(value); err != nil {
+		return fmt.Errorf("invalid --pod-security-default %q: %w", value, err)
+	}
+	cfg.PodSecurity.Enforce = value
+	return nil
 }
 
 func cmdInstall() {
@@ -673,6 +699,7 @@ func cmdServe() {
 		Port:          resolvePort(d),
 		HostGatewayIP: hostGatewayIP,
 		Devices:       persistent.Devices,
+		PodSecurity:   persistent.PodSecurity,
 		ServiceNet: svcnet.NewApplier(svcnet.ApplierConfig{
 			Rootless: mode == systemd.ModeRootless,
 			Logf: func(format string, args ...interface{}) {
