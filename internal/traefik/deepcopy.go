@@ -270,6 +270,22 @@ func (in *TLSOptionSpec) DeepCopy() *TLSOptionSpec {
 	if in.ALPNProtocols != nil {
 		out.ALPNProtocols = append([]string(nil), in.ALPNProtocols...)
 	}
+	if in.ClientAuth != nil {
+		out.ClientAuth = in.ClientAuth.DeepCopy()
+	}
+	return out
+}
+
+// DeepCopy returns a deep copy of the TLSClientAuth.
+func (in *TLSClientAuth) DeepCopy() *TLSClientAuth {
+	if in == nil {
+		return nil
+	}
+	out := new(TLSClientAuth)
+	*out = *in
+	if in.SecretNames != nil {
+		out.SecretNames = append([]string(nil), in.SecretNames...)
+	}
 	return out
 }
 

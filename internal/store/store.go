@@ -208,6 +208,8 @@ func eventAPIVersion(kind string) string {
 		return "apps/v1"
 	case "Job", "CronJob":
 		return "batch/v1"
+	case "Middleware", "TLSOption", "IngressRouteTCP":
+		return traefik.APIVersion
 	default:
 		return "v1"
 	}

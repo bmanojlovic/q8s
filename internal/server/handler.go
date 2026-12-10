@@ -2624,6 +2624,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 			return
 		}
 		s.writeSecretFiles(created)
+		s.regenerateClientAuthTLSOptions(created.Namespace, created.Name)
 		s.refreshProjectedVolumes("Secret", created.Namespace, created.Name)
 		// Release the Secret lock before refreshing CronJobs: objlock.go
 		// orders CronJob before Secret, so the refresh must not run under
@@ -2693,6 +2694,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		}
 		s.removeStaleSecretFiles(updated)
 		s.writeSecretFiles(updated)
+		s.regenerateClientAuthTLSOptions(updated.Namespace, updated.Name)
 		s.refreshProjectedVolumes("Secret", updated.Namespace, updated.Name)
 		// See the POST branch: unlock before the CronJob refresh.
 		s.unlockAndRefreshCronJobs(unlock, ns, updated.Name, "")
@@ -2775,6 +2777,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		}
 		s.removeStaleSecretFiles(updated)
 		s.writeSecretFiles(updated)
+		s.regenerateClientAuthTLSOptions(updated.Namespace, updated.Name)
 		s.refreshProjectedVolumes("Secret", updated.Namespace, updated.Name)
 		// See the POST branch: unlock before the CronJob refresh.
 		s.unlockAndRefreshCronJobs(unlock, ns, updated.Name, "")
@@ -8316,6 +8319,10 @@ func (s *Server) deleteSecretByName(ns, name string) error {
 	if sec != nil {
 		s.removeSecretFiles(sec)
 	}
+	// A TLSOption clientAuth that referenced the Secret must fail closed now:
+	// regenerate it with the Secret gone rather than leave a stale CA in the
+	// Traefik file.
+	s.regenerateClientAuthTLSOptions(ns, name)
 	return nil
 }
 

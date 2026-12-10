@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"q8s/internal/traefik"
 )
@@ -150,10 +151,22 @@ var (
 	tlsCurveNameRE  = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 )
 
+// clientAuthTypes lists the values Traefik's TLSOption accepts in
+// clientAuth.clientAuthType. An empty value means Traefik's default,
+// NoClientCert.
+var clientAuthTypes = map[string]bool{
+	"":                           true,
+	"NoClientCert":               true,
+	"RequestClientCert":          true,
+	"RequireAnyClientCert":       true,
+	"VerifyClientCertIfGiven":    true,
+	"RequireAndVerifyClientCert": true,
+}
+
 // validateTLSOption checks the supported TLSOption subset. The API calls it
 // on create, update, patch and apply, so it is the single choke point. As for
 // Middleware, the strict decoder has already rejected fields outside the
-// subset, including clientAuth.
+// subset.
 func validateTLSOption(opt *traefik.TLSOption) error {
 	if err := validateLabels("metadata.labels", opt.Labels); err != nil {
 		return err
@@ -177,6 +190,23 @@ func validateTLSOption(opt *traefik.TLSOption) error {
 	for i, protocol := range opt.Spec.ALPNProtocols {
 		if err := validateALPNProtocol(protocol); err != nil {
 			return fmt.Errorf("spec.alpnProtocols[%d] %q is invalid: %w", i, protocol, err)
+		}
+	}
+	if auth := opt.Spec.ClientAuth; auth != nil {
+		if !clientAuthTypes[auth.ClientAuthType] {
+			return fmt.Errorf("spec.clientAuth.clientAuthType %q is invalid: must be one of NoClientCert, RequestClientCert, RequireAnyClientCert, VerifyClientCertIfGiven or RequireAndVerifyClientCert", auth.ClientAuthType)
+		}
+		for i, secretName := range auth.SecretNames {
+			if msgs := validation.IsDNS1123Subdomain(secretName); len(msgs) > 0 {
+				return fmt.Errorf("spec.clientAuth.secretNames[%d] %q is invalid: %s", i, secretName, strings.Join(msgs, "; "))
+			}
+		}
+		// Traefik verifies a client certificate against the CAs from these
+		// Secrets. Without any, every client would be rejected, which is a
+		// configuration mistake worth catching at admission time rather
+		// than as a mysterious handshake failure.
+		if (auth.ClientAuthType == "VerifyClientCertIfGiven" || auth.ClientAuthType == "RequireAndVerifyClientCert") && len(auth.SecretNames) == 0 {
+			return fmt.Errorf("spec.clientAuth.clientAuthType %q requires at least one entry in spec.clientAuth.secretNames", auth.ClientAuthType)
 		}
 	}
 	return nil

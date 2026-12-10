@@ -2,14 +2,24 @@ package server
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
@@ -754,7 +764,26 @@ type tlsOptionDocument struct {
 }
 
 type tlsOptionConfig struct {
-	Options map[string]traefik.TLSOptionSpec `json:"options"`
+	Options map[string]tlsOptionFileSpec `json:"options"`
+}
+
+// tlsOptionFileSpec is the file-provider shape of a TLSOption. It differs
+// from traefik.TLSOptionSpec only in clientAuth: the file provider has no
+// Secret references and takes the CA PEM content in caFiles instead.
+type tlsOptionFileSpec struct {
+	MinVersion               string                   `json:"minVersion,omitempty"`
+	MaxVersion               string                   `json:"maxVersion,omitempty"`
+	CipherSuites             []string                 `json:"cipherSuites,omitempty"`
+	CurvePreferences         []string                 `json:"curvePreferences,omitempty"`
+	ALPNProtocols            []string                 `json:"alpnProtocols,omitempty"`
+	SNIStrict                bool                     `json:"sniStrict,omitempty"`
+	PreferServerCipherSuites bool                     `json:"preferServerCipherSuites,omitempty"`
+	ClientAuth               *tlsOptionFileClientAuth `json:"clientAuth,omitempty"`
+}
+
+type tlsOptionFileClientAuth struct {
+	CAFiles        []string `json:"caFiles,omitempty"`
+	ClientAuthType string   `json:"clientAuthType,omitempty"`
 }
 
 type tcpDocument struct {
@@ -869,13 +898,46 @@ func (s *Server) generateMiddlewareConfig(mw *traefik.Middleware) {
 // generateTLSOptionConfig writes the file-provider config for one TLSOption.
 // The object key is <namespace>-<name>, the same form Traefik's Kubernetes
 // provider uses and the same form a route reference is written with.
+//
+// clientAuth is rendered fail closed: the clientAuthType is always written,
+// and only the CA bundles that could actually be read and parsed are added to
+// caFiles. A missing Secret, a missing tls.ca/ca.crt key or invalid PEM never
+// drops the block or weakens the type, so Traefik keeps verifying clients
+// (with no trusted CA, which rejects them) instead of quietly accepting them.
 func (s *Server) generateTLSOptionConfig(opt *traefik.TLSOption) {
 	if s.config.TraefikDir == "" {
 		return
 	}
+	spec := tlsOptionFileSpec{
+		MinVersion:               opt.Spec.MinVersion,
+		MaxVersion:               opt.Spec.MaxVersion,
+		CipherSuites:             opt.Spec.CipherSuites,
+		CurvePreferences:         opt.Spec.CurvePreferences,
+		ALPNProtocols:            opt.Spec.ALPNProtocols,
+		SNIStrict:                opt.Spec.SNIStrict,
+		PreferServerCipherSuites: opt.Spec.PreferServerCipherSuites,
+	}
+	if auth := opt.Spec.ClientAuth; auth != nil {
+		spec.ClientAuth = &tlsOptionFileClientAuth{ClientAuthType: auth.ClientAuthType}
+		for _, secretName := range auth.SecretNames {
+			ca, err := s.clientAuthCA(opt.Namespace, secretName)
+			if err != nil {
+				s.tlsOptionClientAuthProblem(opt, err)
+				continue
+			}
+			spec.ClientAuth.CAFiles = append(spec.ClientAuth.CAFiles, string(ca))
+		}
+		if clientAuthVerifies(auth.ClientAuthType) && len(spec.ClientAuth.CAFiles) == 0 {
+			// An empty caFiles is not "trust nobody": Go's TLS stack then
+			// verifies client certificates against the system roots of the
+			// Traefik image, so any publicly issued client certificate would
+			// pass. A CA whose key no longer exists keeps the option closed.
+			spec.ClientAuth.CAFiles = []string{denyAllClientCA()}
+		}
+	}
 	doc := tlsOptionDocument{TLS: tlsOptionConfig{
-		Options: map[string]traefik.TLSOptionSpec{
-			names.Host(names.KindTLSOptionKey, opt.Namespace, opt.Name): opt.Spec,
+		Options: map[string]tlsOptionFileSpec{
+			names.Host(names.KindTLSOptionKey, opt.Namespace, opt.Name): spec,
 		},
 	}}
 	content, err := yaml.Marshal(doc)
@@ -885,6 +947,97 @@ func (s *Server) generateTLSOptionConfig(opt *traefik.TLSOption) {
 	}
 	s.writeTraefikConfigFile(tlsOptionFilename(opt.Namespace, opt.Name), content)
 	s.removeTraefikConfigFile(legacyTLSOptionFilename(opt.Namespace, opt.Name))
+}
+
+// clientAuthCA returns the CA PEM bundle from one Secret named by
+// TLSOption.clientAuth. Traefik's Kubernetes provider reads tls.ca and falls
+// back to ca.crt; nothing else in the Secret is read, so tls.key and tls.crt
+// never reach a Traefik file.
+func (s *Server) clientAuthCA(ns, name string) ([]byte, error) {
+	secret, err := s.config.Store.GetSecret(ns, name)
+	if err != nil {
+		return nil, fmt.Errorf("secret %s/%s: %v", ns, name, err)
+	}
+	ca, ok := secret.Data["tls.ca"]
+	key := "tls.ca"
+	if !ok || len(ca) == 0 {
+		ca, ok = secret.Data["ca.crt"]
+		key = "ca.crt"
+	}
+	if !ok || len(ca) == 0 {
+		return nil, fmt.Errorf("secret %s/%s has neither a tls.ca nor a ca.crt key", ns, name)
+	}
+	if err := validateCAPEM(ca); err != nil {
+		return nil, fmt.Errorf("secret %s/%s key %q: %v", ns, name, key, err)
+	}
+	return ca, nil
+}
+
+// validateCAPEM checks that data holds one or more PEM CERTIFICATE blocks and
+// that every block parses as an X.509 certificate. Traefik's caFiles accepts
+// a bundle, so a Secret may hold several certificates, but anything else must
+// not be rendered as a CA.
+func validateCAPEM(data []byte) error {
+	rest := data
+	count := 0
+	for {
+		rest = bytes.TrimSpace(rest)
+		if len(rest) == 0 {
+			break
+		}
+		if !bytes.HasPrefix(rest, []byte("-----BEGIN ")) {
+			return fmt.Errorf("is not a PEM CERTIFICATE block")
+		}
+		block, tail := pem.Decode(rest)
+		if block == nil {
+			return fmt.Errorf("contains a malformed PEM block")
+		}
+		if block.Type != "CERTIFICATE" {
+			return fmt.Errorf("contains a %q block, want CERTIFICATE", block.Type)
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return fmt.Errorf("contains an invalid certificate: %v", err)
+		}
+		count++
+		rest = tail
+	}
+	if count == 0 {
+		return fmt.Errorf("contains no PEM CERTIFICATE block")
+	}
+	return nil
+}
+
+// tlsOptionClientAuthProblem records the fail-closed rendering of one
+// clientAuth CA source: a Warning event on the TLSOption naming the Secret
+// and key, plus one log line.
+func (s *Server) tlsOptionClientAuthProblem(opt *traefik.TLSOption, err error) {
+	message := fmt.Sprintf("clientAuth CA unavailable, rendering without it: %v", err)
+	fmt.Printf("traefik config: tlsoption %s/%s: %s\n", opt.Namespace, opt.Name, message)
+	if s.config.Store == nil {
+		return
+	}
+	s.config.Store.RecordEvent("TLSOption", opt.Namespace, opt.Name, opt.UID,
+		corev1.EventTypeWarning, "ClientAuthCAUnavailable", message)
+}
+
+// regenerateClientAuthTLSOptions rewrites the TLSOption files in ns whose
+// clientAuth references the named Secret. secretNames are namespace local, so
+// no other namespace has to be scanned.
+func (s *Server) regenerateClientAuthTLSOptions(ns, secretName string) {
+	if s.config.TraefikDir == "" {
+		return
+	}
+	for _, opt := range s.config.Store.TLSOptions(ns) {
+		if opt.Spec.ClientAuth == nil {
+			continue
+		}
+		for _, name := range opt.Spec.ClientAuth.SecretNames {
+			if name == secretName {
+				s.generateTLSOptionConfig(opt)
+				break
+			}
+		}
+	}
 }
 
 // generateTCPConfig writes the file-provider config for one IngressRouteTCP:
@@ -1108,4 +1261,42 @@ func ingressRouteTCPsToTable(items []*traefik.IngressRouteTCP, rv string) *table
 		})
 	}
 	return t
+}
+
+// clientAuthVerifies reports whether a clientAuthType verifies the client
+// certificate against caFiles.
+func clientAuthVerifies(clientAuthType string) bool {
+	return clientAuthType == "VerifyClientCertIfGiven" || clientAuthType == "RequireAndVerifyClientCert"
+}
+
+var (
+	denyAllCAOnce sync.Once
+	denyAllCAPEM  string
+)
+
+// denyAllClientCA returns a self-signed CA certificate whose private key was
+// discarded right after signing, so no client certificate can ever chain to
+// it. It stands in for a clientAuth CA that cannot be read.
+func denyAllClientCA() string {
+	denyAllCAOnce.Do(func() {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			panic(fmt.Sprintf("deny-all client CA key: %v", err))
+		}
+		template := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "q8s deny-all client CA"},
+			NotBefore:             time.Unix(0, 0),
+			NotAfter:              time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC),
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+		if err != nil {
+			panic(fmt.Sprintf("deny-all client CA: %v", err))
+		}
+		denyAllCAPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	})
+	return denyAllCAPEM
 }

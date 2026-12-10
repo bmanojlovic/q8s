@@ -7,8 +7,8 @@ Kubernetes provider also work here:
 - `Middleware` for the HTTP middlewares needed by web front ends: IP
   allowlists, redirects, path rewriting, security headers and forward
   authentication.
-- `TLSOption` for TLS connection settings such as the minimum version and
-  the advertised ALPN protocols.
+- `TLSOption` for TLS connection settings such as the minimum version, the
+  advertised ALPN protocols and client certificate authentication (mTLS).
 - `IngressRouteTCP` for TCP entrypoints such as mail ports, including the
   PROXY protocol, TLS passthrough and TLS termination with a certificate
   resolver and optional TLS options.
@@ -206,7 +206,7 @@ Supported fields are `address`, `trustForwardHeader`,
 `addAuthCookiesToResponse`, `forwardBody`, `maxBodySize`,
 `preserveLocationHeader` and `headerField`. `tls` references Secrets and is
 outside the subset, so it is rejected as an unknown field with HTTP 422,
-the same way `TLSOption.clientAuth` is rejected. Other Traefik forwardAuth
+as are unknown TLSOption fields. Other Traefik forwardAuth
 fields that q8s does not render, such as `preserveRequestMethod` and
 `maxResponseBodySize`, are rejected too.
 
@@ -294,10 +294,6 @@ Supported fields:
 - `sniStrict` and `preferServerCipherSuites` are booleans. The latter is
   deprecated upstream but accepted and rendered.
 
-`clientAuth` references Secrets and is outside the subset. It is rejected as an
-unknown field with HTTP 422, the same way an unsupported Middleware type is
-rejected.
-
 The file layout for the example is:
 
 ```yaml
@@ -315,6 +311,85 @@ tls:
       preferServerCipherSuites: true
       sniStrict: true
 ```
+
+### `clientAuth`
+
+`clientAuth` configures TLS client authentication (mTLS). Traefik's Kubernetes
+provider takes the CA certificates from Secrets; the file provider takes their
+PEM content instead, and q8s renders that translation.
+
+```yaml
+apiVersion: traefik.io/v1alpha1
+kind: TLSOption
+metadata:
+  name: mtls
+  namespace: default
+spec:
+  minVersion: VersionTLS12
+  clientAuth:
+    secretNames:
+      - client-ca
+    clientAuthType: RequireAndVerifyClientCert
+```
+
+- `secretNames` names Secrets in the same namespace as the TLSOption. For
+  each one q8s reads the `tls.ca` key, and `ca.crt` when `tls.ca` is absent.
+  The value must be one or more PEM `CERTIFICATE` blocks; a bundle with
+  several certificates is accepted. Only those CA keys are read. `tls.key`,
+  `tls.crt` and every other key of the Secret never reach a Traefik file.
+- `clientAuthType` is one of `NoClientCert`, `RequestClientCert`,
+  `RequireAnyClientCert`, `VerifyClientCertIfGiven` or
+  `RequireAndVerifyClientCert`. An empty value means Traefik's default,
+  `NoClientCert`. `VerifyClientCertIfGiven` and
+  `RequireAndVerifyClientCert` require at least one `secretNames` entry;
+  an object that sets one of them without a Secret is rejected with HTTP 422.
+  `secretNames` entries must be valid DNS-1123 subdomain names.
+
+Each CA bundle becomes one `caFiles` entry, written inline as PEM content:
+
+```yaml
+tls:
+  options:
+    default-mtls:
+      clientAuth:
+        caFiles:
+        - |
+          -----BEGIN CERTIFICATE-----
+          ...
+          -----END CERTIFICATE-----
+        clientAuthType: RequireAndVerifyClientCert
+      minVersion: VersionTLS12
+```
+
+The PEM is inline, not a host file path: Traefik runs in a container and q8s
+cannot know where the file provider directory is mounted there.
+
+Rendering is fail closed. If a referenced Secret is missing, has neither
+`tls.ca` nor `ca.crt`, or does not hold valid PEM certificates, the file still
+contains the `clientAuth` block with the configured `clientAuthType` and only
+the CA bundles that were valid. When none is left for a verifying type
+(`VerifyClientCertIfGiven`, `RequireAndVerifyClientCert`), q8s writes a
+deny-all CA instead: a self-signed CA whose private key was discarded, so no
+certificate chains to it. An empty `caFiles` would not be safe: Go's TLS stack
+then verifies client certificates against the system roots of the Traefik
+image, and any publicly issued client certificate would pass. Traefik
+therefore rejects clients rather than accepting them. q8s records a Warning event on the TLSOption that
+names the Secret and key, and logs one line. This is also what happens when a
+Secret is deleted while a TLSOption still references it.
+
+Creating, updating or deleting a Secret rewrites the TLSOption files in that
+namespace whose `clientAuth.secretNames` contains it, so rotating a CA takes
+effect without changing the TLSOption. Startup reconciliation rewrites a
+missing TLSOption file as well.
+
+Traefik selects a TLS option by SNI, so every router that serves one host must
+use the same TLSOption: an Ingress annotation
+`traefik.ingress.kubernetes.io/router.tls.options` and an IngressRouteTCP
+`tls.options` reference have to agree for the same host name.
+
+q8s reads only the CA keys of a Secret in the TLSOption's namespace for client
+verification. It still does not read `spec.tls[].secretName` on an Ingress for
+server certificates; see [Ingress](ingress.md#tls-termination).
 
 ## Ingress middleware references
 

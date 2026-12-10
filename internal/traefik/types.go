@@ -99,7 +99,7 @@ type AddPrefix struct {
 
 // ForwardAuth delegates request authentication to an external service. tls
 // references Secrets and is deliberately absent: the strict decoder rejects
-// it as an unknown field, the same way TLSOption rejects clientAuth.
+// it as an unknown field.
 type ForwardAuth struct {
 	Address                  string   `json:"address,omitempty"`
 	TrustForwardHeader       bool     `json:"trustForwardHeader,omitempty"`
@@ -149,16 +149,25 @@ type TLSOption struct {
 }
 
 // TLSOptionSpec holds the TLS options q8s renders into the file provider.
-// clientAuth is deliberately absent: it references Secrets, which are outside
-// the subset. The strict decoder rejects it as an unknown field.
 type TLSOptionSpec struct {
-	MinVersion               string   `json:"minVersion,omitempty"`
-	MaxVersion               string   `json:"maxVersion,omitempty"`
-	CipherSuites             []string `json:"cipherSuites,omitempty"`
-	CurvePreferences         []string `json:"curvePreferences,omitempty"`
-	ALPNProtocols            []string `json:"alpnProtocols,omitempty"`
-	SNIStrict                bool     `json:"sniStrict,omitempty"`
-	PreferServerCipherSuites bool     `json:"preferServerCipherSuites,omitempty"`
+	MinVersion               string         `json:"minVersion,omitempty"`
+	MaxVersion               string         `json:"maxVersion,omitempty"`
+	CipherSuites             []string       `json:"cipherSuites,omitempty"`
+	CurvePreferences         []string       `json:"curvePreferences,omitempty"`
+	ALPNProtocols            []string       `json:"alpnProtocols,omitempty"`
+	SNIStrict                bool           `json:"sniStrict,omitempty"`
+	PreferServerCipherSuites bool           `json:"preferServerCipherSuites,omitempty"`
+	ClientAuth               *TLSClientAuth `json:"clientAuth,omitempty"`
+}
+
+// TLSClientAuth configures the server's policy for TLS client
+// authentication. SecretNames name Secrets in the TLSOption's namespace;
+// q8s reads only their tls.ca (or ca.crt) key and renders that PEM inline in
+// the file provider's caFiles, because Traefik runs in a container and q8s
+// cannot know where the file provider directory is mounted there.
+type TLSClientAuth struct {
+	SecretNames    []string `json:"secretNames,omitempty"`
+	ClientAuthType string   `json:"clientAuthType,omitempty"`
 }
 
 // TLSOptionList is the list kind of TLSOption.

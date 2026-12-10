@@ -109,7 +109,11 @@ certificates for a specific Ingress, set the
 `tls: {certResolver: ...}` for the router instead of an empty block.
 
 `spec.tls[].secretName` is **accepted for manifest compatibility and
-deliberately not read**. q8s does not participate in public-TLS lifecycles
+deliberately not read**. This is about server certificates only: a
+`TLSOption.clientAuth` may read the CA keys (`tls.ca`, or `ca.crt`) of Secrets
+for client certificate verification, see
+[Traefik Middleware, TLSOption and IngressRouteTCP](traefik.md#tlsooption).
+q8s does not participate in public-TLS lifecycles
 (certificate renewal, rotation, ACME, cert-manager integration); that would
 make q8s part of the trust chain for external traffic, which is exactly the
 surface q8s tries not to have. For real certificates configure Traefik

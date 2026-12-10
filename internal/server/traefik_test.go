@@ -1206,14 +1206,18 @@ func TestReconcileIngressConfigsWritesTraefikSubsetFiles(t *testing.T) {
 		ingressRouteTCPObject("default", "smtp", tcpSpec("smtp", "stalwart", 25)))
 	assertStatus(t, resp, http.StatusCreated)
 	resp.Body.Close()
+	resp = post(t, ts.URL+"/apis/traefik.io/v1alpha1/namespaces/default/tlsoptions",
+		tlsOptionObject("default", "http1", http1TLSOptionSpec()))
+	assertStatus(t, resp, http.StatusCreated)
+	resp.Body.Close()
 
 	middlewareFile := filepath.Join(traefikDir, "middleware_default_allow.yaml")
 	tcpFile := filepath.Join(traefikDir, "tcp_default_smtp.yaml")
-	if err := os.Remove(middlewareFile); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(tcpFile); err != nil {
-		t.Fatal(err)
+	tlsOptionFile := filepath.Join(traefikDir, "tlsoption_default_http1.yaml")
+	for _, path := range []string{middlewareFile, tcpFile, tlsOptionFile} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	srv.ReconcileIngressConfigs()
@@ -1222,5 +1226,8 @@ func TestReconcileIngressConfigsWritesTraefikSubsetFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(tcpFile); err != nil {
 		t.Fatalf("startup reconcile did not rewrite the IngressRouteTCP file: %v", err)
+	}
+	if _, err := os.Stat(tlsOptionFile); err != nil {
+		t.Fatalf("startup reconcile did not rewrite the TLSOption file: %v", err)
 	}
 }
