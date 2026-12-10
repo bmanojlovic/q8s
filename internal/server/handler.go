@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1616,6 +1617,9 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 		if _, err := strconv.Atoi(tail); err == nil {
 			args = append(args, "--tail", tail)
 		}
+	}
+	if since := podLogsSince(q, time.Now()); !since.IsZero() {
+		args = append(args, "--since", since.UTC().Format(time.RFC3339Nano))
 	}
 	if q.Get("timestamps") == "true" {
 		args = append(args, "--timestamps")
@@ -8502,4 +8506,21 @@ func ingressPathRule(path networkingv1.HTTPIngressPath) string {
 		return ""
 	}
 	return fmt.Sprintf("PathPrefix(`%s`)", p)
+}
+
+// podLogsSince returns the start of a pod log request from sinceSeconds or
+// sinceTime (RFC 3339), the same parameters the journal path reads. Zero
+// means from the container start.
+func podLogsSince(q url.Values, now time.Time) time.Time {
+	if since := q.Get("sinceSeconds"); since != "" {
+		if n, err := strconv.ParseInt(since, 10, 64); err == nil && n > 0 {
+			return now.Add(-time.Duration(n) * time.Second)
+		}
+	}
+	if since := q.Get("sinceTime"); since != "" {
+		if t, err := time.Parse(time.RFC3339, since); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
