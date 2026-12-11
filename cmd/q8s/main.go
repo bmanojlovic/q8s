@@ -1419,10 +1419,12 @@ func reconcileOnce(st *store.Store, mgr unitManager, jobRuns jobRunsFunc, retrie
 		// run's exit status is still readable. The app container's ID tells
 		// a new container instance, so a manual restart counts too.
 		appID := ""
+		var appStarted time.Time
 		if len(appInfos) > 0 {
 			appID = appInfos[0].ID
+			appStarted = podmanContainerSyncState(appInfos[0]).StartedAt
 		}
-		st.UpdatePodRestartInfo(pod.Namespace, pod.Name, int32(state.NRestarts), appID, int32(state.ExitCode), state.Sub == "auto-restart")
+		st.UpdatePodRestartInfoStarted(pod.Namespace, pod.Name, int32(state.NRestarts), appID, appStarted, int32(state.ExitCode), state.Sub == "auto-restart")
 		if mgr != nil {
 			unit := names.Host(names.KindPodService, pod.Namespace, pod.Name)
 			applyCrashLoopBackoff(st, mgr, retrier, pod, crashLoopCandidatesForUnit(pod, unit, state))

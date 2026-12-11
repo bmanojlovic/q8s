@@ -1635,6 +1635,31 @@ func TestResetPodForRestartIgnoresPreviousContainer(t *testing.T) {
 	}
 }
 
+// A rollout replaces the pod in place (same name and UID): the old container,
+// still stopping after the reset, must not have its ID recorded, or the new
+// container would count as a restart of the new pod.
+func TestResetPodForRestartKeepsRestartCountZero(t *testing.T) {
+	st := newStore(t)
+	if _, err := st.CreatePod(makePod("default", "roll-0", "img")); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	st.UpdatePodRestartInfoStarted("default", "roll-0", 0, "aaa", old, 0, false)
+	st.ResetPodForRestart("default", "roll-0")
+	st.UpdatePodRestartInfoStarted("default", "roll-0", 0, "aaa", old, 0, false)
+	fresh := time.Now().Add(time.Second).Truncate(time.Second)
+	st.UpdatePodRestartInfoStarted("default", "roll-0", 0, "bbb", fresh, 0, false)
+	p, _ := st.GetPod("default", "roll-0")
+	cs := p.Status.ContainerStatuses[0]
+	if cs.RestartCount != 0 || cs.ContainerID != "podman://bbb" {
+		t.Fatalf("after rollout: restartCount=%d containerID=%q, want 0 podman://bbb", cs.RestartCount, cs.ContainerID)
+	}
+	st.UpdatePodRestartInfoStarted("default", "roll-0", 0, "ccc", fresh.Add(time.Minute), 0, false)
+	if p, _ := st.GetPod("default", "roll-0"); p.Status.ContainerStatuses[0].RestartCount != 1 {
+		t.Fatalf("a later manual restart must still count: %d", p.Status.ContainerStatuses[0].RestartCount)
+	}
+}
+
 // kubectl describe prints Last State's Started unconditionally, so a restart
 // must carry the start of the run that ended, not null or an older run's.
 func TestLastStateStartedAtIsTheEndedRun(t *testing.T) {

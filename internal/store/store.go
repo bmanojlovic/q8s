@@ -2549,11 +2549,23 @@ func initContainerReady(c corev1.Container, cs *corev1.ContainerStatus, obs Cont
 // Kubernetes, so a manual systemctl restart (which resets NRestarts) counts
 // too. See observeRestarts.
 func (s *Store) UpdatePodRestartInfo(ns, name string, restartCount int32, containerID string, exitCode int32, hasExited bool) {
+	s.UpdatePodRestartInfoStarted(ns, name, restartCount, containerID, time.Time{}, exitCode, hasExited)
+}
+
+// UpdatePodRestartInfoStarted is UpdatePodRestartInfo with the start time of
+// the observed app container. A container that started before the pod was
+// (re)created belongs to the pod a rollout replaced and is still stopping;
+// it is ignored, like previousContainer does for the phase, so its ID is
+// never recorded and the new container does not count as a restart.
+func (s *Store) UpdatePodRestartInfoStarted(ns, name string, restartCount int32, containerID string, startedAt time.Time, exitCode int32, hasExited bool) {
 	obs := restartInfoObservation{restartCount: restartCount, containerID: containerID, exitCode: exitCode, hasExited: hasExited}
 	_ = s.mutate(func() (bool, error) {
 		key := types.NamespacedName{Namespace: ns, Name: name}
 		pod, ok := s.pods[key]
 		if !ok {
+			return false, nil
+		}
+		if previousContainer(pod, ContainerSyncState{Seen: true, StartedAt: startedAt}) {
 			return false, nil
 		}
 		if configWaitPod(pod) {
