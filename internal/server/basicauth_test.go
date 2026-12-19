@@ -368,6 +368,7 @@ func TestBasicAuthMiddlewareValidation(t *testing.T) {
 		{"missing-secret", map[string]interface{}{}},
 		{"empty-secret", map[string]interface{}{"secret": ""}},
 		{"bad-secret-name", map[string]interface{}{"secret": "Bad_Name"}},
+		{"cross-namespace-secret", map[string]interface{}{"secret": "other/auth-users"}},
 		{"users-inline", map[string]interface{}{"secret": "auth-users", "users": []string{"alice:hash"}}},
 		{"users-file", map[string]interface{}{"secret": "auth-users", "usersFile": "/etc/users"}},
 		{"unknown-field", map[string]interface{}{"secret": "auth-users", "extra": true}},
