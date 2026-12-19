@@ -108,8 +108,37 @@ certificates for a specific Ingress, set the
 "Traefik annotations" below): q8s then writes
 `tls: {certResolver: ...}` for the router instead of an empty block.
 
+### cert-manager annotations
+
+q8s does not run cert-manager (it depends on admission webhooks, which q8s
+does not call). An Ingress written for cert-manager still gets a real
+certificate: when it has `spec.tls` and a `cert-manager.io/cluster-issuer` or
+`cert-manager.io/issuer` annotation, q8s renders the Traefik certResolver of
+the **same name** for its routers, and Traefik obtains and renews the
+certificate itself (ACME against Let's Encrypt, step-ca or any other ACME
+server configured as that resolver in Traefik's static config):
+
+```yaml
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: internal   # -> tls: {certResolver: internal}
+spec:
+  tls:
+    - hosts: [app.example.com]
+      secretName: app-tls                      # not created on q8s
+```
+
+q8s is the target of this translation, never a certificate source: the Secret
+named in `secretName` is not created, so a workload that mounts it gets
+nothing (that case needs a real cert-manager). This deviation is returned as
+an API warning on every write. `cluster-issuer` wins over `issuer`, and the
+`traefik.ingress.kubernetes.io/router.tls.certresolver` annotation wins over
+both. Without `spec.tls` the annotation has no effect, as with cert-manager.
+
+### Secrets in spec.tls
+
 `spec.tls[].secretName` is **accepted for manifest compatibility and
-deliberately not read**. This is about server certificates only: a
+deliberately not read** (q8s warns about it on write). This is about server certificates only: a
 `TLSOption.clientAuth` may read the CA keys (`tls.ca`, or `ca.crt`) of Secrets
 for client certificate verification, see
 [Traefik Middleware, TLSOption and IngressRouteTCP](traefik.md#tlsooption).

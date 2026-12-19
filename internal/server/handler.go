@@ -4750,6 +4750,7 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
+		addIngressTLSWarning(w, &ing)
 		if dry {
 			if _, err := s.config.Store.GetIngress(ns, ing.Name); err == nil {
 				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
@@ -4789,6 +4790,7 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
+		addIngressTLSWarning(w, &ing)
 		if dry {
 			existing, err := s.config.Store.GetIngress(ns, name)
 			if err != nil {
@@ -4858,6 +4860,7 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 			s.respondStatus(w, http.StatusBadRequest, "Invalid", "%s", err.Error())
 			return
 		}
+		addIngressTLSWarning(w, &patched)
 		if dry {
 			s.dryRunUpdated(&patched, ing)
 			encode(w, &patched, http.StatusOK)
@@ -5039,6 +5042,11 @@ func (s *Server) generateTraefikConfig(ing *networkingv1.Ingress) {
 	}
 
 	routerOpts := parseTraefikRouterOptions(ing.Annotations)
+	if routerOpts.certResolver == "" && len(ing.Spec.TLS) > 0 {
+		if _, issuer := certManagerIssuer(ing.Annotations); validateTraefikName(annRouterTLSCertResolver, issuer) == nil {
+			routerOpts.certResolver = issuer
+		}
+	}
 
 	var routers, services strings.Builder
 	idx := 0
