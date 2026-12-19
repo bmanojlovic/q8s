@@ -292,3 +292,49 @@ func TestHostAccessReasonsCapabilitiesDoNotDelegateHostNetwork(t *testing.T) {
 		t.Fatalf("HostAccessReasons = %v, want %v", reasons, want)
 	}
 }
+
+func TestAllowPrivilegeEscalationFalseRendersNoNewPrivileges(t *testing.T) {
+	pod := simplePod("default", "app", "myimage")
+	sc := capabilities(nil, []string{"ALL"})
+	sc.AllowPrivilegeEscalation = boolPtr(false)
+	pod.Spec.Containers[0].SecurityContext = sc
+	out := mustContainer(t, pod, "")
+	assertContains(t, out, "NoNewPrivileges=true\n")
+	assertContains(t, out, "DropCapability=ALL\n")
+
+	for _, v := range []*bool{nil, boolPtr(true)} {
+		other := simplePod("default", "app", "myimage")
+		other.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{AllowPrivilegeEscalation: v}
+		assertNotContains(t, mustContainer(t, other, ""), "NoNewPrivileges")
+	}
+}
+
+func TestAllowPrivilegeEscalationFalseInitContainer(t *testing.T) {
+	pod := initPod(corev1.Container{Name: "prepare", Image: "busybox:1.36"})
+	pod.Spec.InitContainers[0].SecurityContext = &corev1.SecurityContext{AllowPrivilegeEscalation: boolPtr(false)}
+	files, err := quadlet.PodUnits(pod.Name, pod, "", nil, nil, "", nil)
+	if err != nil {
+		t.Fatalf("PodUnits: %v", err)
+	}
+	assertContains(t, string(files["default_demo_prepare.container"]), "NoNewPrivileges=true\n")
+	assertNotContains(t, string(files["default_demo_demo-app.container"]), "NoNewPrivileges")
+}
+
+func TestAllowPrivilegeEscalationFalseConflicts(t *testing.T) {
+	privileged := corev1.Container{Name: "c", Image: "i", SecurityContext: &corev1.SecurityContext{
+		AllowPrivilegeEscalation: boolPtr(false), Privileged: boolPtr(true)}}
+	if err := quadlet.ValidateContainerCapabilities("spec.containers[0]", privileged); err == nil ||
+		!strings.Contains(err.Error(), "spec.containers[0].securityContext: Invalid value: cannot set `allowPrivilegeEscalation` to false and `privileged` to true") {
+		t.Fatalf("privileged: err = %v", err)
+	}
+	sysAdmin := corev1.Container{Name: "c", Image: "i", SecurityContext: capabilities([]string{"CAP_SYS_ADMIN"}, nil)}
+	sysAdmin.SecurityContext.AllowPrivilegeEscalation = boolPtr(false)
+	if err := quadlet.ValidateContainerCapabilities("", sysAdmin); err == nil || !strings.Contains(err.Error(), "CAP_SYS_ADMIN") {
+		t.Fatalf("SYS_ADMIN: err = %v", err)
+	}
+	ok := corev1.Container{Name: "c", Image: "i", SecurityContext: capabilities([]string{"NET_BIND_SERVICE"}, []string{"ALL"})}
+	ok.SecurityContext.AllowPrivilegeEscalation = boolPtr(false)
+	if err := quadlet.ValidateContainerCapabilities("", ok); err != nil {
+		t.Fatalf("valid combination rejected: %v", err)
+	}
+}

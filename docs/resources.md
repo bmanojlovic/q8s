@@ -65,6 +65,19 @@ administrator, or a namespace labelled
 `pod-security.kubernetes.io/enforce: privileged`, may add any capability; see
 [Pod Security Admission](pod-security.md).
 
+### allowPrivilegeEscalation
+
+`securityContext.allowPrivilegeEscalation: false` renders
+`NoNewPrivileges=true`, so the kernel's no_new_privs flag is set and setuid
+binaries or file capabilities cannot raise the process's privileges. Unset or
+`true` renders nothing, which is podman's default and the Kubernetes behaviour.
+As in Kubernetes, `false` together with `privileged: true` or with
+`capabilities.add` `SYS_ADMIN` is rejected.
+
+A container whose ports are bound by systemd (`q8s.io/socket-activation`)
+needs no capability for them, so an ingress proxy can run with
+`drop: [ALL]` and `allowPrivilegeEscalation: false`.
+
 ## core/v1
 
 | Resource | kubectl verbs | Notes |

@@ -130,6 +130,9 @@ func validateCapabilityValue(field string, index int, value corev1.Capability) e
 // instead of being stored. The generator calls it again for objects loaded
 // from a store, which never pass through admission.
 func ValidateContainerCapabilities(fieldPrefix string, c corev1.Container) error {
+	if err := validateAllowPrivilegeEscalation(fieldPrefix, c); err != nil {
+		return err
+	}
 	if c.SecurityContext == nil || c.SecurityContext.Capabilities == nil {
 		return nil
 	}
@@ -154,7 +157,8 @@ func ValidateContainerCapabilities(fieldPrefix string, c corev1.Container) error
 }
 
 // writeCapabilities translates securityContext.capabilities into the quadlet
-// DropCapability= and AddCapability= keys. Drop lines come first because
+// DropCapability= and AddCapability= keys, and allowPrivilegeEscalation: false
+// into NoNewPrivileges=true. Drop lines come first because
 // podman applies --cap-drop before --cap-add, so drop: [ALL] with add:
 // [NET_BIND_SERVICE] leaves that one capability. A container without
 // capabilities writes nothing, keeping its rendered unit and template hash
@@ -163,7 +167,16 @@ func writeCapabilities(b *strings.Builder, c corev1.Container) error {
 	if err := ValidateContainerCapabilities("", c); err != nil {
 		return err
 	}
-	if c.SecurityContext == nil || c.SecurityContext.Capabilities == nil {
+	if c.SecurityContext == nil {
+		return nil
+	}
+	// allowPrivilegeEscalation: false is the no_new_privs flag, which podman
+	// sets with --security-opt no-new-privileges. Unset or true writes
+	// nothing: podman's default already allows escalation, as Kubernetes does.
+	if ape := c.SecurityContext.AllowPrivilegeEscalation; ape != nil && !*ape {
+		b.WriteString("NoNewPrivileges=true\n")
+	}
+	if c.SecurityContext.Capabilities == nil {
 		return nil
 	}
 	caps := c.SecurityContext.Capabilities
@@ -196,4 +209,29 @@ func addedCapabilityReasons(c corev1.Container, containerField string) []string 
 			containerField, capability))
 	}
 	return reasons
+}
+
+// validateAllowPrivilegeEscalation rejects the combinations Kubernetes
+// rejects: allowPrivilegeEscalation: false together with privileged: true or
+// with capabilities.add CAP_SYS_ADMIN, which both imply escalation.
+func validateAllowPrivilegeEscalation(fieldPrefix string, c corev1.Container) error {
+	sc := c.SecurityContext
+	if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		return nil
+	}
+	field := "securityContext"
+	if fieldPrefix != "" {
+		field = fieldPrefix + "." + field
+	}
+	if sc.Privileged != nil && *sc.Privileged {
+		return fmt.Errorf("%s: Invalid value: cannot set `allowPrivilegeEscalation` to false and `privileged` to true", field)
+	}
+	if sc.Capabilities != nil {
+		for _, capability := range sc.Capabilities.Add {
+			if name, ok := normalizeCapability(string(capability)); ok && name == "SYS_ADMIN" {
+				return fmt.Errorf("%s: Invalid value: cannot set `allowPrivilegeEscalation` to false and `capabilities.Add` CAP_SYS_ADMIN", field)
+			}
+		}
+	}
+	return nil
 }
