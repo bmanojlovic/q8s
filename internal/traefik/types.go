@@ -41,6 +41,7 @@ type MiddlewareSpec struct {
 	StripPrefixRegex *StripPrefixRegex `json:"stripPrefixRegex,omitempty"`
 	AddPrefix        *AddPrefix        `json:"addPrefix,omitempty"`
 	ForwardAuth      *ForwardAuth      `json:"forwardAuth,omitempty"`
+	BasicAuth        *BasicAuth        `json:"basicAuth,omitempty"`
 }
 
 // IPAllowList limits allowed requests based on the client IP.
@@ -111,6 +112,16 @@ type ForwardAuth struct {
 	MaxBodySize              *int64   `json:"maxBodySize,omitempty"`
 	PreserveLocationHeader   bool     `json:"preserveLocationHeader,omitempty"`
 	HeaderField              string   `json:"headerField,omitempty"`
+}
+
+// BasicAuth restricts access to known users whose bcrypt password hashes are
+// stored in a Secret in the Middleware's namespace. Inline users and usersFile
+// are deliberately absent: the strict decoder rejects them as unknown fields.
+type BasicAuth struct {
+	Secret       string `json:"secret,omitempty"`
+	Realm        string `json:"realm,omitempty"`
+	RemoveHeader *bool  `json:"removeHeader,omitempty"`
+	HeaderField  string `json:"headerField,omitempty"`
 }
 
 // Headers manages request and response headers.

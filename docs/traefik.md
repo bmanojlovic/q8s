@@ -46,9 +46,9 @@ any file that is missing.
 
 The API accepts exactly one middleware type per object. Setting zero or more
 than one type is rejected with HTTP 422, as is any field outside the subset
-below. That includes Traefik types q8s does not render, such as `basicAuth`,
-`rateLimit` or `chain`: a manifest is either fully supported or rejected, it
-is never silently pruned.
+below. That includes Traefik types q8s does not render, such as `rateLimit`
+or `chain`: a manifest is either fully supported or rejected, it is never
+silently pruned.
 
 ### `ipAllowList`
 
@@ -261,6 +261,118 @@ http:
         - X-Ingress-Path
         trustForwardHeader: true
 ```
+
+### `basicAuth`
+
+`basicAuth` protects an Ingress with users from a Secret in the same namespace.
+The Secret's `users` key holds htpasswd lines, one `user:hash` per line. Empty
+lines and lines starting with `#` are ignored.
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: demo-auth-users
+  namespace: demo
+type: Opaque
+stringData:
+  users: |
+    alice:$2y$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: demo-auth
+  namespace: demo
+spec:
+  basicAuth:
+    secret: demo-auth-users
+    realm: Demo
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: demo-app
+  namespace: demo
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: demo-demo-auth@kubernetescrd
+spec:
+  rules:
+    - host: app.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: demo-app
+                port:
+                  number: 80
+```
+
+A second Ingress without the annotation is not protected by this Middleware.
+Generate a bcrypt hash with:
+
+```sh
+htpasswd -nbB alice secret
+```
+
+Supported fields are `secret`, `realm`, `removeHeader` and `headerField`;
+`users` and `usersFile` are rejected with HTTP 422, as is any other unknown
+field. `secret` is required and must be a valid DNS-1123 subdomain name.
+`headerField`, when set, must be a valid HTTP header field name (RFC 7230
+token). `realm` may not contain control characters.
+
+Only bcrypt hashes are accepted: each hash must start with `$2y$`, `$2a$` or
+`$2b$`. A user name must be non-empty and contain no colon, whitespace or
+control characters.
+
+**bcrypt-only deviation.** Upstream Traefik also accepts MD5 (`$apr1$`) and
+SHA1 (`{SHA}`) hashes. q8s accepts only bcrypt. When a Middleware in the
+namespace references the Secret through `basicAuth` and the `users` key is
+present but invalid, writing the Secret is rejected with HTTP 422 naming the
+bad line number. The error never echoes the hash. A Secret that no Middleware
+references is not checked.
+
+**`removeHeader` default deviation.** When `removeHeader` is omitted q8s
+renders `true`, so the backend never sees the credentials. Upstream Traefik
+defaults this option to `false`. Set `removeHeader: false` explicitly to keep
+the header.
+
+The file contains the inline `users` list, not a Secret reference or a
+`usersFile` path:
+
+```yaml
+http:
+  middlewares:
+    demo-demo-auth:
+      basicAuth:
+        realm: Demo
+        removeHeader: true
+        users:
+        - alice:$2y$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy
+```
+
+Rendering is fail closed. If the Secret is missing, has no `users` key, has
+zero valid users, or contains any invalid line, q8s does not render the
+Middleware into the Traefik file. Traefik then disables every router that
+references it, so requests get a 404 instead of reaching the backend without
+authentication. q8s records a Warning event on the Middleware with reason
+`BasicAuthUsersUnavailable` (the message contains no hashes) and logs one
+line.
+
+Creating, updating or deleting the Secret re-renders the `basicAuth`
+Middlewares in that namespace that reference it, so rotating users takes
+effect without changing the Middleware. Deleting the Secret makes them fail
+closed. A Middleware can be created while its Secret is missing or invalid:
+the object is stored, but it stays unrendered and records the Warning event
+until a valid Secret appears. Because the middleware file contains password
+hashes, it is written with mode `0600`; all other Traefik files keep `0644`.
+Traefik must therefore read the directory as the user q8s runs as: root for a
+rootful q8s, and for a rootless q8s a Traefik container that runs as root
+inside its user namespace (the default for the official image). A Traefik
+running as another user cannot read the file, so the middleware is missing and
+its routers fail closed.
 
 ## TLSOption
 

@@ -61,6 +61,23 @@ func (in *MiddlewareSpec) DeepCopy() *MiddlewareSpec {
 	if in.ForwardAuth != nil {
 		out.ForwardAuth = in.ForwardAuth.DeepCopy()
 	}
+	if in.BasicAuth != nil {
+		out.BasicAuth = in.BasicAuth.DeepCopy()
+	}
+	return out
+}
+
+// DeepCopy returns a deep copy of the BasicAuth middleware.
+func (in *BasicAuth) DeepCopy() *BasicAuth {
+	if in == nil {
+		return nil
+	}
+	out := new(BasicAuth)
+	*out = *in
+	if in.RemoveHeader != nil {
+		removeHeader := *in.RemoveHeader
+		out.RemoveHeader = &removeHeader
+	}
 	return out
 }
 

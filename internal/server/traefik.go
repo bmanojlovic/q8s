@@ -757,6 +757,17 @@ type middlewareBody struct {
 	StripPrefixRegex *traefik.StripPrefixRegex `json:"stripPrefixRegex,omitempty"`
 	AddPrefix        *traefik.AddPrefix        `json:"addPrefix,omitempty"`
 	ForwardAuth      *traefik.ForwardAuth      `json:"forwardAuth,omitempty"`
+	BasicAuth        *basicAuthFileSpec        `json:"basicAuth,omitempty"`
+}
+
+// basicAuthFileSpec is the file-provider shape of a basicAuth Middleware:
+// users are inline user:hash strings and there is no Secret reference or
+// usersFile path.
+type basicAuthFileSpec struct {
+	Users        []string `json:"users"`
+	Realm        string   `json:"realm,omitempty"`
+	RemoveHeader bool     `json:"removeHeader"`
+	HeaderField  string   `json:"headerField,omitempty"`
 }
 
 type tlsOptionDocument struct {
@@ -879,6 +890,25 @@ func (s *Server) generateMiddlewareConfig(mw *traefik.Middleware) {
 		forwardAuth.Address = s.renderForwardAuthAddress(mw)
 		body.ForwardAuth = &forwardAuth
 	}
+	if mw.Spec.BasicAuth != nil {
+		users, err := s.basicAuthUsers(mw.Namespace, mw.Spec.BasicAuth.Secret)
+		if err != nil {
+			s.basicAuthUsersProblem(mw, err)
+			s.removeTraefikConfigFile(middlewareFilename(mw.Namespace, mw.Name))
+			s.removeTraefikConfigFile(legacyMiddlewareFilename(mw.Namespace, mw.Name))
+			return
+		}
+		removeHeader := true
+		if mw.Spec.BasicAuth.RemoveHeader != nil {
+			removeHeader = *mw.Spec.BasicAuth.RemoveHeader
+		}
+		body.BasicAuth = &basicAuthFileSpec{
+			Users:        users,
+			Realm:        mw.Spec.BasicAuth.Realm,
+			RemoveHeader: removeHeader,
+			HeaderField:  mw.Spec.BasicAuth.HeaderField,
+		}
+	}
 	doc := middlewareDocument{HTTP: middlewareHTTP{
 		Middlewares: map[string]middlewareBody{
 			// The object key stays <ns>-<name>: users write it in Ingress
@@ -891,8 +921,81 @@ func (s *Server) generateMiddlewareConfig(mw *traefik.Middleware) {
 		fmt.Printf("traefik config: marshal middleware %s/%s: %v\n", mw.Namespace, mw.Name, err)
 		return
 	}
-	s.writeTraefikConfigFile(middlewareFilename(mw.Namespace, mw.Name), content)
+	perm := os.FileMode(0644)
+	if body.BasicAuth != nil {
+		// The rendered file carries password hashes, so keep it private.
+		perm = 0600
+	}
+	s.writeTraefikConfigFile(middlewareFilename(mw.Namespace, mw.Name), content, perm)
 	s.removeTraefikConfigFile(legacyMiddlewareFilename(mw.Namespace, mw.Name))
+}
+
+// basicAuthUsers reads and validates the users key of a basicAuth Secret.
+// Errors never include a line or hash.
+func (s *Server) basicAuthUsers(ns, name string) ([]string, error) {
+	secret, err := s.config.Store.GetSecret(ns, name)
+	if err != nil {
+		return nil, fmt.Errorf("secret %s/%s: %v", ns, name, err)
+	}
+	data, ok := secret.Data["users"]
+	if !ok {
+		return nil, fmt.Errorf("secret %s/%s has no users key", ns, name)
+	}
+	users, err := parseBasicAuthUsers(data)
+	if err != nil {
+		return nil, fmt.Errorf("secret %s/%s key \"users\": %v", ns, name, err)
+	}
+	return users, nil
+}
+
+// basicAuthUsersProblem records one middleware whose basicAuth users are
+// unavailable or invalid. The middleware is not rendered, so Traefik disables
+// every router that references it and fails closed.
+func (s *Server) basicAuthUsersProblem(mw *traefik.Middleware, err error) {
+	message := fmt.Sprintf("basicAuth users unavailable, middleware not rendered: %v", err)
+	fmt.Printf("traefik config: middleware %s/%s: %s\n", mw.Namespace, mw.Name, message)
+	if s.config.Store == nil {
+		return
+	}
+	s.config.Store.RecordEvent("Middleware", mw.Namespace, mw.Name, mw.UID,
+		corev1.EventTypeWarning, "BasicAuthUsersUnavailable", message)
+}
+
+// validateSecretBasicAuth rejects an invalid users key when a Middleware in
+// the namespace already references the Secret through basicAuth. A Secret no
+// Middleware references is not checked.
+func (s *Server) validateSecretBasicAuth(secret *corev1.Secret) error {
+	data, ok := secret.Data["users"]
+	if !ok {
+		return nil
+	}
+	referenced := false
+	for _, mw := range s.config.Store.Middlewares(secret.Namespace) {
+		if mw.Spec.BasicAuth != nil && mw.Spec.BasicAuth.Secret == secret.Name {
+			referenced = true
+			break
+		}
+	}
+	if !referenced {
+		return nil
+	}
+	if _, err := parseBasicAuthUsers(data); err != nil {
+		return fmt.Errorf("data[users]: Invalid value: %v", err)
+	}
+	return nil
+}
+
+// regenerateBasicAuthMiddlewares rewrites the Middleware files in ns whose
+// basicAuth references the named Secret.
+func (s *Server) regenerateBasicAuthMiddlewares(ns, secretName string) {
+	if s.config.TraefikDir == "" {
+		return
+	}
+	for _, mw := range s.config.Store.Middlewares(ns) {
+		if mw.Spec.BasicAuth != nil && mw.Spec.BasicAuth.Secret == secretName {
+			s.generateMiddlewareConfig(mw)
+		}
+	}
 }
 
 // generateTLSOptionConfig writes the file-provider config for one TLSOption.
@@ -945,7 +1048,7 @@ func (s *Server) generateTLSOptionConfig(opt *traefik.TLSOption) {
 		fmt.Printf("traefik config: marshal tlsoption %s/%s: %v\n", opt.Namespace, opt.Name, err)
 		return
 	}
-	s.writeTraefikConfigFile(tlsOptionFilename(opt.Namespace, opt.Name), content)
+	s.writeTraefikConfigFile(tlsOptionFilename(opt.Namespace, opt.Name), content, 0644)
 	s.removeTraefikConfigFile(legacyTLSOptionFilename(opt.Namespace, opt.Name))
 }
 
@@ -1104,7 +1207,7 @@ func (s *Server) generateTCPConfig(irt *traefik.IngressRouteTCP) {
 		fmt.Printf("traefik config: marshal ingressroutetcp %s/%s: %v\n", irt.Namespace, irt.Name, err)
 		return
 	}
-	s.writeTraefikConfigFile(tcpFilename(irt.Namespace, irt.Name), content)
+	s.writeTraefikConfigFile(tcpFilename(irt.Namespace, irt.Name), content, 0644)
 	s.removeTraefikConfigFile(legacyTCPFilename(irt.Namespace, irt.Name))
 }
 
@@ -1126,7 +1229,7 @@ func (s *Server) tcpBackendAddresses(ns, svcName string, svcPort int32, portName
 
 // writeTraefikConfigFile writes content atomically and leaves an unchanged
 // file alone: Traefik's file watcher reloads on every write.
-func (s *Server) writeTraefikConfigFile(filename string, content []byte) {
+func (s *Server) writeTraefikConfigFile(filename string, content []byte, perm os.FileMode) {
 	if s.config.TraefikDir == "" {
 		return
 	}
@@ -1138,7 +1241,7 @@ func (s *Server) writeTraefikConfigFile(filename string, content []byte) {
 	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, content) {
 		return
 	}
-	if err := fsutil.WriteFileAtomic(path, content, 0644); err != nil {
+	if err := fsutil.WriteFileAtomic(path, content, perm); err != nil {
 		fmt.Printf("traefik config: write %s: %v\n", path, err)
 		return
 	}

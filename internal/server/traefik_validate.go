@@ -5,6 +5,7 @@ import (
 	"net"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -105,8 +106,11 @@ func validateMiddleware(mw *traefik.Middleware) error {
 	if mw.Spec.ForwardAuth != nil {
 		set++
 	}
+	if mw.Spec.BasicAuth != nil {
+		set++
+	}
 	if set != 1 {
-		return fmt.Errorf("spec must set exactly one of ipAllowList, redirectRegex, redirectScheme, headers, replacePath, replacePathRegex, stripPrefix, stripPrefixRegex, addPrefix or forwardAuth, got %d", set)
+		return fmt.Errorf("spec must set exactly one of ipAllowList, redirectRegex, redirectScheme, headers, replacePath, replacePathRegex, stripPrefix, stripPrefixRegex, addPrefix, forwardAuth or basicAuth, got %d", set)
 	}
 
 	switch {
@@ -128,9 +132,86 @@ func validateMiddleware(mw *traefik.Middleware) error {
 		return validateStripPrefixRegex(mw.Spec.StripPrefixRegex)
 	case mw.Spec.ForwardAuth != nil:
 		return validateForwardAuth(mw.Spec.ForwardAuth, mw.Namespace)
+	case mw.Spec.BasicAuth != nil:
+		return validateBasicAuth(mw.Spec.BasicAuth)
 	default:
 		return validateAddPrefix(mw.Spec.AddPrefix)
 	}
+}
+
+// validateBasicAuth checks the supported BasicAuth subset. The Secret name is
+// only checked for syntax: Kubernetes accepts a Middleware that references a
+// Secret that does not exist yet, and rendering fails closed until it does.
+func validateBasicAuth(auth *traefik.BasicAuth) error {
+	if auth.Secret == "" {
+		return fmt.Errorf("spec.basicAuth.secret is required")
+	}
+	if msgs := validation.IsDNS1123Subdomain(auth.Secret); len(msgs) > 0 {
+		return fmt.Errorf("spec.basicAuth.secret %q is invalid: %s", auth.Secret, strings.Join(msgs, "; "))
+	}
+	if containsControlChar(auth.Realm) {
+		return fmt.Errorf("spec.basicAuth.realm %q contains a control character", auth.Realm)
+	}
+	if auth.HeaderField != "" && !httpTokenRE.MatchString(auth.HeaderField) {
+		return fmt.Errorf("spec.basicAuth.headerField %q is invalid: must be an HTTP header token", auth.HeaderField)
+	}
+	return nil
+}
+
+// parseBasicAuthUsers parses the users key of a basicAuth Secret. Empty lines
+// and lines starting with # are ignored. Every remaining line must be
+// user:bcrypt-hash with a non-empty user name and a $2y$, $2a$ or $2b$ hash.
+// Errors name the line number and never include the line or hash.
+func parseBasicAuthUsers(data []byte) ([]string, error) {
+	var users []string
+	for i, line := range strings.Split(string(data), "\n") {
+		lineNo := i + 1
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if containsControlChar(line) {
+			return nil, fmt.Errorf("line %d contains a control character", lineNo)
+		}
+		user, hash, ok := strings.Cut(line, ":")
+		if !ok {
+			return nil, fmt.Errorf("line %d is malformed: expected user:hash", lineNo)
+		}
+		if user == "" {
+			return nil, fmt.Errorf("line %d has an empty user name", lineNo)
+		}
+		if err := validateBasicAuthUserName(user); err != nil {
+			return nil, fmt.Errorf("line %d has an invalid user name: %v", lineNo, err)
+		}
+		if !isBcryptHash(hash) {
+			return nil, fmt.Errorf("line %d hash is not bcrypt", lineNo)
+		}
+		users = append(users, line)
+	}
+	if len(users) == 0 {
+		return nil, fmt.Errorf("contains no valid users")
+	}
+	return users, nil
+}
+
+func validateBasicAuthUserName(user string) error {
+	for _, r := range user {
+		if r == ':' {
+			return fmt.Errorf("must not contain a colon")
+		}
+		if unicode.IsSpace(r) {
+			return fmt.Errorf("must not contain whitespace")
+		}
+		if unicode.IsControl(r) {
+			return fmt.Errorf("must not contain a control character")
+		}
+	}
+	return nil
+}
+
+func isBcryptHash(hash string) bool {
+	return strings.HasPrefix(hash, "$2y$") ||
+		strings.HasPrefix(hash, "$2a$") ||
+		strings.HasPrefix(hash, "$2b$")
 }
 
 // tlsVersions lists the TLS versions Traefik's TLSOption accepts in

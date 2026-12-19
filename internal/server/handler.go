@@ -2606,6 +2606,10 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 			return
 		}
 		normalizeSecret(&secret)
+		if err := s.validateSecretBasicAuth(&secret); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "Secret %q is invalid: %s", secret.Name, err.Error())
+			return
+		}
 		unlock := s.lockObject("Secret", ns, secret.Name)
 		defer unlock()
 		if dry {
@@ -2625,6 +2629,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		}
 		s.writeSecretFiles(created)
 		s.regenerateClientAuthTLSOptions(created.Namespace, created.Name)
+		s.regenerateBasicAuthMiddlewares(created.Namespace, created.Name)
 		s.refreshProjectedVolumes("Secret", created.Namespace, created.Name)
 		// Release the Secret lock before refreshing CronJobs: objlock.go
 		// orders CronJob before Secret, so the refresh must not run under
@@ -2682,6 +2687,10 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 				"Secret %q is invalid: type: Invalid value: %q: field is immutable", name, secret.Type)
 			return
 		}
+		if err := s.validateSecretBasicAuth(&secret); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "Secret %q is invalid: %s", secret.Name, err.Error())
+			return
+		}
 		if dry {
 			s.dryRunUpdated(&secret, existing)
 			encode(w, &secret, http.StatusOK)
@@ -2695,6 +2704,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		s.removeStaleSecretFiles(updated)
 		s.writeSecretFiles(updated)
 		s.regenerateClientAuthTLSOptions(updated.Namespace, updated.Name)
+		s.regenerateBasicAuthMiddlewares(updated.Namespace, updated.Name)
 		s.refreshProjectedVolumes("Secret", updated.Namespace, updated.Name)
 		// See the POST branch: unlock before the CronJob refresh.
 		s.unlockAndRefreshCronJobs(unlock, ns, updated.Name, "")
@@ -2765,6 +2775,10 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 			return
 		}
 		normalizeSecret(&patched)
+		if err := s.validateSecretBasicAuth(&patched); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "Secret %q is invalid: %s", patched.Name, err.Error())
+			return
+		}
 		if dry {
 			s.dryRunUpdated(&patched, sec)
 			encode(w, &patched, http.StatusOK)
@@ -2778,6 +2792,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		s.removeStaleSecretFiles(updated)
 		s.writeSecretFiles(updated)
 		s.regenerateClientAuthTLSOptions(updated.Namespace, updated.Name)
+		s.regenerateBasicAuthMiddlewares(updated.Namespace, updated.Name)
 		s.refreshProjectedVolumes("Secret", updated.Namespace, updated.Name)
 		// See the POST branch: unlock before the CronJob refresh.
 		s.unlockAndRefreshCronJobs(unlock, ns, updated.Name, "")
@@ -8411,6 +8426,8 @@ func (s *Server) deleteSecretByName(ns, name string) error {
 	// regenerate it with the Secret gone rather than leave a stale CA in the
 	// Traefik file.
 	s.regenerateClientAuthTLSOptions(ns, name)
+	// A basicAuth Middleware that referenced the Secret must fail closed too.
+	s.regenerateBasicAuthMiddlewares(ns, name)
 	return nil
 }
 
