@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"q8s/internal/store"
+	"q8s/internal/systemd"
 )
 
 func webService(ns string) *corev1.Service {
@@ -111,7 +112,9 @@ func TestIngressBackendServersNonHostNetworkIgnoresHostPort(t *testing.T) {
 // with no publish has no addressable backend.
 func TestIngressBackendServersHostNetworkWithoutHostPort(t *testing.T) {
 	st := store.New()
-	s := &Server{config: Config{Store: st}}
+	// Rootless, so the host endpoint address is the configured gateway and
+	// the test does not depend on this machine's own address.
+	s := &Server{config: Config{Store: st, Mode: systemd.ModeRootless, HostGatewayIP: "192.0.2.10"}}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "host", Namespace: "default", Labels: map[string]string{"app": "web"}},
 		Spec: corev1.PodSpec{
@@ -130,8 +133,12 @@ func TestIngressBackendServersHostNetworkWithoutHostPort(t *testing.T) {
 	if _, err := st.CreateService(webService("default")); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.ingressBackendServers("default", "web", 80, ""); len(got) != 0 {
-		t.Fatalf("hostNetwork pod without hostPort yielded %v", got)
+	// Dialed like its k8s endpoint: host endpoint address : containerPort.
+	if got := s.ingressBackendServers("default", "web", 80, ""); len(got) != 1 || got[0] != "http://192.0.2.10:8080" {
+		t.Fatalf("hostNetwork pod without hostPort yielded %v, want [http://192.0.2.10:8080]", got)
+	}
+	if got := s.tcpBackendAddresses("default", "web", 80, ""); len(got) != 1 || got[0] != "192.0.2.10:8080" {
+		t.Fatalf("TCP backend for hostNetwork pod without hostPort = %v, want [192.0.2.10:8080]", got)
 	}
 }
 

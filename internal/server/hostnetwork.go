@@ -2,7 +2,9 @@ package server
 
 import (
 	"fmt"
+	"net"
 	"sort"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -32,6 +34,38 @@ func (s *Server) hostNetworkEndpointAddress() string {
 		return install.DefaultHostGatewayIP
 	}
 	return getInternalIP()
+}
+
+// hostNetworkBackendAddress is where Traefik, a container on the namespace
+// networks, dials a hostNetwork pod that publishes no hostPort: the host
+// endpoint address the Service network also uses (the node InternalIP when
+// rootful, the host gateway address when rootless) with the container port,
+// which is what the pod's k8s endpoint (status.podIP:targetPort) would be.
+// It returns "" when there is no usable address.
+func (s *Server) hostNetworkBackendAddress(port int32) string {
+	ip := net.ParseIP(s.hostNetworkEndpointAddress())
+	if ip == nil || ip.IsUnspecified() || port < 1 || port > 65535 {
+		return ""
+	}
+	return net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
+}
+
+// hostNetworkTargetAddress is the address Traefik dials for a hostNetwork
+// backend pod. Kubernetes defaults hostPort to containerPort on hostNetwork,
+// so both name the same port. A hostIP pinned to one non-loopback address is
+// the only place the pod listens and is dialed directly. A loopback hostIP is
+// kept as before (only an on-host Traefik can reach it). Otherwise the pod is
+// dialed like its endpoint, at hostNetworkBackendAddress: dialing 127.0.0.1
+// from Traefik's own network namespace would reach Traefik itself.
+func (s *Server) hostNetworkTargetAddress(target backendTarget) string {
+	port := target.containerPort
+	if target.hostPort != 0 {
+		port = target.hostPort
+	}
+	if ip := net.ParseIP(target.hostIP); ip != nil && !ip.IsUnspecified() {
+		return backendHostPort(target.hostIP, port)
+	}
+	return s.hostNetworkBackendAddress(port)
 }
 
 // hostAliasesFor builds the AddHost entries of one pod spec. Only a

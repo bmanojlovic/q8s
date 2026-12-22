@@ -1213,15 +1213,18 @@ func (s *Server) generateTCPConfig(irt *traefik.IngressRouteTCP) {
 
 // tcpBackendAddresses resolves a TCP backend's pods the same way the Ingress
 // resolver does: a non-hostNetwork pod is dialed by cluster DNS on its
-// container port, a hostNetwork pod only through an explicit hostPort.
+// container port, a hostNetwork pod through an explicit hostPort or else at
+// hostNetworkBackendAddress.
 func (s *Server) tcpBackendAddresses(ns, svcName string, svcPort int32, portName string) []string {
 	var addresses []string
 	for _, target := range s.serviceBackendTargets(ns, svcName, svcPort, portName) {
 		switch {
 		case !target.hostNetwork:
 			addresses = append(addresses, net.JoinHostPort(fmt.Sprintf("%s.%s", target.podName, ns), strconv.Itoa(int(target.containerPort))))
-		case target.hostPort != 0:
-			addresses = append(addresses, backendHostPort(target.hostIP, target.hostPort))
+		default:
+			if addr := s.hostNetworkTargetAddress(target); addr != "" {
+				addresses = append(addresses, addr)
+			}
 		}
 	}
 	return addresses

@@ -677,8 +677,8 @@ Backends are resolved exactly like Ingress backends: the Service selector
 selects the pods, the Service port resolves to its `targetPort`, and every
 non-terminal matching pod contributes one server. A pod that is not
 `hostNetwork` is dialed at `<pod>.<namespace>:<containerPort>`. A
-`hostNetwork` pod is dialed on its `hostPort`, and is skipped when it has no
-`hostPort`. The list is regenerated when pods or Services change.
+`hostNetwork` pod is dialed on its `hostPort`, or, without one, at the host
+address and its container port (see docs/ingress.md, "Port resolution"). The list is regenerated when pods or Services change.
 
 ## Entrypoints must exist in Traefik's static config
 

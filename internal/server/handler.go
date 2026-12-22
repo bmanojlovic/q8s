@@ -8084,8 +8084,9 @@ func (s *Server) serviceBackendTargets(ns, svcName string, svcPort int32, portNa
 // lookup itself. The serversscheme annotation selects http, https or h2c for
 // both kinds of backend.
 //
-// hostNetwork without a hostPort yields no server: the pod is on the host
-// netns but publishes nothing addressable.
+// hostNetwork without a hostPort is dialed like its k8s endpoint (node
+// address : containerPort) at hostNetworkBackendAddress, the address the
+// Service network uses for hostNetwork backends.
 //
 // Returns nil when there is no such Service, when no pod yields an address,
 // or when an ExternalName Service has no resolvable port; callers fall back
@@ -8113,8 +8114,10 @@ func (s *Server) ingressBackendServers(ns, svcName string, svcPort int32, portNa
 		switch {
 		case !target.hostNetwork:
 			servers = append(servers, fmt.Sprintf("%s://%s.%s:%d", scheme, target.podName, ns, target.containerPort))
-		case target.hostPort != 0:
-			servers = append(servers, scheme+"://"+backendHostPort(target.hostIP, target.hostPort))
+		default:
+			if addr := s.hostNetworkTargetAddress(target); addr != "" {
+				servers = append(servers, scheme+"://"+addr)
+			}
 		}
 	}
 	return servers

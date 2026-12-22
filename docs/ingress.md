@@ -94,7 +94,7 @@ internet → traefik (in each q8s namespace network, :80/:443) → <pod>.<ns>:<c
 
 ## Networking
 
-Traefik sits IN each namespace's podman network and dials backends by DNS name on the kernel path (no pasta, no host publish). An explicit `hostPort` (optionally with `hostIP`) is still a host-level publish and is dialed on that host address, so hand-published backends keep working. A `hostNetwork` pod without a `hostPort` publishes nothing addressable and is skipped.
+Traefik sits IN each namespace's podman network and dials backends by DNS name on the kernel path (no pasta, no host publish). An explicit `hostPort` (optionally with `hostIP`) is still a host-level publish and is dialed on that host address, so hand-published backends keep working. A `hostNetwork` pod without a `hostPort` is dialed like its Kubernetes endpoint, at the host address and its container port (see "Port resolution").
 
 ## TLS termination
 
@@ -377,8 +377,9 @@ When the referenced Service exists, q8s resolves backends the way real k8s
 builds Endpoints: the Service's **selector** picks the pods, and every
 matching pod contributes **one Traefik server** for the Service's
 `targetPort` (numeric or a container-port name). A pod with an explicit
-`hostPort` is dialed on its host address; every other non-hostNetwork pod is
-dialed at `http://<pod>.<ns>:<containerPort>`. Traefik load-balances
+`hostPort` is dialed on its host address; a `hostNetwork` pod without a
+`hostPort` is dialed at `http://<host address>:<containerPort>`; every other
+pod is dialed at `http://<pod>.<ns>:<containerPort>`. Traefik load-balances
 (round-robin) across them.
 
 ```yaml
@@ -395,8 +396,15 @@ Key points:
 
 - Pods behind one Service **do not need the same port** — only matching
   labels and a container port matching `targetPort`.
-- A `hostNetwork` pod with no `hostPort` is skipped: it publishes nothing
-  addressable. Every other pod resolves by DNS.
+- A `hostNetwork` pod with no `hostPort` is dialed the way Kubernetes
+  Endpoints address it (`status.podIP:targetPort`, and its podIP is the node
+  address): at the address the Service network also uses for hostNetwork
+  backends, the node InternalIP on a rootful host and the host gateway address
+  (`169.254.1.2` by default) on a rootless one, with the container port.
+  Traefik on a namespace network reaches it there without NAT on a rootful
+  host, so the backend sees Traefik's pod IP as the source; on a rootless host
+  it sees the node address. With socket activation, X-Forwarded-For carries
+  the real client address in both cases. Every other pod resolves by DNS.
 - The config is regenerated whenever matching pods are created or deleted
   (including via Deployment scale), so the server list tracks reality the
   way Endpoints do.

@@ -31,6 +31,7 @@ import (
 	"q8s/internal/quadlet"
 	"q8s/internal/server"
 	"q8s/internal/store"
+	"q8s/internal/systemd"
 )
 
 // --- test helpers ---
@@ -3482,6 +3483,11 @@ func ingressTestEnv(t *testing.T) (*httptest.Server, string, *store.Store, *serv
 		TraefikDir: traefikDir,
 		QuadletDir: quadletDir,
 		ConfigDir:  filepath.Join(t.TempDir(), "configmaps"),
+		// A hostNetwork backend is dialed at the host endpoint address.
+		// Rootless with a documentation address keeps the tests off this
+		// machine's own IP.
+		Mode:          systemd.ModeRootless,
+		HostGatewayIP: "192.0.2.10",
 	})
 	if err != nil {
 		t.Fatalf("server.New: %v", err)
@@ -3627,7 +3633,7 @@ func TestIngressHostNetworkPodWithoutHostPortGetsDefault(t *testing.T) {
 	if strings.Contains(cfg, "127.0.0.1:20010") {
 		t.Errorf("hostPort leaked into non-hostNetwork backend:\n%s", cfg)
 	}
-	if !strings.Contains(cfg, `- url: "http://127.0.0.1:8080"`) {
+	if !strings.Contains(cfg, `- url: "http://192.0.2.10:8080"`) {
 		t.Errorf("hostNetwork pod missing from config:\n%s", cfg)
 	}
 	if got := strings.Count(cfg, "- url:"); got != 2 {
@@ -5319,7 +5325,7 @@ func TestIngressBackendHonorsHostIPOnlyOnHostNetwork(t *testing.T) {
 	cfg := readTraefikConfig(t, traefikDir, "default", "mail")
 	for _, want := range []string{
 		`- url: "http://127.25.0.1:8080"`,
-		`- url: "http://127.0.0.1:8080"`,
+		`- url: "http://192.0.2.10:8080"`,
 		`- url: "http://podnet.default:8080"`,
 	} {
 		if !strings.Contains(cfg, want) {
