@@ -658,6 +658,7 @@ Deviations from Kubernetes:
 - A `Released` volume can be bound again directly with `spec.volumeName`; Kubernetes needs the old `claimRef` cleared first.
 - Deleting a `Bound` PV answers 409; Kubernetes marks it Terminating through the pv-protection finalizer.
 - There is no watch on PersistentVolumes; it answers 405 MethodNotAllowed.
+- A `hostpath` claim has no `spec.volumeName` and no PV: its data is the host directory named in its `q8s.io/host-path` annotation.
 
 The `hostpath` class requires a `q8s.io/host-path` annotation on the PVC specifying the absolute host directory. It also honours an optional `q8s.io/selinux-label` annotation: `private` (the default, `:Z`) relabels the host directory for one container, while `shared` (`:z`) lets several containers mount it without locking each other out. Any other value is rejected.
 
