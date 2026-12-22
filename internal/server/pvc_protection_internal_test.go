@@ -48,6 +48,7 @@ func addPVCWithVolumeFile(t *testing.T, srv *Server, ns, name string) string {
 
 func TestPVCProtectionDeleteOfUnusedClaimIsImmediate(t *testing.T) {
 	srv, volumeFile := pvcDeleteServer(t, "demo", "data")
+	volumeUnit := strings.TrimSuffix(filepath.Base(volumeFile), ".volume") + "-volume.service"
 	var stops []string
 	srv.stopUnitHook = func(name string) { stops = append(stops, name) }
 
@@ -61,7 +62,7 @@ func TestPVCProtectionDeleteOfUnusedClaimIsImmediate(t *testing.T) {
 	if _, err := os.Stat(volumeFile); !os.IsNotExist(err) {
 		t.Errorf("unused PVC left its volume file, stat err=%v", err)
 	}
-	if want := []string{"demo_data-volume.service"}; !equalStrings(stops, want) {
+	if want := []string{volumeUnit}; !equalStrings(stops, want) {
 		t.Errorf("stopped units = %v, want %v", stops, want)
 	}
 }
@@ -129,6 +130,7 @@ func TestPVCProtectionDeleteOfUsedClaimWaitsForPod(t *testing.T) {
 
 func TestPVCProtectionFinishAfterLastPodGone(t *testing.T) {
 	srv, volumeFile := pvcDeleteServer(t, "demo", "data")
+	volumeUnit := strings.TrimSuffix(filepath.Base(volumeFile), ".volume") + "-volume.service"
 	if _, err := srv.config.Store.CreatePod(runningPodUsingClaim("demo", "app", "data")); err != nil {
 		t.Fatalf("CreatePod: %v", err)
 	}
@@ -155,7 +157,7 @@ func TestPVCProtectionFinishAfterLastPodGone(t *testing.T) {
 	if _, err := srv.config.Store.GetPVC("demo", "data"); err == nil {
 		t.Fatal("Terminating PVC was not removed after its last pod was gone")
 	}
-	if want := []string{"demo_data-volume.service"}; !equalStrings(stops, want) {
+	if want := []string{volumeUnit}; !equalStrings(stops, want) {
 		t.Errorf("stopped units = %v, want %v", stops, want)
 	}
 	if _, err := os.Stat(volumeFile); !os.IsNotExist(err) {
@@ -163,7 +165,7 @@ func TestPVCProtectionFinishAfterLastPodGone(t *testing.T) {
 	}
 
 	srv.FinishTerminatingPVCs()
-	if want := []string{"demo_data-volume.service"}; !equalStrings(stops, want) {
+	if want := []string{volumeUnit}; !equalStrings(stops, want) {
 		t.Errorf("second finish pass did work again, stopped units = %v", stops)
 	}
 }

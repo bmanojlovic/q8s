@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -50,6 +51,10 @@ func recordVolumeUnitStops(srv *Server) *[]string {
 	return stops
 }
 
+func volumeUnitForFile(path string) string {
+	return strings.TrimSuffix(filepath.Base(path), ".volume") + "-volume.service"
+}
+
 func TestPodDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
 	srv, volumeFile := pvcDeleteServer(t, "demo", "data")
 	recordPodmanCommand(t)
@@ -70,13 +75,13 @@ func TestPodDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
 
 	deletePodInNamespaceThroughAPI(t, srv, "demo", "app")
 
-	if want := []string{"demo-data-volume.service", "demo_data-volume.service"}; !equalStrings(*stops, want) {
+	if want := []string{volumeUnitForFile(volumeFile)}; !equalStrings(*stops, want) {
 		t.Errorf("stopped volume units = %v, want %v", *stops, want)
 	}
 }
 
 func TestDeploymentDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
-	srv, _ := pvcDeleteServer(t, "demo", "data")
+	srv, volumeFile := pvcDeleteServer(t, "demo", "data")
 	recordPodmanCommand(t)
 	replicas := int32(1)
 	dep := &appsv1.Deployment{
@@ -108,13 +113,13 @@ func TestDeploymentDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
 		t.Fatalf("deleteDeploymentByName: %v", err)
 	}
 
-	if want := []string{"demo-data-volume.service", "demo_data-volume.service"}; !equalStrings(*stops, want) {
+	if want := []string{volumeUnitForFile(volumeFile)}; !equalStrings(*stops, want) {
 		t.Errorf("stopped volume units = %v, want %v", *stops, want)
 	}
 }
 
 func TestDeploymentScaleDownStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
-	srv, _ := pvcDeleteServer(t, "demo", "data")
+	srv, volumeFile := pvcDeleteServer(t, "demo", "data")
 	recordPodmanCommand(t)
 	replicas := int32(1)
 	dep := &appsv1.Deployment{
@@ -144,7 +149,7 @@ func TestDeploymentScaleDownStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
 
 	srv.scaleDeployment(created, 1, 0)
 
-	if want := []string{"demo-data-volume.service", "demo_data-volume.service"}; !equalStrings(*stops, want) {
+	if want := []string{volumeUnitForFile(volumeFile)}; !equalStrings(*stops, want) {
 		t.Errorf("stopped volume units = %v, want %v", *stops, want)
 	}
 }
@@ -168,7 +173,7 @@ func TestDeletePodKeepsVolumeUnitOfStoredClaim(t *testing.T) {
 }
 
 func TestSecondPodDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
-	srv, _ := pvcDeleteServer(t, "demo", "data")
+	srv, volumeFile := pvcDeleteServer(t, "demo", "data")
 	recordPodmanCommand(t)
 	if _, err := srv.config.Store.CreatePod(runningPodUsingClaim("demo", "app", "data")); err != nil {
 		t.Fatalf("CreatePod app: %v", err)
@@ -189,13 +194,13 @@ func TestSecondPodDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
 	}
 
 	deletePodInNamespaceThroughAPI(t, srv, "demo", "other")
-	if want := []string{"demo-data-volume.service", "demo_data-volume.service"}; !equalStrings(*stops, want) {
+	if want := []string{volumeUnitForFile(volumeFile)}; !equalStrings(*stops, want) {
 		t.Errorf("stopped volume units = %v, want %v", *stops, want)
 	}
 }
 
 func TestNamespaceDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
-	srv, _ := pvcDeleteServer(t, "demo", "data")
+	srv, volumeFile := pvcDeleteServer(t, "demo", "data")
 	recordPodmanCommand(t)
 	if _, err := srv.config.Store.CreatePod(runningPodUsingClaim("demo", "app", "data")); err != nil {
 		t.Fatalf("CreatePod: %v", err)
@@ -214,7 +219,7 @@ func TestNamespaceDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
 	}
 
 	idxPod := callIndex(events, "stop demo_app.service")
-	idxVolume := callIndex(events, "stop demo-data-volume.service")
+	idxVolume := callIndex(events, "stop "+volumeUnitForFile(volumeFile))
 	if idxVolume < 0 {
 		t.Fatalf("volume unit of the force-deleted claim was not stopped, events: %v", events)
 	}
@@ -224,7 +229,7 @@ func TestNamespaceDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
 }
 
 func TestJobDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
-	srv, _ := pvcDeleteServer(t, "demo", "data")
+	srv, volumeFile := pvcDeleteServer(t, "demo", "data")
 	recordPodmanCommand(t)
 	if _, err := srv.config.Store.CreateJob(runningJobUsingClaim("demo", "once", "data")); err != nil {
 		t.Fatalf("CreateJob: %v", err)
@@ -240,7 +245,7 @@ func TestJobDeleteStopsVolumeUnitOfForceDeletedClaim(t *testing.T) {
 		t.Fatalf("deleteJobByName: %v", err)
 	}
 
-	if want := []string{"demo-data-volume.service", "demo_data-volume.service"}; !equalStrings(*stops, want) {
+	if want := []string{volumeUnitForFile(volumeFile)}; !equalStrings(*stops, want) {
 		t.Errorf("stopped volume units = %v, want %v", *stops, want)
 	}
 }

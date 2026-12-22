@@ -853,7 +853,11 @@ func pvcVolumeRemovalHints(pvcs []*corev1.PersistentVolumeClaim, inspect func(na
 		if volName == "" {
 			// A claim stored without a binding has no volume yet; the hint
 			// names the volume a create would use.
-			volName = quadlet.PVCVolumeName(pvc.Namespace, pvc.Name)
+			if pvc.UID != "" {
+				volName = quadlet.PVCVolumeNameWithUID(pvc.Namespace, pvc.Name, string(pvc.UID))
+			} else {
+				volName = quadlet.PVCVolumeName(pvc.Namespace, pvc.Name)
+			}
 		}
 		if !inspect(volName) {
 			continue

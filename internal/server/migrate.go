@@ -462,11 +462,12 @@ func (s *Server) PlanNewNamesRollback() NameMigrationPlan {
 			if pvcStorageClass(pvc) == quadlet.StorageClassHostPath {
 				continue
 			}
-			current := names.Host(names.KindPVCVolume, pvc.Namespace, pvc.Name)
-			if quadlet.PVCVolumeFileBase(pvc) != current {
+			legacy := names.LegacyHost(names.KindPVCVolume, pvc.Namespace, pvc.Name)
+			base := quadlet.PVCVolumeFileBase(pvc)
+			if base == legacy {
 				continue
 			}
-			path := filepath.Join(quadletDir, current+".volume")
+			path := filepath.Join(quadletDir, base+".volume")
 			if _, err := os.Stat(path); err == nil {
 				b.objects["PersistentVolumeClaim "+pvc.Namespace+"/"+pvc.Name] = true
 				b.files[path] = true
@@ -509,7 +510,7 @@ func (s *Server) PlanNewNamesRollback() NameMigrationPlan {
 func (s *Server) NewFormatPVCClaims() []string {
 	var claims []string
 	for _, pvc := range s.config.Store.AllPVCs() {
-		if pvc.Spec.VolumeName == names.Host(names.KindPVCVolume, pvc.Namespace, pvc.Name) {
+		if names.IsNewFormatPVCVolumeName(pvc.Namespace, pvc.Name, pvc.Spec.VolumeName) {
 			claims = append(claims, pvc.Namespace+"/"+pvc.Name)
 		}
 	}

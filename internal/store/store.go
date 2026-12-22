@@ -3532,7 +3532,18 @@ func (s *Store) CreatePVC(pvc *corev1.PersistentVolumeClaim) (*corev1.Persistent
 		// as it exists. hostpath claims have no named volume to point at.
 		pvc.Status.Phase = corev1.ClaimBound
 		if *pvc.Spec.StorageClassName != quadlet.StorageClassHostPath {
-			pvc.Spec.VolumeName = quadlet.PVCVolumeName(pvc.Namespace, pvc.Name)
+			if pvc.Spec.VolumeName == "" {
+				pvc.Spec.VolumeName = quadlet.PVCVolumeNameWithUID(pvc.Namespace, pvc.Name, string(pvc.UID))
+			} else {
+				// Static binding: the server checked the volume before the
+				// create. Checking again here, under the store lock, keeps two
+				// concurrent creates from binding the same volume.
+				for k, other := range s.pvcs {
+					if other.Spec.VolumeName == pvc.Spec.VolumeName {
+						return false, fmt.Errorf("volume %q is already bound to PersistentVolumeClaim %q", pvc.Spec.VolumeName, k.Namespace+"/"+k.Name)
+					}
+				}
+			}
 		}
 		s.pvcs[key] = pvc
 		out = pvc.DeepCopy()

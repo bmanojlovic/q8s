@@ -80,8 +80,9 @@ const (
 	KindEnvCronJob Kind = "env-cronjob"
 
 	// PVC names. The volume and the .volume file share the same base.
-	KindPVCVolume Kind = "pvc-volume"
-	KindPVCFile   Kind = "pvc-file"
+	KindPVCVolume    Kind = "pvc-volume"
+	KindPVCVolumeUID Kind = "pvc-volume-uid"
+	KindPVCFile      Kind = "pvc-file"
 
 	// Deployment replica names. The API Pod name stays <deployment>-<index>;
 	// only the host prefix gains the namespace separator.
@@ -679,6 +680,19 @@ func layoutFor(kind Kind, namespace, name string, extra []string) (nameLayout, b
 			compact:         true,
 		}, true
 
+	case KindPVCVolumeUID:
+		uid, ok := get(0)
+		if !ok || uid == "" {
+			return nameLayout{}, false
+		}
+		return nameLayout{
+			separatorNew:    "_",
+			separatorLegacy: "_",
+			parts:           []string{namespace, name, shortUID(uid)},
+			hashFamily:      KindPVCVolume,
+			compact:         true,
+		}, true
+
 	case KindPVCFile:
 		return nameLayout{
 			separatorNew:    "_",
@@ -841,6 +855,150 @@ func layoutFor(kind Kind, namespace, name string, extra []string) (nameLayout, b
 	return nameLayout{}, false
 }
 
+// shortUID returns the first 8 hexadecimal characters of a UID without its
+// dashes. Kubernetes UIDs are UUIDs, so this drops the 4 dashes and keeps the
+// first 8 characters of the remaining 32 hexadecimal digits.
+func shortUID(uid string) string {
+	compact := strings.ReplaceAll(uid, "-", "")
+	if len(compact) > 8 {
+		compact = compact[:8]
+	}
+	return compact
+}
+
+// PVCVolumeNameWithUID returns the new PVC volume name, which includes the
+// first 8 hexadecimal characters of the claim UID. The extra underscore
+// separates the UID from the claim name, so this form can never equal the
+// plain <namespace>_<claim> name of another claim.
+func PVCVolumeNameWithUID(namespace, name, uid string) string {
+	return Host(KindPVCVolumeUID, namespace, name, uid)
+}
+
+// IsEmptyDirVolumeName reports whether name has the q8s emptyDir volume shape
+// q8s_<namespace>_<owner>_<volume>. EmptyDir owners may themselves contain an
+// underscore for a Deployment replica, so three or more underscores mark the
+// name as an emptyDir name.
+func IsEmptyDirVolumeName(name string) bool {
+	return strings.HasPrefix(name, "q8s_") && strings.Count(name, "_") >= 3
+}
+
+// isPVCNameComponent reports whether value has the shape of a Kubernetes
+// object name component used in a generated PVC volume name. It rejects empty
+// strings, extra underscores and path-like values.
+func isPVCNameComponent(value string) bool {
+	if value == "" || value == "." || value == ".." {
+		return false
+	}
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '.':
+		default:
+			return false
+		}
+	}
+	return value[0] != '-' && value[0] != '.' && value[len(value)-1] != '-' && value[len(value)-1] != '.'
+}
+
+func isUID8(value string) bool {
+	if len(value) != 8 {
+		return false
+	}
+	for _, r := range value {
+		switch {
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'f':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// StaticPVCVolumeNameAllowed reports whether volumeName is allowed for a
+// static binding to claimName in namespace when the volume has no
+// q8s.io/claim-namespace label. It accepts the legacy <ns>-<claim> name of
+// this claim, and any same-namespace name <ns>_<something> with at most two
+// underscores in total. Names starting with q8s_ are reserved for emptyDir
+// volumes unless the namespace itself is q8s, where only
+// q8s_<claim>[/<uid8>] is accepted.
+func StaticPVCVolumeNameAllowed(namespace, claimName, volumeName string) bool {
+	if volumeName == "" {
+		return false
+	}
+	if volumeName == LegacyHost(KindPVCVolume, namespace, claimName) {
+		return true
+	}
+	if strings.HasPrefix(volumeName, "q8s_") {
+		if namespace != "q8s" {
+			return false
+		}
+		plain := Host(KindPVCVolume, namespace, claimName)
+		if volumeName == plain {
+			return true
+		}
+		prefix := plain + "_"
+		if strings.HasPrefix(volumeName, prefix) && isUID8(strings.TrimPrefix(volumeName, prefix)) {
+			return true
+		}
+		return false
+	}
+	if strings.Count(volumeName, "_") > 2 {
+		return false
+	}
+	parts := strings.Split(volumeName, "_")
+	if len(parts) < 2 || len(parts) > 3 || parts[0] != namespace {
+		return false
+	}
+	for _, part := range parts[1:] {
+		if !isPVCNameComponent(part) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsNewFormatPVCVolumeName reports whether volumeName is a new-format PVC
+// volume name for this claim: either the plain <ns>_<claim> form or the
+// UID form <ns>_<claim>_<uid8>.
+func IsNewFormatPVCVolumeName(namespace, name, volumeName string) bool {
+	if volumeName == Host(KindPVCVolume, namespace, name) {
+		return true
+	}
+	prefix := Host(KindPVCVolume, namespace, name) + "_"
+	return strings.HasPrefix(volumeName, prefix) && isUID8(strings.TrimPrefix(volumeName, prefix))
+}
+
+// ParsePVCVolumeName parses an unlabeled PVC volume name into its namespace
+// and claim name. Only the unambiguous underscore forms are accepted:
+// <ns>_<claim>, <ns>_<claim>_<uid8>, and the q8s namespace's
+// q8s_<claim>[/<uid8>]. Legacy hyphen names are not parsed because a hyphen
+// can occur in both the namespace and the claim name.
+func ParsePVCVolumeName(volumeName string) (namespace, claimName string, ok bool) {
+	if IsEmptyDirVolumeName(volumeName) {
+		return "", "", false
+	}
+	if strings.HasPrefix(volumeName, "q8s_") {
+		parts := strings.Split(volumeName, "_")
+		if len(parts) != 2 && len(parts) != 3 {
+			return "", "", false
+		}
+		if !isPVCNameComponent(parts[1]) || (len(parts) == 3 && !isUID8(parts[2])) {
+			return "", "", false
+		}
+		return "q8s", parts[1], true
+	}
+	parts := strings.Split(volumeName, "_")
+	if len(parts) != 2 && len(parts) != 3 {
+		return "", "", false
+	}
+	if !isPVCNameComponent(parts[0]) || !isPVCNameComponent(parts[1]) {
+		return "", "", false
+	}
+	if len(parts) == 3 && !isPVCNameComponent(parts[2]) {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
 // EffectivePVCVolumeName returns the Podman volume name a PVC must keep.
 //
 // persisted is the claim's spec.volumeName. That field is the only generated
@@ -849,29 +1007,57 @@ func layoutFor(kind Kind, namespace, name string, extra []string) (nameLayout, b
 // that value too. An unbound claim with no value is legacy only when an old
 // <ns>-<claim>.volume file already exists on the host; otherwise it is new.
 func EffectivePVCVolumeName(namespace, name, persistedVolumeName string, legacyFileExists bool) string {
-	return effectivePVCName(namespace, name, persistedVolumeName, legacyFileExists)
+	return effectivePVCName(namespace, name, "", persistedVolumeName, legacyFileExists)
+}
+
+// EffectivePVCVolumeNameWithUID is EffectivePVCVolumeName with the claim UID
+// needed to derive the UID form of a new, unbound claim.
+func EffectivePVCVolumeNameWithUID(namespace, name, uid, persistedVolumeName string, legacyFileExists bool) string {
+	return effectivePVCName(namespace, name, uid, persistedVolumeName, legacyFileExists)
 }
 
 // EffectivePVCFileBase returns the basename of the .volume file for a claim.
 // The base matches the effective Podman volume name, so the file's
 // VolumeName= directive and its filename can never disagree.
 func EffectivePVCFileBase(namespace, name, persistedVolumeName string, legacyFileExists bool) string {
-	return effectivePVCName(namespace, name, persistedVolumeName, legacyFileExists)
+	return EffectivePVCVolumeName(namespace, name, persistedVolumeName, legacyFileExists)
 }
 
-func effectivePVCName(namespace, name, persistedVolumeName string, legacyFileExists bool) string {
+// EffectivePVCFileBaseWithUID is EffectivePVCFileBase with the claim UID.
+func EffectivePVCFileBaseWithUID(namespace, name, uid, persistedVolumeName string, legacyFileExists bool) string {
+	return EffectivePVCVolumeNameWithUID(namespace, name, uid, persistedVolumeName, legacyFileExists)
+}
+
+func effectivePVCName(namespace, name, uid, persistedVolumeName string, legacyFileExists bool) string {
 	// spec.volumeName is stored with the claim and a client can PATCH or PUT
-	// it. Only the two names this claim can own are honoured; anything else
-	// (for example another namespace's volume) is ignored, so a claim can
-	// never point at, or overwrite the .volume file of, a volume it does not
-	// own.
+	// it. Only names this claim can own are honoured: its legacy name, its
+	// plain new name, its UID form, and a name accepted by the static
+	// binding rules. Anything else (for example another namespace's volume
+	// or an emptyDir name) is ignored, so a claim can never point at, or
+	// overwrite the .volume file of, a volume it does not own.
 	legacy := LegacyHost(KindPVCVolume, namespace, name)
 	current := Host(KindPVCVolume, namespace, name)
-	if persistedVolumeName == legacy || persistedVolumeName == current {
-		return persistedVolumeName
+	uidForm := ""
+	if uid != "" {
+		uidForm = PVCVolumeNameWithUID(namespace, name, uid)
+	}
+	if persistedVolumeName != "" {
+		if persistedVolumeName == legacy || persistedVolumeName == current || persistedVolumeName == uidForm {
+			return persistedVolumeName
+		}
+		if strings.HasPrefix(persistedVolumeName, current+"_") &&
+			isUID8(strings.TrimPrefix(persistedVolumeName, current+"_")) {
+			return persistedVolumeName
+		}
+		if StaticPVCVolumeNameAllowed(namespace, name, persistedVolumeName) {
+			return persistedVolumeName
+		}
 	}
 	if legacyFileExists {
 		return legacy
+	}
+	if uidForm != "" {
+		return uidForm
 	}
 	return current
 }

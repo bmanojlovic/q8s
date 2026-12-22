@@ -88,6 +88,7 @@ needs no capability for them, so an ingress proxy can run with
 | `services` | get, list, create, patch, delete | Allocates an immutable ClusterIP from the Service CIDR; ClusterIP DNAT and Service DNS; headless Services keep pod aliases; ingress backend resolution; never binds a host port except `type: NodePort` |
 | `endpoints` | get, list, watch | Read-only view derived from Services and Pods, short name `ep`; no object is stored; writes answer 405 |
 | `persistentvolumeclaims` | get, list, create, update, patch, delete | Named Podman volume; storageClass selects mount mode |
+| `persistentvolumes` | get, list, delete | Read-only cluster-scoped view derived from Podman PVC volumes, short name `pv`; no object is stored; create, update, patch, watch and deletecollection answer 405 |
 | `configmaps` | get, list, create, update, patch, delete | Files at `{configDir}/{ns}/{name}/`; `data` and `binaryData` values, 1 MiB total; every namespace also serves the virtual read-only `kube-root-ca.crt` |
 | `secrets` | get, list, create, patch, delete | Files at `{secretDir}/{ns}/{name}/` (mode 0600); `data` and `stringData` values, 1 MiB total |
 | `serviceaccounts` | get, list, create, update, patch, delete | Identity for pod credentials; no token Secrets |
@@ -587,19 +588,25 @@ the named Podman volume is created right away (the volume unit is started at
 PVC creation); `hostpath` claims bind to the directory named in their
 annotation.
 
-Named volumes are namespace-scoped as `{namespace}_{name}` (also surfaced
-in `spec.volumeName`), so same-named claims in different namespaces — or a
-claim colliding with a volume some unrelated non-q8s deployment created —
-never share one backing volume, and `podman volume ls` shows which
-namespace/claim owns each volume. A claim created before this release keeps
-its old `{namespace}-{name}` volume name and `.volume` file forever; every
-renderer takes the name from `spec.volumeName` so its data is not abandoned.
+Named volumes are namespace-scoped as `{namespace}_{claim}_{uid8}` (also
+surfaced in `spec.volumeName`), where `uid8` is the first 8 hexadecimal
+characters of the claim UID without dashes. The extra underscore cannot occur
+in a Kubernetes namespace or claim name. A new claim created after an old one
+with the same name is deleted gets a new UID and therefore a new empty volume;
+it never silently reuses the retained volume or its data. A claim created
+before this naming keeps its stored `spec.volumeName` forever, whether that is
+the legacy `{namespace}-{claim}` form, the previous `{namespace}_{claim}`
+form or the UID form. Every renderer takes the name from `spec.volumeName`, so
+existing data is not abandoned. New `.volume` files also label the Podman
+volume with `q8s.io/claim-namespace`, `q8s.io/claim-name` and
+`q8s.io/claim-uid`.
 
 Deleting a PVC that no workload uses stops the generated volume unit and
 removes its `.volume` quadlet file, but keeps the Podman volume
 `<spec.volumeName>` and the data in it: q8s never deletes PVC data
 automatically. A namespace delete stops the namespace's workloads first and
-removes every claim the same way.
+removes every claim the same way. A deleted PVC's retained volume appears as a
+`Released` `PersistentVolume`; see below.
 
 A PVC still mounted by a stored Pod or a running Job is protected with the
 `kubernetes.io/pvc-protection` finalizer. DELETE then only sets
@@ -613,6 +620,44 @@ the finalizer, for example with `kubectl patch pvc <claim> -p
 as in Kubernetes. Remove the leftover volume manually when its data is no
 longer needed: `podman volume rm <spec.volumeName>`. `q8s doctor` lists such
 a leftover as `data of deleted PVC` and prints that command.
+
+### PersistentVolumes and static binding
+
+`kubectl get pv` lists the cluster-scoped `persistentvolumes` view (short name
+`pv`). Every request derives the objects from the Podman volumes labelled
+`app.kubernetes.io/managed-by=q8s` and the stored claims; q8s stores no
+PersistentVolume objects. Only PVC volumes are listed: a volume named in a
+stored claim's `spec.volumeName`, a volume labelled with
+`q8s.io/claim-namespace`, or an unlabelled volume whose name follows the PVC
+name rules. EmptyDir volumes are never listed.
+
+A volume a stored claim uses has phase `Bound`, a `claimRef` to that claim,
+the claim's storage class, access modes and storage request, and reclaim
+policy `Retain`. Any other listed volume has phase `Released`, reclaim policy
+`Retain`, `ReadWriteOnce` access mode and no capacity; its `claimRef` comes
+from the `q8s.io/claim-namespace`, `q8s.io/claim-name` and `q8s.io/claim-uid`
+labels when present, or from the volume name when that parses unambiguously,
+or is omitted. Deleting a `Released` PV runs `podman volume rm <name>` without
+`--force` and removes the volume and its data. Deleting a `Bound` PV answers
+409 Conflict and asks you to delete the claim first.
+
+A new claim can bind an existing retained volume on purpose by setting
+`spec.volumeName` at create time, for example a claim `data` in namespace
+`demo` with `spec.volumeName: demo_data_5f3a9c21`. The volume must exist, be
+labelled `app.kubernetes.io/managed-by=q8s`, belong to the claim's namespace
+(its name is `demo_<claim>` or `demo_<claim>_<uid8>`, or the legacy
+`demo-data` name of that exact claim; a `q8s.io/claim-namespace` label naming
+another namespace is refused) and not be used by another stored
+claim in any namespace. An invalid value is rejected with 422 and the message
+`PersistentVolumeClaim "data" is invalid: spec.volumeName: Invalid value: "<value>": <reason>`.
+`spec.volumeName` is immutable after create.
+
+Deviations from Kubernetes:
+
+- PersistentVolumes are a derived view, not stored objects.
+- A `Released` volume can be bound again directly with `spec.volumeName`; Kubernetes needs the old `claimRef` cleared first.
+- Deleting a `Bound` PV answers 409; Kubernetes marks it Terminating through the pv-protection finalizer.
+- There is no watch on PersistentVolumes; it answers 405 MethodNotAllowed.
 
 The `hostpath` class requires a `q8s.io/host-path` annotation on the PVC specifying the absolute host directory. It also honours an optional `q8s.io/selinux-label` annotation: `private` (the default, `:Z`) relabels the host directory for one container, while `shared` (`:z`) lets several containers mount it without locking each other out. Any other value is rejected.
 

@@ -66,6 +66,7 @@ var servedGVKs = []gvk{
 	{Group: "", Version: "v1", Kind: "Endpoints"},
 	{Group: "", Version: "v1", Kind: "Namespace"},
 	{Group: "", Version: "v1", Kind: "PersistentVolumeClaim"},
+	{Group: "", Version: "v1", Kind: "PersistentVolume"},
 	{Group: "", Version: "v1", Kind: "ConfigMap"},
 	{Group: "", Version: "v1", Kind: "Secret"},
 	{Group: "", Version: "v1", Kind: "ServiceAccount"},

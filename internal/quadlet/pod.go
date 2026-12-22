@@ -939,7 +939,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 					}
 				} else if subPath != "" {
 					// PVC not found in map - fall back to named volume with :z
-					volumeName := names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName)
+					volumeName := names.EffectivePVCVolumeName(pod.Namespace, vol.PersistentVolumeClaim.ClaimName, "", false)
 					line, err := namedVolumeMountDirective(volumeName, vm.MountPath, subPath, readOnly, "z", userNS)
 					if err != nil {
 						return nil, err
@@ -948,7 +948,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 					volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volumeName, volumeBase: volumeName, subPath: subPath})
 				} else {
 					// PVC not found in map - fall back to named volume with :z
-					b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
+					b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.EffectivePVCFileBase(pod.Namespace, vol.PersistentVolumeClaim.ClaimName, "", false), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 				}
 			case vol.ConfigMap != nil:
 				if err := validateObjectRefName("configMap.name", vol.ConfigMap.Name); err != nil {

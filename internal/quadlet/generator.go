@@ -33,6 +33,14 @@ const (
 	// rendered unit content. A repeated deploy of an unchanged spec can then
 	// leave the file and its service alone.
 	TemplateHashLabel = "q8s.io/template-hash"
+
+	// ClaimNamespaceLabel, ClaimNameLabel and ClaimUIDLabel are the labels a
+	// new PVC .volume file puts on its Podman volume. They let the read-only
+	// PersistentVolume view and static binding identify retained volumes
+	// without parsing the volume name.
+	ClaimNamespaceLabel = "q8s.io/claim-namespace"
+	ClaimNameLabel      = "q8s.io/claim-name"
+	ClaimUIDLabel       = "q8s.io/claim-uid"
 )
 
 // withTemplateHash appends the template-hash label to the main section of a
@@ -561,7 +569,7 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 							volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, mount)
 						}
 					} else if subPath != "" {
-						volumeName := names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName)
+						volumeName := names.EffectivePVCVolumeName(ns, vol.PersistentVolumeClaim.ClaimName, "", false)
 						line, err := namedVolumeMountDirective(volumeName, vm.MountPath, subPath, readOnly, "z", userNS)
 						if err != nil {
 							return nil, err
@@ -569,7 +577,7 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 						b.WriteString(line)
 						volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volumeName, volumeBase: volumeName, subPath: subPath})
 					} else {
-						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
+						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.EffectivePVCFileBase(ns, vol.PersistentVolumeClaim.ClaimName, "", false), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 					}
 				case vol.ConfigMap != nil:
 					if err := validateObjectRefName("configMap.name", vol.ConfigMap.Name); err != nil {
@@ -981,7 +989,7 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 							volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, mount)
 						}
 					} else if subPath != "" {
-						volumeName := names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName)
+						volumeName := names.EffectivePVCVolumeName(ns, vol.PersistentVolumeClaim.ClaimName, "", false)
 						line, err := namedVolumeMountDirective(volumeName, vm.MountPath, subPath, readOnly, "z", userNS)
 						if err != nil {
 							return nil, err
@@ -989,7 +997,7 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 						b.WriteString(line)
 						volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volumeName, volumeBase: volumeName, subPath: subPath})
 					} else {
-						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.Host(names.KindPVCVolume, ns, vol.PersistentVolumeClaim.ClaimName), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
+						b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.EffectivePVCFileBase(ns, vol.PersistentVolumeClaim.ClaimName, "", false), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
 					}
 				case vol.ConfigMap != nil:
 					if err := validateObjectRefName("configMap.name", vol.ConfigMap.Name); err != nil {
@@ -1264,14 +1272,20 @@ func pvcStorageClass(pvc *corev1.PersistentVolumeClaim) string {
 	return StorageClassStandard
 }
 
-// PVCVolumeName is the Podman named volume a new PVC gets. Namespace-scoped
-// so two claims with the same name in different namespaces (or from
-// unrelated non-q8s deployments on the same host) can't silently collide on
-// one volume, and so `podman volume ls` self-documents which claim owns what.
-// A claim created before the new format keeps spec.volumeName; renderers must
-// use effectivePVCVolumeName for an existing object instead of this helper.
+// PVCVolumeName is the Podman named volume a new PVC gets without a UID. It
+// remains for the pre-UID plain form; new claims use
+// PVCVolumeNameWithUID. A claim created before the new format keeps
+// spec.volumeName; renderers must use effectivePVCVolumeName for an existing
+// object instead of this helper.
 func PVCVolumeName(ns, name string) string {
 	return names.Host(names.KindPVCVolume, ns, name)
+}
+
+// PVCVolumeNameWithUID is the Podman named volume a new PVC gets. The claim
+// UID prefix keeps a recreated claim with the same name from reusing a
+// retained volume.
+func PVCVolumeNameWithUID(ns, name, uid string) string {
+	return names.PVCVolumeNameWithUID(ns, name, uid)
 }
 
 // LegacyPVCVolumeName is the pre-upgrade Podman volume name of a claim. It is
@@ -1287,14 +1301,14 @@ func LegacyPVCVolumeName(ns, name string) string {
 // claim without a value is new; startup repair is what adopts an on-disk
 // legacy .volume file for an old claim.
 func effectivePVCVolumeName(pvc *corev1.PersistentVolumeClaim) string {
-	return names.EffectivePVCVolumeName(pvc.Namespace, pvc.Name, pvc.Spec.VolumeName, false)
+	return names.EffectivePVCVolumeNameWithUID(pvc.Namespace, pvc.Name, string(pvc.UID), pvc.Spec.VolumeName, false)
 }
 
 // effectivePVCFileBase is the basename of the claim's .volume file. It matches
 // the effective Podman volume name, so VolumeName= and the filename cannot
 // disagree.
 func effectivePVCFileBase(pvc *corev1.PersistentVolumeClaim) string {
-	return names.EffectivePVCFileBase(pvc.Namespace, pvc.Name, pvc.Spec.VolumeName, false)
+	return names.EffectivePVCFileBaseWithUID(pvc.Namespace, pvc.Name, string(pvc.UID), pvc.Spec.VolumeName, false)
 }
 
 // PVCVolumeFileBase is effectivePVCFileBase for callers outside this package:
@@ -1457,6 +1471,9 @@ func Volume(pvc *corev1.PersistentVolumeClaim) ([]byte, error) {
 	b.WriteString("[Volume]\n")
 	b.WriteString(fmt.Sprintf("VolumeName=%s\n", effectivePVCVolumeName(pvc)))
 	b.WriteString(ManagedByLabel + "\n")
+	b.WriteString("Label=" + ClaimNamespaceLabel + "=" + pvc.Namespace + "\n")
+	b.WriteString("Label=" + ClaimNameLabel + "=" + pvc.Name + "\n")
+	b.WriteString("Label=" + ClaimUIDLabel + "=" + string(pvc.UID) + "\n")
 
 	return []byte(b.String()), nil
 }

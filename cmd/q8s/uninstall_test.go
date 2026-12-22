@@ -140,8 +140,13 @@ func TestUninstallUnitsGroupsOrderAndNames(t *testing.T) {
 	requireUnits(t, groups[2],
 		"work_multi_api.socket", "work-multi-api.socket")
 
+	pvcs := st.AllPVCs()
+	if len(pvcs) != 1 {
+		t.Fatalf("stored PVCs = %d, want 1", len(pvcs))
+	}
 	requireUnits(t, groups[3],
-		"default_data-volume.service", "default-data-volume.service")
+		"default_data-volume.service", "default-data-volume.service",
+		quadlet.PVCVolumeFileBase(pvcs[0])+"-volume.service")
 
 	requireUnits(t, groups[4],
 		"q8s-default-network.service", "q8s-work-network.service")

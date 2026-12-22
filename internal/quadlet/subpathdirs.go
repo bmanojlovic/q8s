@@ -64,7 +64,7 @@ func NamedVolumeSubPaths(pod *corev1.Pod, container string, pvcMap map[string]*c
 							mounts = addNamedVolumeSubPath(mounts, mount)
 						}
 					} else if subPath != "" {
-						volumeName := names.Host(names.KindPVCVolume, pod.Namespace, vol.PersistentVolumeClaim.ClaimName)
+						volumeName := names.EffectivePVCVolumeName(pod.Namespace, vol.PersistentVolumeClaim.ClaimName, "", false)
 						mounts = addNamedVolumeSubPath(mounts, namedVolumeSubPath{volumeName: volumeName, volumeBase: volumeName, subPath: subPath})
 					}
 				case vol.ConfigMap != nil, vol.Secret != nil, vol.HostPath != nil:

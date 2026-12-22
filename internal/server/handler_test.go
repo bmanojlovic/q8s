@@ -832,16 +832,23 @@ func TestPVCCreateBindsAndWritesQuadlet(t *testing.T) {
 	if spec["storageClassName"] != "standard" {
 		t.Fatalf("expected defaulted storageClassName standard, got %v", spec["storageClassName"])
 	}
-	if spec["volumeName"] != "default_data" {
-		t.Fatalf("expected volumeName default_data, got %v", spec["volumeName"])
+	meta := body["metadata"].(map[string]interface{})
+	uid := meta["uid"].(string)
+	volumeName := quadlet.PVCVolumeNameWithUID("default", "data", uid)
+	if spec["volumeName"] != volumeName {
+		t.Fatalf("expected volumeName %s, got %v", volumeName, spec["volumeName"])
 	}
 
-	content, err := os.ReadFile(filepath.Join(quadletDir, "default_data.volume"))
+	content, err := os.ReadFile(filepath.Join(quadletDir, volumeName+".volume"))
 	if err != nil {
 		t.Fatalf("expected quadlet volume file: %v", err)
 	}
-	if want := "[Volume]\nVolumeName=default_data\nLabel=app.kubernetes.io/managed-by=q8s\n"; string(content) != want {
-		t.Fatalf("unexpected volume file content:\n%s", content)
+	want := "[Volume]\nVolumeName=" + volumeName + "\n" + quadlet.ManagedByLabel + "\n" +
+		"Label=" + quadlet.ClaimNamespaceLabel + "=default\n" +
+		"Label=" + quadlet.ClaimNameLabel + "=data\n" +
+		"Label=" + quadlet.ClaimUIDLabel + "=" + uid + "\n"
+	if string(content) != want {
+		t.Fatalf("unexpected volume file content:\n%s\nwant:\n%s", content, want)
 	}
 
 	events := st.AllEvents()
@@ -898,8 +905,12 @@ func TestReconcileQuadletsBindsExistingPVC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected reconcile to write volume file: %v", err)
 	}
-	if want := "[Volume]\nVolumeName=default-legacy\nLabel=app.kubernetes.io/managed-by=q8s\n"; string(content) != want {
-		t.Fatalf("expected reconcile to adopt the legacy volume file, got:\n%s", content)
+	want := "[Volume]\nVolumeName=default-legacy\n" + quadlet.ManagedByLabel + "\n" +
+		"Label=" + quadlet.ClaimNamespaceLabel + "=default\n" +
+		"Label=" + quadlet.ClaimNameLabel + "=legacy\n" +
+		"Label=" + quadlet.ClaimUIDLabel + "=" + string(got.UID) + "\n"
+	if string(content) != want {
+		t.Fatalf("expected reconcile to adopt the legacy volume file, got:\n%s\nwant:\n%s", content, want)
 	}
 }
 
@@ -935,7 +946,11 @@ func TestReconcileKeepsStoredLegacyVolumeName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy .volume file missing: %v", err)
 	}
-	if want := "[Volume]\nVolumeName=default-data\nLabel=app.kubernetes.io/managed-by=q8s\n"; string(content) != want {
+	want := "[Volume]\nVolumeName=default-data\n" + quadlet.ManagedByLabel + "\n" +
+		"Label=" + quadlet.ClaimNamespaceLabel + "=default\n" +
+		"Label=" + quadlet.ClaimNameLabel + "=data\n" +
+		"Label=" + quadlet.ClaimUIDLabel + "=" + string(got.UID) + "\n"
+	if string(content) != want {
 		t.Fatalf("legacy volume file = %q, want %q", content, want)
 	}
 	if _, err := os.Stat(filepath.Join(quadletDir, "default_data.volume")); !os.IsNotExist(err) {

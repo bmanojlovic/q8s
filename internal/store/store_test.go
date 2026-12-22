@@ -928,8 +928,8 @@ func TestPVCCRUD(t *testing.T) {
 	if created.Spec.StorageClassName == nil || *created.Spec.StorageClassName != quadlet.StorageClassStandard {
 		t.Fatalf("expected defaulted storageClassName %q, got %v", quadlet.StorageClassStandard, created.Spec.StorageClassName)
 	}
-	if created.Spec.VolumeName != "default_mydata" {
-		t.Fatalf("expected volumeName default_mydata, got %q", created.Spec.VolumeName)
+	if want := quadlet.PVCVolumeNameWithUID("default", "mydata", string(created.UID)); created.Spec.VolumeName != want {
+		t.Fatalf("expected volumeName %q, got %q", want, created.Spec.VolumeName)
 	}
 
 	got, err := st.GetPVC("default", "mydata")

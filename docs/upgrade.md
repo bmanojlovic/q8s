@@ -51,9 +51,10 @@ a forced one, so it is migrated on that first start; recreate it with
 
 PVC data is never copied, renamed or deleted. A claim keeps the Podman volume
 named in its `spec.volumeName`: a claim created before the upgrade keeps its
-old `<namespace>-<claim>` volume and `.volume` file forever. New claims use
-the new `<namespace>_<claim>` name. The old release and the new release both
-read the claim's `spec.volumeName`, so the data stays where it is.
+old `<namespace>-<claim>` or `<namespace>_<claim>` volume and `.volume` file
+forever. New claims use `<namespace>_<claim>_<uid8>`, so a recreated claim
+never reuses a retained volume. The old release and the new release both read
+the claim's `spec.volumeName`, so the data stays where it is.
 
 Because Podman volumes cannot be renamed, rolling back a host that has
 created new-format PVCs would make the previous release bind each claim to a

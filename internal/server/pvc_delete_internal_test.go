@@ -65,11 +65,12 @@ func deletePVCThroughAPI(t *testing.T, srv *Server, ns, name string) {
 func TestDeleteUnusedPVCStopsVolumeUnitBeforeFileRemoval(t *testing.T) {
 	srv, volumeFile := pvcDeleteServer(t, "demo", "data")
 
+	volumeUnit := strings.TrimSuffix(filepath.Base(volumeFile), ".volume") + "-volume.service"
 	var stops []string
 	filePresentAtStop := false
 	srv.stopUnitHook = func(name string) {
 		stops = append(stops, name)
-		if name == "demo_data-volume.service" {
+		if name == volumeUnit {
 			if _, err := os.Stat(volumeFile); err == nil {
 				filePresentAtStop = true
 			}
@@ -78,7 +79,7 @@ func TestDeleteUnusedPVCStopsVolumeUnitBeforeFileRemoval(t *testing.T) {
 
 	deletePVCThroughAPI(t, srv, "demo", "data")
 
-	if want := []string{"demo_data-volume.service"}; !equalStrings(stops, want) {
+	if want := []string{volumeUnit}; !equalStrings(stops, want) {
 		t.Errorf("stopped units = %v, want %v", stops, want)
 	}
 	if !filePresentAtStop {

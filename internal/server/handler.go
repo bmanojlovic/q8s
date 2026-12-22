@@ -35,6 +35,7 @@ import (
 	jsonser "k8s.io/apimachinery/pkg/runtime/serializer/json"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"q8s/internal/fsutil"
 	"q8s/internal/names"
 	"q8s/internal/quadlet"
@@ -329,8 +330,13 @@ func dryRunPVCDefaults(pvc *corev1.PersistentVolumeClaim) {
 		pvc.Spec.StorageClassName = &class
 	}
 	pvc.Status.Phase = corev1.ClaimBound
+	if pvc.UID == "" {
+		pvc.UID = uuid.NewUUID()
+	}
 	if *pvc.Spec.StorageClassName != quadlet.StorageClassHostPath {
-		pvc.Spec.VolumeName = quadlet.PVCVolumeName(pvc.Namespace, pvc.Name)
+		if pvc.Spec.VolumeName == "" {
+			pvc.Spec.VolumeName = quadlet.PVCVolumeNameWithUID(pvc.Namespace, pvc.Name, string(pvc.UID))
+		}
 	}
 }
 
@@ -2049,6 +2055,12 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		unlock := s.lockObject("PersistentVolumeClaim", ns, pvc.Name)
 		defer unlock()
+		if reason := s.staticPVCBindingError(&pvc); reason != "" {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid",
+				"PersistentVolumeClaim %q is invalid: spec.volumeName: Invalid value: %q: %s",
+				pvc.Name, pvc.Spec.VolumeName, reason)
+			return
+		}
 		if dry {
 			if _, err := s.config.Store.GetPVC(ns, pvc.Name); err == nil {
 				s.respondStatus(w, http.StatusConflict, "AlreadyExists",
@@ -5522,7 +5534,11 @@ func (s *Server) ReconcileQuadlets() {
 			// never points an old claim at a new, empty volume.
 			legacyFile := filepath.Join(quadletDir, quadlet.LegacyPVCFileBase(pvc.Namespace, pvc.Name))
 			_, legacyErr := os.Stat(legacyFile)
-			pvc.Spec.VolumeName = names.EffectivePVCVolumeName(pvc.Namespace, pvc.Name, "", legacyErr == nil)
+			if pvc.UID == "" {
+				pvc.UID = uuid.NewUUID()
+				dirty = true
+			}
+			pvc.Spec.VolumeName = names.EffectivePVCVolumeNameWithUID(pvc.Namespace, pvc.Name, string(pvc.UID), "", legacyErr == nil)
 			dirty = true
 		}
 		if dirty {
@@ -6169,6 +6185,7 @@ func (s *Server) removePVCVolume(pvc *corev1.PersistentVolumeClaim) {
 	if kind, name, used := s.pvcClaimUser(pvc.Namespace, pvc.Name); used {
 		fmt.Printf("leave %s running: %s/%s uses claim %s\n",
 			pvcVolumeUnitName(pvc), kind, name, pvc.Name)
+		s.rememberOrphanedPVCUnit(pvc.Namespace, pvc.Name, pvcVolumeUnitName(pvc))
 	} else {
 		s.stopPVCVolumeUnit(pvc)
 	}
@@ -6217,11 +6234,20 @@ func (s *Server) stopOrphanedPVCVolumeUnits(ns string, specs ...corev1.PodSpec) 
 			if _, _, used := s.pvcClaimUser(ns, claim); used {
 				continue
 			}
-			// The claim is gone, so its effective name is unknown: stop
-			// both the legacy and the new unit name; a missing unit is
-			// harmless.
-			s.stopUnit(names.LegacyHost(names.KindPVCVolume, ns, claim) + "-volume.service")
-			s.stopUnit(names.Host(names.KindPVCVolume, ns, claim) + "-volume.service")
+			// The claim is gone, so its effective name is unknown. A unit
+			// this process left running on a force delete is recorded; for a
+			// claim deleted before a restart, fall back to the legacy and
+			// plain new-format unit names. A missing unit is harmless.
+			units := s.takeOrphanedPVCUnits(ns, claim)
+			if len(units) == 0 {
+				units = []string{
+					names.LegacyHost(names.KindPVCVolume, ns, claim) + "-volume.service",
+					names.Host(names.KindPVCVolume, ns, claim) + "-volume.service",
+				}
+			}
+			for _, unit := range units {
+				s.stopUnit(unit)
+			}
 		}
 	}
 }

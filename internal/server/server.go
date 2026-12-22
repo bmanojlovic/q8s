@@ -166,6 +166,12 @@ type Server struct {
 	// once lets a Server built by a test without New create it lazily.
 	podSecurity     policy.Evaluator
 	podSecurityOnce sync.Once
+	// orphanedPVCUnits remembers volume units left running after a force
+	// delete of a claim that a workload still used. When the last workload
+	// goes, stopOrphanedPVCVolumeUnits has no claim UID left to derive the
+	// unit name, so it uses the exact names recorded here.
+	orphanedPVCUnitsMu sync.Mutex
+	orphanedPVCUnits   map[string][]string
 }
 
 // maxRequestBodyBytes caps request bodies (same order of magnitude as real
@@ -462,6 +468,11 @@ func (s *Server) setupRoutes() {
 	// Nodes: single synthetic node representing the local machine
 	s.mux.HandleFunc("/api/v1/nodes", s.handleNodes)
 	s.mux.HandleFunc("/api/v1/nodes/", s.handleNodeGet)
+
+	// PersistentVolumes: cluster-scoped read-only view derived from Podman
+	// volumes and stored PVCs.
+	s.mux.HandleFunc("/api/v1/persistentvolumes", s.handlePersistentVolumes)
+	s.mux.HandleFunc("/api/v1/persistentvolumes/", s.handlePersistentVolumes)
 
 	// Namespaced resources: /api/v1/namespaces/{ns}/...
 	// Also handles /api/v1/namespaces/{ns} (GET/DELETE single namespace)

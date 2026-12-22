@@ -3,6 +3,7 @@ package hostcheck
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -155,7 +156,7 @@ func TestOrphanedVolumesAcceptsCustomPersistedVolumeName(t *testing.T) {
 	storeData := legacyNamesStore(t)
 	// Replace the store data with a claim whose persisted volume name is not
 	// derivable from the namespace and claim name.
-	storeData = []byte(strings.Replace(string(storeData), `"volumeName":"default_data"`, `"volumeName":"custom-volume"`, 1))
+	storeData = regexp.MustCompile(`"volumeName":"default_data[^"]*"`).ReplaceAll(storeData, []byte(`"volumeName":"custom-volume"`))
 	env := Env{
 		Dirs: Dirs{Data: "/etc/q8s", Quadlet: "/etc/containers/systemd"},
 		ReadFile: func(path string) ([]byte, error) {
