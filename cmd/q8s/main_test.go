@@ -1621,3 +1621,35 @@ func TestParseInstallArgsRejectsRegenerateCerts(t *testing.T) {
 		t.Errorf("error %q does not name --rotate-ca", err)
 	}
 }
+
+// The infra container of a Podman pod carries the pod labels but no container
+// name. In a pod with one app container it must not stand in for the app:
+// that showed a pod whose app container never started as Running 1/1.
+func TestInfraContainerIsNotTheAppContainer(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-0", Namespace: "demo"},
+		Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{{Name: "prepare", Image: "busybox"}},
+			Containers:     []corev1.Container{{Name: "main", Image: "busybox"}},
+		},
+	}
+	infos := []podman.ContainerInfo{{
+		State:   "running",
+		IsInfra: true,
+		Labels: map[string]string{
+			"io.kubernetes.pod.name":      "web-0",
+			"io.kubernetes.pod.namespace": "demo",
+		},
+	}}
+	apps := nonEphemeralContainers(infos)
+	if len(apps) != 0 {
+		t.Fatalf("nonEphemeralContainers kept the infra container: %+v", apps)
+	}
+	phase, states := podmanContainerStates(pod, apps)
+	if phase != corev1.PodPending {
+		t.Fatalf("phase = %q, want Pending while the app container never ran", phase)
+	}
+	if states["main"].Phase == corev1.PodRunning {
+		t.Fatal("app container reported running from the infra container")
+	}
+}

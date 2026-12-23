@@ -1875,7 +1875,9 @@ func exitedEphemeralContainers(infos []podman.ContainerInfo) []string {
 	return out
 }
 
-// nonEphemeralContainers filters out debug containers. Everything that
+// nonEphemeralContainers filters out debug containers and the infra
+// container of a Podman pod: in a pod with one app container, an unlabeled
+// infra container would otherwise be taken for the app. Everything that
 // derives pod or app container status must use this, not the raw listing.
 func nonEphemeralContainers(infos []podman.ContainerInfo) []podman.ContainerInfo {
 	if len(infos) == 0 {
@@ -1883,7 +1885,7 @@ func nonEphemeralContainers(infos []podman.ContainerInfo) []podman.ContainerInfo
 	}
 	out := make([]podman.ContainerInfo, 0, len(infos))
 	for _, ci := range infos {
-		if ci.IsEphemeral() {
+		if ci.IsEphemeral() || ci.IsInfra {
 			continue
 		}
 		out = append(out, ci)

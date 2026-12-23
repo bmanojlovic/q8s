@@ -33,6 +33,9 @@ type ContainerInfo struct {
 	Pod string `json:"Pod"`
 	// Networks are the Podman network names the container is attached to.
 	Networks []string `json:"Networks"`
+	// IsInfra marks a Podman pod's infra container. It carries the pod's
+	// labels but is no container of the pod spec.
+	IsInfra bool `json:"IsInfra"`
 }
 
 func (c ContainerInfo) Name() string {
