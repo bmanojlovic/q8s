@@ -7066,8 +7066,20 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
 	ns, spec := dep.Namespace, pod.Spec.DeepCopy()
 	replace := func() {
+		// Reload before the stop, not after it: between the stop and a later
+		// reload systemd still holds the old unit definition, and anything
+		// that starts the service in that window (a connection on a
+		// socket-activated port, a dependency) would recreate the container
+		// from the old ExecStart; the start below is then a no-op.
+		// removeStaleOwnedUnits has already reloaded when it removed files.
+		if !removed {
+			if err := s.daemonReload(); err != nil {
+				fmt.Printf("daemon-reload: %v\n", err)
+				return
+			}
+		}
 		s.stopInstanceUnits(ns, instanceName, spec)
-		s.reloadAndRun(units, false, removed, false, changed)
+		s.reloadAndRun(units, false, true, false, changed)
 	}
 	if !replaceInstanceAsync {
 		replace()

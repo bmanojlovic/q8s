@@ -287,3 +287,43 @@ func TestDeploymentScaleAndTemplateChangeRollsKeptInstances(t *testing.T) {
 		t.Errorf("new instance was not started, starts %v", starts)
 	}
 }
+
+// A replacement reloads systemd before it stops the old units. Between a stop
+// and a later reload, systemd still holds the old unit definition, so a
+// connection on a socket-activated port would start the service again from
+// the old ExecStart and the new template would never apply.
+func TestDeploymentTemplateChangeReloadsBeforeStop(t *testing.T) {
+	st, srv := newReplicaTestServer(t)
+	one := int32(1)
+	created, err := st.CreateDeployment(podShapeDeployment("web", one))
+	if err != nil {
+		t.Fatalf("CreateDeployment: %v", err)
+	}
+	srv.generateDeploymentQuadlets(created)
+
+	var calls []string
+	srv.daemonReloadHook = func() error { calls = append(calls, "reload"); return nil }
+	srv.stopUnitHook = func(name string) { calls = append(calls, "stop "+name) }
+	srv.startUnitHook = func(name string) { calls = append(calls, "start "+name) }
+
+	rec := patchDeploymentBody(t, srv, "web",
+		`{"spec":{"template":{"spec":{"containers":[{"name":"app","image":"demo-app:2"}]}}}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("patch status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	firstStop, lastReload := -1, -1
+	for i, c := range calls {
+		if strings.HasPrefix(c, "stop ") && firstStop < 0 {
+			firstStop = i
+		}
+		if c == "reload" {
+			lastReload = i
+		}
+	}
+	if firstStop < 0 || lastReload < 0 {
+		t.Fatalf("expected a reload and stops, calls %v", calls)
+	}
+	if lastReload > firstStop {
+		t.Fatalf("daemon-reload ran after the first stop (old definition window), calls %v", calls)
+	}
+}
