@@ -1541,6 +1541,9 @@ func TestVolume(t *testing.T) {
 
 	assertContains(t, out, "[Volume]")
 	assertContains(t, out, "VolumeName=default_my-pvc")
+	// podman 6 volume services do not remain active, so every dependent start
+	// re-runs them; systemd's default start limit must not fail the pod.
+	assertContains(t, out, "[Unit]\nStartLimitIntervalSec=0\n")
 }
 
 func TestVolumeHostpathReturnsNil(t *testing.T) {

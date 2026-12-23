@@ -844,7 +844,7 @@ func TestPVCCreateBindsAndWritesQuadlet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected quadlet volume file: %v", err)
 	}
-	want := "[Volume]\nVolumeName=" + volumeName + "\n" + quadlet.ManagedByLabel + "\n" +
+	want := "[Unit]\nStartLimitIntervalSec=0\n\n[Volume]\nVolumeName=" + volumeName + "\n" + quadlet.ManagedByLabel + "\n" +
 		"Label=" + quadlet.ClaimNamespaceLabel + "=default\n" +
 		"Label=" + quadlet.ClaimNameLabel + "=data\n" +
 		"Label=" + quadlet.ClaimUIDLabel + "=" + uid + "\n"
@@ -906,7 +906,7 @@ func TestReconcileQuadletsBindsExistingPVC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected reconcile to write volume file: %v", err)
 	}
-	want := "[Volume]\nVolumeName=default-legacy\n" + quadlet.ManagedByLabel + "\n" +
+	want := "[Unit]\nStartLimitIntervalSec=0\n\n[Volume]\nVolumeName=default-legacy\n" + quadlet.ManagedByLabel + "\n" +
 		"Label=" + quadlet.ClaimNamespaceLabel + "=default\n" +
 		"Label=" + quadlet.ClaimNameLabel + "=legacy\n" +
 		"Label=" + quadlet.ClaimUIDLabel + "=" + string(got.UID) + "\n"
@@ -947,7 +947,7 @@ func TestReconcileKeepsStoredLegacyVolumeName(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy .volume file missing: %v", err)
 	}
-	want := "[Volume]\nVolumeName=default-data\n" + quadlet.ManagedByLabel + "\n" +
+	want := "[Unit]\nStartLimitIntervalSec=0\n\n[Volume]\nVolumeName=default-data\n" + quadlet.ManagedByLabel + "\n" +
 		"Label=" + quadlet.ClaimNamespaceLabel + "=default\n" +
 		"Label=" + quadlet.ClaimNameLabel + "=data\n" +
 		"Label=" + quadlet.ClaimUIDLabel + "=" + string(got.UID) + "\n"

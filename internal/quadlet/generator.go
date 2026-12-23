@@ -1468,6 +1468,17 @@ func Volume(pvc *corev1.PersistentVolumeClaim) ([]byte, error) {
 
 	var b strings.Builder
 
+	// Since podman 6 the generated volume service has RemainAfterExit=no, so
+	// it runs again for every start of a unit that requires it: once for the
+	// app container's start job and once more for each init container's
+	// ExecStartPost. A pod restarted a few times in a row (a restore, a
+	// rollout) then hits systemd's default start limit of 5 starts in 10s,
+	// the volume start fails with start-limit-hit and the app container's
+	// start job fails with result 'dependency'. Nothing retries that job.
+	// "podman volume create --ignore" is idempotent, so the limit protects
+	// nothing here.
+	b.WriteString("[Unit]\n")
+	b.WriteString("StartLimitIntervalSec=0\n\n")
 	b.WriteString("[Volume]\n")
 	b.WriteString(fmt.Sprintf("VolumeName=%s\n", effectivePVCVolumeName(pvc)))
 	b.WriteString(ManagedByLabel + "\n")
