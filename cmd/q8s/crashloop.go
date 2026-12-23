@@ -104,8 +104,9 @@ type unitRetrier struct {
 	now    func() time.Time
 	after  func(time.Duration) <-chan time.Time
 
-	mu     sync.Mutex
-	active map[string]struct{}
+	mu         sync.Mutex
+	active     map[string]struct{}
+	startRetry map[startRetryKey]startRetryRecord
 }
 
 func newUnitRetrier(ctx context.Context) *unitRetrier {

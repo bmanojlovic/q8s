@@ -41,3 +41,23 @@ func TestParseTimestampIgnoresInvalidValues(t *testing.T) {
 		}
 	}
 }
+
+func TestParseUnitStateJob(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"pending job", "ActiveState=inactive\nJob=123\n", true},
+		{"no job zero", "ActiveState=inactive\nJob=0\n", false},
+		{"no job empty", "ActiveState=inactive\nJob=\n", false},
+		{"no job missing line", "ActiveState=inactive\n", false},
+		{"pending job path", "ActiveState=activating\nJob=/org/freedesktop/systemd1/job/42\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseUnitState(tc.out).JobQueued; got != tc.want {
+				t.Fatalf("JobQueued = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

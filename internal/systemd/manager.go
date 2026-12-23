@@ -32,6 +32,9 @@ type UnitState struct {
 	// MainExit is when the main process last exited (ExecMainExitTimestamp);
 	// zero while it is still running or when it never ran.
 	MainExit time.Time
+	// JobQueued is true when systemd reports a pending job for the unit
+	// (Job= is neither empty nor 0).
+	JobQueued bool
 }
 
 // UnitState queries the unit's ActiveState, SubState, Result, restart count,
@@ -39,7 +42,7 @@ type UnitState struct {
 // (never loaded).
 func (m *Manager) UnitState(name string) (*UnitState, error) {
 	// systemctl show is the most reliable path across loaded/unloaded units.
-	args := []string{"show", name, "--timestamp=unix", "--property=LoadState,ActiveState,SubState,Result,NRestarts,ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp", "--no-pager"}
+	args := []string{"show", name, "--timestamp=unix", "--property=LoadState,ActiveState,SubState,Result,NRestarts,ExecMainStatus,ExecMainStartTimestamp,ExecMainExitTimestamp,Job", "--no-pager"}
 	out, err := m.RunSystemctl(args...)
 	if err != nil {
 		return nil, err
@@ -76,6 +79,9 @@ func parseUnitState(out string) *UnitState {
 			s.MainStart = parseTimestamp(kv[1])
 		case "ExecMainExitTimestamp":
 			s.MainExit = parseTimestamp(kv[1])
+		case "Job":
+			job := strings.TrimSpace(kv[1])
+			s.JobQueued = job != "" && job != "0"
 		}
 	}
 	return s

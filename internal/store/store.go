@@ -2149,7 +2149,7 @@ func observedContainerState(cs *corev1.ContainerStatus, obs ContainerSyncState, 
 		case corev1.PodSucceeded, corev1.PodFailed:
 			return terminatedFromObservation(cs, obs), true
 		default:
-			return waitingState(cs), startedValue(cs.Started)
+			return waitingStateForPhase(cs, phase), startedValue(cs.Started)
 		}
 	}
 	switch phase {
@@ -2168,8 +2168,19 @@ func observedContainerState(cs *corev1.ContainerStatus, obs ContainerSyncState, 
 			FinishedAt: metav1.NewTime(obs.ExitedAt),
 		}}, true
 	default:
-		return waitingState(cs), startedValue(cs.Started)
+		return waitingStateForPhase(cs, phase), startedValue(cs.Started)
 	}
+}
+
+// waitingStateForPhase keeps a RunContainerError waiting state while the pod
+// is still Pending and the container has not been observed running. A unit
+// that later starts overwrites it through the normal observation path.
+func waitingStateForPhase(cs *corev1.ContainerStatus, phase corev1.PodPhase) corev1.ContainerState {
+	if phase == corev1.PodPending && cs.State.Waiting != nil && cs.State.Waiting.Reason == "RunContainerError" {
+		waiting := *cs.State.Waiting
+		return corev1.ContainerState{Waiting: &waiting}
+	}
+	return waitingState(cs)
 }
 
 // waitingState is the state of a container that is not running: between the

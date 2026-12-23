@@ -1370,6 +1370,8 @@ func reconcileOnce(st *store.Store, mgr unitManager, jobRuns jobRunsFunc, retrie
 			if mgr != nil {
 				candidates := podShapeCrashLoopCandidates(pod, appInfos, initComplete, mgr)
 				applyCrashLoopBackoff(st, mgr, retrier, pod, candidates)
+				startCandidates := podShapeStartRetryCandidates(pod, appInfos, initComplete, mgr)
+				applyStartRetry(st, mgr, retrier, pod, startCandidates)
 			}
 			continue
 		}
@@ -1428,6 +1430,8 @@ func reconcileOnce(st *store.Store, mgr unitManager, jobRuns jobRunsFunc, retrie
 		if mgr != nil {
 			unit := names.Host(names.KindPodService, pod.Namespace, pod.Name)
 			applyCrashLoopBackoff(st, mgr, retrier, pod, crashLoopCandidatesForUnit(pod, unit, state))
+			startCandidates := startRetryCandidatesForUnit(pod, unit, state)
+			applyStartRetry(st, mgr, retrier, pod, startCandidates)
 		}
 	}
 	for _, dep := range st.AllDeployments() {
