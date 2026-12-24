@@ -3900,22 +3900,26 @@ func (s *Server) cleanupNamespaceResources(ns string) []corev1.PodSpec {
 	s.removeNamespaceEphemeralContainers(ns)
 	for _, pod := range s.config.Store.Pods(ns) {
 		specs = append(specs, pod.Spec)
+		s.cancelImagePull(imagePullPodKey(pod.Namespace, pod.Name))
 		s.stopPodUnit(pod)
 		s.removePodSockets(ns, pod.Name)
 		s.removePodQuadlet(pod)
 	}
 	for _, dep := range s.config.Store.Deployments(ns) {
 		specs = append(specs, dep.Spec.Template.Spec)
+		s.cancelImagePullsForDeployment(dep)
 		s.stopDeploymentUnits(dep)
 		s.removeDeploymentQuadlets(dep)
 	}
 	for _, job := range s.config.Store.Jobs(ns) {
 		specs = append(specs, job.Spec.Template.Spec)
+		s.cancelImagePull(imagePullJobKey(job.Namespace, job.Name))
 		s.stopJobUnit(job)
 		s.removeJobQuadlet(job)
 	}
 	for _, cj := range s.config.Store.CronJobs(ns) {
 		specs = append(specs, cj.Spec.JobTemplate.Spec.Template.Spec)
+		s.cancelImagePull(imagePullCronJobKey(cj.Namespace, cj.Name))
 		s.removeCronJobQuadlets(cj)
 	}
 	for _, cm := range s.config.Store.ConfigMaps(ns) {
@@ -5466,6 +5470,16 @@ func (s *Server) ReconcileQuadlets() {
 				fmt.Printf("reconcile deployment %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 				continue
 			}
+			// An image that is not there yet is pulled first, as on a write:
+			// a q8s restart during a pull must not fall back to the pull
+			// inside the unit and its start timeout. Nothing is written until
+			// the pull is done; the deploy then runs again from the store.
+			pullTarget := s.podImagePullTarget(dep.Namespace, instanceName)
+			if !s.gateImagePull(pullTarget.key, pullTarget, containerImageRefsForDeploy(files, quadletDir, !wasMissing), func() {
+				s.reinvokeDeploymentInstance(dep.Namespace, dep.Name, dep.UID, i, instanceName, pullTarget.uid, !wasMissing)
+			}) {
+				continue
+			}
 			writePod(dep.Namespace, instanceName, files, &resolved.Spec, wasMissing)
 			s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 			s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
@@ -5531,6 +5545,16 @@ func (s *Server) ReconcileQuadlets() {
 		if err != nil {
 			fmt.Printf("reconcile pod %s/%s: %v\n", pod.Namespace, pod.Name, err)
 			continue
+		}
+		// A pod whose units were never written (a q8s restart during its
+		// pull) pulls first, as on create.
+		if wasMissing {
+			pullTarget := s.podImagePullTarget(pod.Namespace, pod.Name)
+			if !s.gateImagePull(pullTarget.key, pullTarget, containerImageRefsForDeploy(files, quadletDir, false), func() {
+				s.reinvokePodDeploy(pod.Namespace, pod.Name, pullTarget.uid, false)
+			}) {
+				continue
+			}
 		}
 		writePod(pod.Namespace, pod.Name, files, &resolved.Spec, wasMissing)
 		s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
@@ -5901,6 +5925,13 @@ func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 		s.podMaterializeFailed(pod, "generating quadlet", err)
 		return false
 	}
+	target := s.podImagePullTarget(pod.Namespace, pod.Name)
+	refs := containerImageRefsForDeploy(files, s.config.QuadletDir, restart)
+	if !s.gateImagePull(target.key, target, refs, func() {
+		s.reinvokePodDeploy(pod.Namespace, pod.Name, target.uid, restart)
+	}) {
+		return true
+	}
 	socketChanged := s.deployPodSockets(resolved, pod.Name)
 	s.deployPodFiles(s.config.QuadletDir, pod.Namespace, pod.Name, files, podUnitNames(pod.Namespace, pod.Name, &pod.Spec), restart, restart && socketChanged)
 	s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
@@ -5908,6 +5939,28 @@ func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 	s.clearPodWaitingForDevice(pod.Namespace, pod.Name)
 	s.clearPodWaitingForHostPort(pod.Namespace, pod.Name)
 	return true
+}
+
+// reinvokePodDeploy runs the Pod deploy again from the stored object after a
+// pre-pull finishes. It takes the same locks as the Pod write handlers, and
+// does nothing if the pod was deleted or replaced in the meantime.
+func (s *Server) reinvokePodDeploy(ns, name string, uid types.UID, restart bool) {
+	unlockNS := s.lockObjectShared("Namespace", "", ns)
+	defer unlockNS()
+	unlock := s.lockObject("Pod", ns, name)
+	defer unlock()
+	pod, err := s.config.Store.GetPod(ns, name)
+	if err != nil {
+		return
+	}
+	if uid != "" && pod.UID != uid {
+		return
+	}
+	if restart {
+		s.redeployPodQuadlet(pod)
+		return
+	}
+	s.generatePodQuadlet(pod)
 }
 
 func (s *Server) stopPodUnit(pod *corev1.Pod) {
@@ -6391,11 +6444,34 @@ func (s *Server) generateJobQuadlet(job *batchv1.Job) bool {
 		fmt.Printf("job quadlet %s: %v\n", job.Name, err)
 		return false
 	}
+	target := s.jobImagePullTarget(job)
+	if !s.gateImagePull(target.key, target, parseContainerImages(files), func() {
+		s.reinvokeJobDeploy(job.Namespace, job.Name, target.uid)
+	}) {
+		return true
+	}
 	s.deployJobFiles(job, files, []string{names.Host(names.KindJobService, job.Namespace, job.Name)})
 	s.clearJobWaitingForClaim(job.Namespace, job.Name)
 	s.clearJobWaitingForConfigRef(job.Namespace, job.Name)
 	s.clearJobWaitingForDevice(job.Namespace, job.Name)
 	return true
+}
+
+// reinvokeJobDeploy runs the Job deploy again from the stored object after a
+// pre-pull finishes.
+func (s *Server) reinvokeJobDeploy(ns, name string, uid types.UID) {
+	unlockNS := s.lockObjectShared("Namespace", "", ns)
+	defer unlockNS()
+	unlock := s.lockObject("Job", ns, name)
+	defer unlock()
+	job, err := s.config.Store.GetJob(ns, name)
+	if err != nil {
+		return
+	}
+	if uid != "" && job.UID != uid {
+		return
+	}
+	s.generateJobQuadlet(job)
 }
 
 // deployJobFiles writes every file of a Job and removes stale Job pod units.
@@ -6504,6 +6580,12 @@ func (s *Server) deployCronJobQuadlets(cj *batchv1.CronJob, start bool) bool {
 		fmt.Printf("cronjob timer %s: %v\n", cj.Name, err)
 		return false
 	}
+	target := s.cronJobImagePullTarget(cj)
+	if !s.gateImagePull(target.key, target, parseContainerImages(containerFiles), func() {
+		s.reinvokeCronJobDeploy(cj.Namespace, cj.Name, target.uid, start)
+	}) {
+		return true
+	}
 	containerChanged, err := writeQuadletFilesTracked(quadletDir, containerFiles)
 	if err != nil {
 		fmt.Printf("write cronjob %s/%s: %v\n", cj.Namespace, cj.Name, err)
@@ -6528,17 +6610,44 @@ func (s *Server) deployCronJobQuadlets(cj *batchv1.CronJob, start bool) bool {
 				}
 			}
 		}
-	} else if cronJobSuspended(cj) {
-		s.deployUnit(timerDir, timerFile, timerContent, "")
-	} else {
-		s.deployUnit(timerDir, timerFile, timerContent, timerFile)
+		s.clearCronJobWaitingForClaim(cj.Namespace, cj.Name)
+		s.clearCronJobWaitingForDevice(cj.Namespace, cj.Name)
+		return true
 	}
-	if start {
+	timerChanged, err := writeQuadletFilesTracked(timerDir, map[string][]byte{timerFile: timerContent})
+	if err != nil {
+		fmt.Printf("%v\n", err)
 		s.setCronTimerEnabled(cj)
+		s.clearCronJobWaitingForClaim(cj.Namespace, cj.Name)
+		s.clearCronJobWaitingForDevice(cj.Namespace, cj.Name)
+		return true
 	}
+	timerUnits := []string(nil)
+	if !cronJobSuspended(cj) {
+		timerUnits = []string{timerFile}
+	}
+	s.reloadAndRun(timerUnits, false, false, false, timerChanged)
+	s.setCronTimerEnabled(cj)
 	s.clearCronJobWaitingForClaim(cj.Namespace, cj.Name)
 	s.clearCronJobWaitingForDevice(cj.Namespace, cj.Name)
 	return true
+}
+
+// reinvokeCronJobDeploy runs the CronJob deploy again from the stored object
+// after a pre-pull finishes, preserving whether the timer may be started.
+func (s *Server) reinvokeCronJobDeploy(ns, name string, uid types.UID, start bool) {
+	unlockNS := s.lockObjectShared("Namespace", "", ns)
+	defer unlockNS()
+	unlock := s.lockObject("CronJob", ns, name)
+	defer unlock()
+	cj, err := s.config.Store.GetCronJob(ns, name)
+	if err != nil {
+		return
+	}
+	if uid != "" && cj.UID != uid {
+		return
+	}
+	s.deployCronJobQuadlets(cj, start)
 }
 
 // cronJobSuspended reports spec.suspend.
@@ -7039,6 +7148,14 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		fmt.Printf("deployment instance quadlet %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 		return false
 	}
+	units := podInstanceUnits(dep.Namespace, instanceName, &pod.Spec)
+	target := s.podImagePullTarget(dep.Namespace, instanceName)
+	refs := containerImageRefsForDeploy(files, s.config.QuadletDir, restart)
+	if !s.gateImagePull(target.key, target, refs, func() {
+		s.reinvokeDeploymentInstance(dep.Namespace, dep.Name, dep.UID, i, instanceName, target.uid, restart)
+	}) {
+		return true
+	}
 	socketChanged := s.deployPodSockets(pod, instanceName)
 	oldFiles := readExistingQuadletFiles(s.config.QuadletDir, files)
 	changed, _, hostsOnly, err := writeQuadletFilesTrackedSplit(s.config.QuadletDir, files)
@@ -7054,7 +7171,6 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	// `kubectl get pods` even before the container starts (or if it fails),
 	// and that an existing one carries the current template (tic-d0fc).
 	// It was stored before rendering so its fixed address could be used.
-	units := podInstanceUnits(dep.Namespace, instanceName, &pod.Spec)
 	if !restart {
 		s.reloadAndRun(units, false, removed, false, changed)
 		s.clearPodWaitingForClaim(dep.Namespace, instanceName)
@@ -7100,11 +7216,6 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	// new pod. Stopping can take the container's stop timeout, so the
 	// stop/wait/start runs in the background, like a rollout in Kubernetes:
 	// the write that changed the template answers at once.
-	s.config.Store.ResetPodForRestart(dep.Namespace, instanceName)
-	s.clearPodWaitingForClaim(dep.Namespace, instanceName)
-	s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
-	s.clearPodWaitingForDevice(dep.Namespace, instanceName)
-	s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
 	ns, spec := dep.Namespace, pod.Spec.DeepCopy()
 	replace := func() {
 		// Reload before the stop, not after it: between the stop and a later
@@ -7122,6 +7233,11 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		s.stopInstanceUnits(ns, instanceName, spec)
 		s.reloadAndRun(units, false, true, false, changed)
 	}
+	s.config.Store.ResetPodForRestart(dep.Namespace, instanceName)
+	s.clearPodWaitingForClaim(dep.Namespace, instanceName)
+	s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
+	s.clearPodWaitingForDevice(dep.Namespace, instanceName)
+	s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
 	if !replaceInstanceAsync {
 		replace()
 		return true
@@ -7134,6 +7250,36 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		replace()
 	}()
 	return true
+}
+
+// reinvokeDeploymentInstance runs a Deployment instance deploy again from the
+// stored Deployment after a pre-pull finishes. It does nothing if the
+// Deployment, replica index or instance Pod changed during the pull.
+func (s *Server) reinvokeDeploymentInstance(ns, depName string, depUID types.UID, index int32, podName string, podUID types.UID, restart bool) {
+	unlockNS := s.lockObjectShared("Namespace", "", ns)
+	defer unlockNS()
+	unlockDep := s.lockObject("Deployment", ns, depName)
+	defer unlockDep()
+	unlockPod := s.lockObject("Pod", ns, podName)
+	defer unlockPod()
+	dep, err := s.config.Store.GetDeployment(ns, depName)
+	if err != nil {
+		return
+	}
+	if depUID != "" && dep.UID != depUID {
+		return
+	}
+	if index < 0 || index >= deploymentReplicas(dep) {
+		return
+	}
+	pod, err := s.config.Store.GetPod(ns, podName)
+	if err != nil {
+		return
+	}
+	if podUID != "" && pod.UID != podUID {
+		return
+	}
+	s.deployDeploymentInstance(dep, index, restart)
 }
 
 // replaceInstanceAsync runs a Deployment instance replacement in the
@@ -7302,6 +7448,7 @@ func (s *Server) scaleDeployment(dep *appsv1.Deployment, oldR, newR int32) {
 	for i := newR; i < oldR; i++ {
 		instanceName := quadlet.DeploymentInstanceName(dep.Name, i)
 		volumes := s.replicaEmptyDirVolumes(dep, i)
+		s.cancelImagePull(imagePullPodKey(dep.Namespace, instanceName))
 		s.stopPodByName(dep.Namespace, instanceName, &dep.Spec.Template.Spec)
 		s.removePodSockets(dep.Namespace, instanceName)
 		s.removeEnvFile(dep.Namespace, instanceName)
@@ -8298,6 +8445,7 @@ func (s *Server) deletePodByName(ns, name string) error {
 	if err != nil {
 		return err
 	}
+	s.cancelImagePull(imagePullPodKey(ns, name))
 	s.stopPodUnit(pod)
 	s.removePodSockets(ns, name)
 	s.removePodQuadlet(pod)
@@ -8518,6 +8666,7 @@ func (s *Server) deleteDeploymentByName(ns, name string) error {
 	if err != nil {
 		return err
 	}
+	s.cancelImagePullsForDeployment(dep)
 	// Compute the per-replica volume names before the pods leave the store:
 	// an instance at an index outside spec.replicas must not leave its
 	// volume behind either.
@@ -8540,6 +8689,7 @@ func (s *Server) deleteJobByName(ns, name string) error {
 	if err != nil {
 		return err
 	}
+	s.cancelImagePull(imagePullJobKey(ns, name))
 	s.stopJobUnit(job)
 	s.removeJobQuadlet(job)
 	if err := s.config.Store.DeleteJob(ns, name); err != nil {
@@ -8555,6 +8705,7 @@ func (s *Server) deleteCronJobByName(ns, name string) error {
 	if err != nil {
 		return err
 	}
+	s.cancelImagePull(imagePullCronJobKey(ns, name))
 	s.removeCronJobQuadlets(cj)
 	if err := s.config.Store.DeleteCronJob(ns, name); err != nil {
 		return deleteStoreError("cronjob", name, err)

@@ -130,9 +130,11 @@ func (s *Server) deleteKindWithPropagation(policy metav1.DeletionPropagation, ki
 }
 
 func (s *Server) deleteDeploymentByNameOrphan(namespace, name string) error {
-	if _, err := s.config.Store.GetDeployment(namespace, name); err != nil {
+	dep, err := s.config.Store.GetDeployment(namespace, name)
+	if err != nil {
 		return err
 	}
+	s.cancelImagePullsForDeployment(dep)
 	if err := s.config.Store.DeleteDeployment(namespace, name); err != nil {
 		return deleteStoreError("deployment", name, err)
 	}

@@ -172,6 +172,12 @@ type Server struct {
 	// unit name, so it uses the exact names recorded here.
 	orphanedPVCUnitsMu sync.Mutex
 	orphanedPVCUnits   map[string][]string
+	// imagePulls holds the in-flight pre-pull for each workload key; see
+	// imagepull.go. imageJustPulled holds the refs a finished pull task just
+	// downloaded, consumed by the next classify for the same key.
+	imagePullsMu    sync.Mutex
+	imagePulls      map[string]*imagePullTask
+	imageJustPulled map[string]map[string]bool
 }
 
 // maxRequestBodyBytes caps request bodies (same order of magnitude as real

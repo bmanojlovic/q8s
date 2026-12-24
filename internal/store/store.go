@@ -1949,10 +1949,11 @@ func (s *Store) UpdatePodPhaseState(ns, name string, phase corev1.PodPhase, obs 
 		if !ok {
 			return false, nil
 		}
-		if configWaitPod(pod) {
-			// No unit exists while the configuration reference is missing.
-			// Keep the waiting marker and its container statuses; only the
-			// standard conditions are refreshed around the marker.
+		if configWaitPod(pod) || imagePullWaitPod(pod) {
+			// No unit exists while the configuration reference is missing
+			// or the image is still being pulled. Keep the waiting marker
+			// and its container statuses; only the standard conditions are
+			// refreshed around the marker.
 			if syncPodConditions(pod) {
 				pod.ResourceVersion = s.incRV()
 				return true, nil
@@ -2256,7 +2257,7 @@ func (s *Store) UpdatePodContainerPhases(ns, name string, phase corev1.PodPhase,
 		if !ok {
 			return false, nil
 		}
-		if configWaitPod(pod) {
+		if configWaitPod(pod) || imagePullWaitPod(pod) {
 			// See UpdatePodPhaseState: the marked pod has no unit yet, so a
 			// status sync must not replace its waiting container states.
 			if syncPodConditions(pod) {
@@ -2579,7 +2580,7 @@ func (s *Store) UpdatePodRestartInfoStarted(ns, name string, restartCount int32,
 		if previousContainer(pod, ContainerSyncState{Seen: true, StartedAt: startedAt}) {
 			return false, nil
 		}
-		if configWaitPod(pod) {
+		if configWaitPod(pod) || imagePullWaitPod(pod) {
 			// A marked pod has no unit; keep its waiting status untouched.
 			return false, nil
 		}
@@ -2686,8 +2687,8 @@ func (s *Store) UpdatePodContainerWaiting(ns, name string, waiting map[string]co
 		if !ok {
 			return false, nil
 		}
-		if configWaitPod(pod) {
-			// A marked pod has no unit; keep its configuration waiting marker.
+		if configWaitPod(pod) || imagePullWaitPod(pod) {
+			// A marked pod has no unit; keep its waiting marker.
 			return false, nil
 		}
 		changed := false
@@ -2846,6 +2847,33 @@ func configWaitPod(pod *corev1.Pod) bool {
 	return false
 }
 
+// isImagePullCondition recognizes the server-owned image pull wait marker
+// that shares PodReadyToStartContainers with the configuration wait marker.
+func isImagePullCondition(c corev1.PodCondition) bool {
+	if c.Type != corev1.PodConditionType("PodReadyToStartContainers") || c.Status != corev1.ConditionFalse {
+		return false
+	}
+	if c.Message == "" {
+		return false
+	}
+	switch c.Reason {
+	case "ErrImagePull", "ImagePullBackOff", "ErrImageNeverPull":
+		return true
+	default:
+		return false
+	}
+}
+
+// imagePullWaitPod reports whether pod carries the image pull wait marker.
+func imagePullWaitPod(pod *corev1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if isImagePullCondition(c) {
+			return true
+		}
+	}
+	return false
+}
+
 // syncPodConditions derives the pod conditions from the container statuses:
 // PodScheduled is always true on the single node, Initialized follows the init
 // containers, and Ready and ContainersReady follow the app containers' ready
@@ -2879,15 +2907,25 @@ func syncPodConditions(pod *corev1.Pod) bool {
 	}
 	var configWaitCond corev1.PodCondition
 	hasConfigWait := false
+	var imagePullCond corev1.PodCondition
+	hasImagePull := false
 	for _, c := range pod.Status.Conditions {
 		if isConfigWaitCondition(c) {
 			configWaitCond = c
 			hasConfigWait = true
 			break
 		}
+		if isImagePullCondition(c) {
+			imagePullCond = c
+			hasImagePull = true
+			break
+		}
 	}
 	wantLen := len(order)
 	if hasConfigWait {
+		wantLen++
+	}
+	if hasImagePull {
 		wantLen++
 	}
 	changed := len(pod.Status.Conditions) != wantLen
@@ -2913,6 +2951,9 @@ func syncPodConditions(pod *corev1.Pod) bool {
 	}
 	if hasConfigWait {
 		conds = append(conds, configWaitCond)
+	}
+	if hasImagePull {
+		conds = append(conds, imagePullCond)
 	}
 	if changed {
 		pod.Status.Conditions = conds
