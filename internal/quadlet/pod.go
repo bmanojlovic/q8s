@@ -612,6 +612,9 @@ func renderContainer(r containerRender) ([]byte, error) {
 	if err := writeCapabilities(&b, c); err != nil {
 		return nil, fmt.Errorf("container %q: %w", c.Name, err)
 	}
+	if err := writeSELinuxOptions(&b, pod.Spec, c); err != nil {
+		return nil, fmt.Errorf("container %q: %w", c.Name, err)
+	}
 	if err := writeDeviceResources(&b, c.Resources, r.devices); err != nil {
 		return nil, err
 	}

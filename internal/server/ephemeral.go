@@ -49,6 +49,10 @@ type ephemeralRunOptions struct {
 	// a single-container pod rendered with UserNS=auto: a rootless q8s or a
 	// pod without a user namespace must not pass this flag.
 	UseUserNS bool
+	// SELinuxOptions is the effective SELinux context (pod-level merged with
+	// the ephemeral container's own options). It is passed as podman
+	// --security-opt label=... flags.
+	SELinuxOptions *corev1.SELinuxOptions
 }
 
 // ephemeralJoin is the podman namespace option that joins the target.
@@ -87,6 +91,20 @@ func ephemeralPodmanRunArgs(o ephemeralRunOptions) []string {
 				args = append(args, "--cap-add", "SYS_PTRACE")
 				break
 			}
+		}
+	}
+	if selinux := o.SELinuxOptions; selinux != nil {
+		if selinux.Type != "" {
+			args = append(args, "--security-opt", "label=type:"+selinux.Type)
+		}
+		if selinux.Level != "" {
+			args = append(args, "--security-opt", "label=level:"+selinux.Level)
+		}
+		if selinux.User != "" {
+			args = append(args, "--security-opt", "label=user:"+selinux.User)
+		}
+		if selinux.Role != "" {
+			args = append(args, "--security-opt", "label=role:"+selinux.Role)
 		}
 	}
 	if len(o.Container.Command) > 0 {
@@ -134,6 +152,20 @@ func ephemeralPodmanRunArgs(o ephemeralRunOptions) []string {
 // the CAP_ prefix.
 func isSysPtrace(capability corev1.Capability) bool {
 	return capability == "SYS_PTRACE" || capability == "CAP_SYS_PTRACE"
+}
+
+// ephemeralSELinuxOptions merges the pod-level SELinux options with the
+// ephemeral container's own options, with the same rule the quadlet renderer
+// uses for the pod's other containers.
+func ephemeralSELinuxOptions(spec corev1.PodSpec, c corev1.EphemeralContainer) *corev1.SELinuxOptions {
+	var podOpts, containerOpts *corev1.SELinuxOptions
+	if spec.SecurityContext != nil {
+		podOpts = spec.SecurityContext.SELinuxOptions
+	}
+	if c.SecurityContext != nil {
+		containerOpts = c.SecurityContext.SELinuxOptions
+	}
+	return quadlet.MergeSELinuxOptions(podOpts, containerOpts)
 }
 
 // ephemeralContainerName is the Podman name of one ephemeral container of a
@@ -320,6 +352,9 @@ func validateNewEphemeralContainer(spec *corev1.PodSpec, previous []corev1.Ephem
 		}
 		if c.SecurityContext.AllowPrivilegeEscalation != nil && *c.SecurityContext.AllowPrivilegeEscalation {
 			return fmt.Errorf("%s.securityContext.allowPrivilegeEscalation: Forbidden: allowPrivilegeEscalation is not supported by q8s for ephemeral containers", field)
+		}
+		if err := quadlet.ValidateSELinuxOptions(field+".securityContext.seLinuxOptions", c.SecurityContext.SELinuxOptions); err != nil {
+			return err
 		}
 	}
 	if err := quadlet.ValidateImage(c.Image); err != nil {
@@ -538,6 +573,7 @@ func (s *Server) startEphemeralContainer(pod *corev1.Pod, c corev1.EphemeralCont
 		TargetContainer: ephemeralTargetContainer(pod, c.TargetContainerName),
 		JoinPID:         c.TargetContainerName != "",
 		UseUserNS:       !quadlet.IsPodShape(&pod.Spec) && quadlet.PodUsesUserNS(pod.Spec),
+		SELinuxOptions:  ephemeralSELinuxOptions(pod.Spec, c),
 	}
 	if opts.PodShape {
 		opts.PodmanPodName = names.Host(names.KindPod, pod.Namespace, pod.Name)

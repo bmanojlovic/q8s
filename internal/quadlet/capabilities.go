@@ -123,15 +123,21 @@ func validateCapabilityValue(field string, index int, value corev1.Capability) e
 }
 
 // ValidateContainerCapabilities checks securityContext.capabilities.add and
-// .drop on one container. fieldPrefix, when set, is the path of the container
-// (for example "spec.containers[0]") and makes the error name the full field.
-// The API calls it from validatePodSpecShape, so a Pod, Deployment, Job or
-// CronJob with an unknown or malformed capability is rejected with 422
-// instead of being stored. The generator calls it again for objects loaded
-// from a store, which never pass through admission.
+// .drop and securityContext.seLinuxOptions on one container. fieldPrefix, when
+// set, is the path of the container (for example "spec.containers[0]") and
+// makes the error name the full field. The API calls it from
+// validatePodSpecShape, so a Pod, Deployment, Job or CronJob with an unknown or
+// malformed capability or SELinux option is rejected with 422 instead of being
+// stored. The generator calls it again for objects loaded from a store, which
+// never pass through admission.
 func ValidateContainerCapabilities(fieldPrefix string, c corev1.Container) error {
 	if err := validateAllowPrivilegeEscalation(fieldPrefix, c); err != nil {
 		return err
+	}
+	if c.SecurityContext != nil {
+		if err := ValidateSELinuxOptions(selinuxFieldPrefix(fieldPrefix), c.SecurityContext.SELinuxOptions); err != nil {
+			return err
+		}
 	}
 	if c.SecurityContext == nil || c.SecurityContext.Capabilities == nil {
 		return nil
@@ -185,6 +191,129 @@ func writeCapabilities(b *strings.Builder, c corev1.Container) error {
 	}
 	for _, capability := range caps.Add {
 		b.WriteString(fmt.Sprintf("AddCapability=%s\n", capability))
+	}
+	return nil
+}
+
+const selinuxMaxValueLength = 256
+
+// selinuxNameRE matches a SELinux user, role or type value. The allowed
+// characters cannot start a new quadlet line or add a directive.
+var selinuxNameRE = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
+
+// selinuxLevelRE matches a SELinux MLS/MCS level such as s0, s0:c1,c2 or
+// s0-s0:c0.c1023.
+var selinuxLevelRE = regexp.MustCompile(`^[A-Za-z0-9_.:,-]+$`)
+
+// selinuxFieldPrefix returns the field path of a container's seLinuxOptions.
+func selinuxFieldPrefix(fieldPrefix string) string {
+	field := "securityContext.seLinuxOptions"
+	if fieldPrefix != "" {
+		field = fieldPrefix + "." + field
+	}
+	return field
+}
+
+// ValidateSELinuxOptions checks one SELinuxOptions value. fieldPrefix is the
+// full field path of the seLinuxOptions object, for example
+// "spec.containers[0].securityContext.seLinuxOptions". Empty fields are unset
+// and accepted. The generator and the API share this rule so a stored object
+// cannot put an unsafe value into a quadlet line or a podman argv.
+func ValidateSELinuxOptions(fieldPrefix string, opts *corev1.SELinuxOptions) error {
+	if opts == nil {
+		return nil
+	}
+	fields := []struct {
+		name  string
+		value string
+		re    *regexp.Regexp
+	}{
+		{"user", opts.User, selinuxNameRE},
+		{"role", opts.Role, selinuxNameRE},
+		{"type", opts.Type, selinuxNameRE},
+		{"level", opts.Level, selinuxLevelRE},
+	}
+	for _, f := range fields {
+		if f.value == "" {
+			continue
+		}
+		field := f.name
+		if fieldPrefix != "" {
+			field = fieldPrefix + "." + field
+		}
+		if len(f.value) > selinuxMaxValueLength || !f.re.MatchString(f.value) {
+			return fmt.Errorf("%s: Invalid value: %q: must be at most %d characters and use only the allowed SELinux characters", field, f.value, selinuxMaxValueLength)
+		}
+	}
+	return nil
+}
+
+// MergeSELinuxOptions combines the pod-level and container-level options.
+// Each non-empty container field overrides the pod-level field of the same
+// name. It returns nil when no field is set.
+func MergeSELinuxOptions(podOpts, containerOpts *corev1.SELinuxOptions) *corev1.SELinuxOptions {
+	if podOpts == nil && containerOpts == nil {
+		return nil
+	}
+	var out corev1.SELinuxOptions
+	if podOpts != nil {
+		out = *podOpts
+	}
+	if containerOpts != nil {
+		if containerOpts.User != "" {
+			out.User = containerOpts.User
+		}
+		if containerOpts.Role != "" {
+			out.Role = containerOpts.Role
+		}
+		if containerOpts.Type != "" {
+			out.Type = containerOpts.Type
+		}
+		if containerOpts.Level != "" {
+			out.Level = containerOpts.Level
+		}
+	}
+	if out.User == "" && out.Role == "" && out.Type == "" && out.Level == "" {
+		return nil
+	}
+	return &out
+}
+
+// writeSELinuxOptions translates the effective securityContext.seLinuxOptions
+// into the quadlet SecurityLabelType= and SecurityLabelLevel= keys, and
+// PodmanArgs= security-opt flags for user and role. A container without
+// options writes nothing, keeping its rendered unit and template hash
+// unchanged.
+func writeSELinuxOptions(b *strings.Builder, spec corev1.PodSpec, c corev1.Container) error {
+	var podOpts *corev1.SELinuxOptions
+	if spec.SecurityContext != nil {
+		podOpts = spec.SecurityContext.SELinuxOptions
+		if err := ValidateSELinuxOptions("spec.securityContext.seLinuxOptions", podOpts); err != nil {
+			return err
+		}
+	}
+	var containerOpts *corev1.SELinuxOptions
+	if c.SecurityContext != nil {
+		containerOpts = c.SecurityContext.SELinuxOptions
+		if err := ValidateSELinuxOptions("securityContext.seLinuxOptions", containerOpts); err != nil {
+			return err
+		}
+	}
+	opts := MergeSELinuxOptions(podOpts, containerOpts)
+	if opts == nil {
+		return nil
+	}
+	if opts.Type != "" {
+		b.WriteString(fmt.Sprintf("SecurityLabelType=%s\n", opts.Type))
+	}
+	if opts.Level != "" {
+		b.WriteString(fmt.Sprintf("SecurityLabelLevel=%s\n", opts.Level))
+	}
+	if opts.User != "" {
+		b.WriteString(fmt.Sprintf("PodmanArgs=--security-opt label=user:%s\n", opts.User))
+	}
+	if opts.Role != "" {
+		b.WriteString(fmt.Sprintf("PodmanArgs=--security-opt label=role:%s\n", opts.Role))
 	}
 	return nil
 }

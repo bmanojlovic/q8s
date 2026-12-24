@@ -78,6 +78,31 @@ A container whose ports are bound by systemd (`q8s.io/socket-activation`)
 needs no capability for them, so an ingress proxy can run with
 `drop: [ALL]` and `allowPrivilegeEscalation: false`.
 
+### seLinuxOptions
+
+`spec.securityContext.seLinuxOptions` and container
+`securityContext.seLinuxOptions` set the SELinux context of the container
+process. A container-level `user`, `role`, `type` or `level` overrides the
+pod-level field of the same name and keeps the other pod-level fields. `type`
+renders as `SecurityLabelType=` and `level` as `SecurityLabelLevel=`; `user`
+and `role` render as `PodmanArgs=--security-opt label=user:<user>` and
+`PodmanArgs=--security-opt label=role:<role>`. These apply to app containers,
+init containers, native sidecars, single-container Pods, Podman pod members,
+Deployment pod templates and Job and CronJob pod templates. A container
+without `seLinuxOptions` renders no SELinux lines, so its unit and template
+hash stay unchanged.
+
+`user`, `role` and `type` may contain only letters, digits, `_` and `.`;
+`level` may also contain `:`, `,` and `-` (for example `s0`, `s0:c1,c2` or
+`s0-s0:c0.c1023`). Each value is limited to 256 characters, and whitespace,
+newlines, `=`, quotes, `%`, `$`, `\` and other characters are rejected with
+422. Pod Security Admission checks the same field: the `baseline` level allows
+only `container_t`, `container_init_t`, `container_kvm_t`,
+`container_engine_t` and the empty type, and forbids `user` and `role`, so a
+log reader with `type: container_logreader_t` needs a privileged namespace or
+an exempt caller. On a host without SELinux the label is ignored, as the
+container runtime does in Kubernetes.
+
 ## core/v1
 
 | Resource | kubectl verbs | Notes |

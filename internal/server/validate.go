@@ -992,13 +992,19 @@ func validateContainerNamesUnique(kind string, spec *corev1.PodSpec) error {
 }
 
 // validatePodCapabilities rejects a capability name q8s cannot render or
-// cannot verify as a known Linux capability. It reuses the generator's rule,
-// so a Pod, Deployment, Job or CronJob with an unknown, lower-case or
-// whitespace-containing capability fails with 422 at the API instead of being
-// stored and then failing to render.
+// cannot verify as a known Linux capability, and rejects malformed
+// securityContext.seLinuxOptions at pod and container level. It reuses the
+// generator's rules, so a Pod, Deployment, Job or CronJob with an unknown,
+// lower-case or whitespace-containing capability or SELinux option fails with
+// 422 at the API instead of being stored and then failing to render.
 func validatePodCapabilities(fieldPath string, spec *corev1.PodSpec) error {
 	if spec == nil {
 		return nil
+	}
+	if spec.SecurityContext != nil {
+		if err := quadlet.ValidateSELinuxOptions(fieldPath+".securityContext.seLinuxOptions", spec.SecurityContext.SELinuxOptions); err != nil {
+			return err
+		}
 	}
 	targets := []struct {
 		field string
