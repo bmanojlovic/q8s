@@ -1,6 +1,7 @@
 package quadlet
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"sort"
@@ -106,4 +107,74 @@ func writeHostAliases(b *strings.Builder, aliases []HostAlias) error {
 		fmt.Fprintf(b, "AddHost=%s:%s\n", e.name, e.ip)
 	}
 	return nil
+}
+
+// AddHostEntry is one parsed AddHost=<name>:<ip> line. Name is the hostname
+// before the first colon; IP keeps every colon of an IPv6 address.
+type AddHostEntry struct {
+	IP   string
+	Name string
+}
+
+// AddHostEntries returns the AddHost=<name>:<ip> entries of one rendered unit,
+// in file order. A line without a colon or with an empty name or address is
+// ignored. Splitting at the first colon keeps an IPv6 address intact.
+func AddHostEntries(content []byte) []AddHostEntry {
+	var entries []AddHostEntry
+	for _, line := range strings.Split(string(content), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		rest, ok := strings.CutPrefix(line, "AddHost=")
+		if !ok {
+			continue
+		}
+		name, ip, ok := strings.Cut(rest, ":")
+		if !ok || name == "" || ip == "" {
+			continue
+		}
+		entries = append(entries, AddHostEntry{IP: ip, Name: name})
+	}
+	return entries
+}
+
+// stripAddHostLines removes every line that starts with AddHost=, keeping all
+// other lines and their order. The template-hash label is intentionally kept
+// so a changed hash alone does not make a render hosts-only.
+func stripAddHostLines(content []byte) []byte {
+	lines := strings.Split(string(content), "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.HasPrefix(line, "AddHost=") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return []byte(strings.Join(kept, "\n"))
+}
+
+// HostAliasesOnly reports whether two renditions of the same unit differ only
+// in AddHost= lines. Identical content is not a hosts-only change. The
+// template-hash label is not stripped: a Deployment template change, including
+// a template hostAliases change, changes that hash and must keep restarting.
+func HostAliasesOnly(oldContent, newContent []byte) bool {
+	if bytes.Equal(oldContent, newContent) {
+		return false
+	}
+	return bytes.Equal(stripAddHostLines(oldContent), stripAddHostLines(newContent))
+}
+
+// hostAliasesFingerprint returns the canonical rendered form of the pod's own
+// spec.hostAliases, used by the template hash so a template hostAliases change
+// still changes the hash even though the hash ignores AddHost= lines added for
+// Services.
+func hostAliasesFingerprint(aliases []corev1.HostAlias) string {
+	if len(aliases) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, alias := range aliases {
+		for _, hostname := range alias.Hostnames {
+			fmt.Fprintf(&b, "AddHost=%s:%s\n", hostname, alias.IP)
+		}
+	}
+	return b.String()
 }

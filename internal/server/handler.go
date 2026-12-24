@@ -691,7 +691,8 @@ func (s *Server) deployFiles(dir string, files map[string][]byte, units []string
 // another reason. A Deployment pod-template change is not metadata-only: it
 // goes through deployDeploymentInstance, which replaces the whole instance.
 func (s *Server) deployPodFiles(dir, ns, podName string, files map[string][]byte, units []string, restart, force bool) {
-	changed, metadataOnly, err := writeQuadletFilesTrackedSplit(dir, files)
+	oldFiles := readExistingQuadletFiles(dir, files)
+	changed, metadataOnly, hostsOnly, err := writeQuadletFilesTrackedSplit(dir, files)
 	if err != nil {
 		fmt.Printf("%v\n", err)
 		return
@@ -701,15 +702,18 @@ func (s *Server) deployPodFiles(dir, ns, podName string, files map[string][]byte
 		return
 	}
 	restartChanged := changed
-	if restart && len(metadataOnly) > 0 {
+	if restart && (len(metadataOnly) > 0 || len(hostsOnly) > 0) {
 		restartChanged = make(map[string]bool, len(changed))
 		for name := range changed {
-			if !metadataOnly[name] {
+			if !metadataOnly[name] && !hostsOnly[name] {
 				restartChanged[name] = true
 			}
 		}
 	}
 	s.reloadAndRun(units, restart, removed, force, restartChanged)
+	if len(hostsOnly) > 0 {
+		s.updateHostsFiles(ns, podName, hostsOnly, oldFiles, files)
+	}
 }
 
 // reloadAndRun daemon-reloads and then starts (or restarts) units. skipReload
@@ -793,16 +797,18 @@ func (s *Server) reloadAndRun(units []string, restart, skipReload, force bool, c
 // rewrite it. Files without a template hash (network, timer, volume) are
 // always written, as before.
 func writeQuadletFilesTracked(dir string, files map[string][]byte) (map[string]bool, error) {
-	changed, _, err := writeQuadletFilesTrackedSplit(dir, files)
+	changed, _, _, err := writeQuadletFilesTrackedSplit(dir, files)
 	return changed, err
 }
 
 // writeQuadletFilesTrackedSplit is writeQuadletFilesTracked and also reports,
 // for every written file, whether the previous file on disk differed only in
-// the pod's own user labels and annotations (see quadlet.UserMetadataOnly).
-// Callers that restart units use that to rewrite such a file without
-// restarting the container that is already running with its old labels.
-func writeQuadletFilesTrackedSplit(dir string, files map[string][]byte) (map[string]bool, map[string]bool, error) {
+// the pod's own user labels and annotations (see quadlet.UserMetadataOnly), or
+// only in AddHost= lines (see quadlet.HostAliasesOnly). A file that matches
+// both descriptions is reported as neither and takes the normal restart path.
+// Callers that restart units use the sets to rewrite such files without
+// restarting the running container.
+func writeQuadletFilesTrackedSplit(dir string, files map[string][]byte) (map[string]bool, map[string]bool, map[string]bool, error) {
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
@@ -810,21 +816,41 @@ func writeQuadletFilesTrackedSplit(dir string, files map[string][]byte) (map[str
 	sort.Strings(names)
 	changed := make(map[string]bool, len(files))
 	metadataOnly := make(map[string]bool)
+	hostsOnly := make(map[string]bool)
 	for _, name := range names {
 		path := filepath.Join(dir, name)
 		existing, readErr := os.ReadFile(path)
 		if readErr == nil && sameTemplateHash(existing, files[name]) {
 			continue
 		}
-		if readErr == nil && quadlet.UserMetadataOnly(existing, files[name]) {
-			metadataOnly[name] = true
+		if readErr == nil {
+			metadata := quadlet.UserMetadataOnly(existing, files[name])
+			hosts := quadlet.HostAliasesOnly(existing, files[name])
+			if metadata && !hosts {
+				metadataOnly[name] = true
+			} else if hosts && !metadata {
+				hostsOnly[name] = true
+			}
 		}
 		if err := writeQuadletFile(dir, name, files[name]); err != nil {
-			return changed, metadataOnly, fmt.Errorf("write %s: %w", name, err)
+			return changed, metadataOnly, hostsOnly, fmt.Errorf("write %s: %w", name, err)
 		}
 		changed[name] = true
 	}
-	return changed, metadataOnly, nil
+	return changed, metadataOnly, hostsOnly, nil
+}
+
+// readExistingQuadletFiles snapshots the files this render will replace, so a
+// hosts-only rewrite can compare the old and new AddHost entries after the new
+// files are on disk.
+func readExistingQuadletFiles(dir string, files map[string][]byte) map[string][]byte {
+	existing := make(map[string][]byte, len(files))
+	for name := range files {
+		if data, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+			existing[name] = data
+		}
+	}
+	return existing
 }
 
 // templateHashFromContent returns the value of the template-hash label line,
@@ -5309,7 +5335,7 @@ func (s *Server) ReconcileQuadlets() {
 	missing := func(path string) bool { _, err := os.Stat(path); return err != nil }
 
 	write := func(dir, filename string, content []byte, unitName string) (changed, metadataOnly bool) {
-		changedFiles, metadataFiles, err := writeQuadletFilesTrackedSplit(dir, map[string][]byte{filename: content})
+		changedFiles, metadataFiles, _, err := writeQuadletFilesTrackedSplit(dir, map[string][]byte{filename: content})
 		if err != nil {
 			fmt.Printf("reconcile: write %s: %v\n", filename, err)
 			return false, false
@@ -7014,7 +7040,8 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		return false
 	}
 	socketChanged := s.deployPodSockets(pod, instanceName)
-	changed, err := writeQuadletFilesTracked(s.config.QuadletDir, files)
+	oldFiles := readExistingQuadletFiles(s.config.QuadletDir, files)
+	changed, _, hostsOnly, err := writeQuadletFilesTrackedSplit(s.config.QuadletDir, files)
 	if err != nil {
 		fmt.Printf("write deployment %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 		return false
@@ -7039,6 +7066,20 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	if len(changed) == 0 && !removed && !socketChanged {
 		// An unchanged re-apply restarts nothing.
 		s.clearPodWaitingForClaim(dep.Namespace, instanceName)
+		s.clearPodWaitingForDevice(dep.Namespace, instanceName)
+		s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
+		return true
+	}
+	if len(changed) > 0 && len(hostsOnly) == len(changed) && !removed && !socketChanged {
+		// Only Service AddHost= lines changed: keep the instance running and
+		// update its live hosts file in place after the reload.
+		if err := s.daemonReload(); err != nil {
+			fmt.Printf("daemon-reload: %v\n", err)
+		} else {
+			s.updateHostsFiles(dep.Namespace, instanceName, hostsOnly, oldFiles, files)
+		}
+		s.clearPodWaitingForClaim(dep.Namespace, instanceName)
+		s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
 		s.clearPodWaitingForDevice(dep.Namespace, instanceName)
 		s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
 		return true

@@ -275,8 +275,10 @@ when a pod becomes ready or changes address, on q8s start after the namespace
 networks exist, from the sync loop, and best effort from the `hook post` of
 every pod unit. Creating or deleting a Service with a ClusterIP also
 re-renders the hostNetwork `ClusterFirstWithHostNet` pods of its namespace, so
-their `AddHost=` entries follow the Service names; only a unit whose file
-content changed is restarted. Applies are debounced (200 ms) and serialized.
+their `AddHost=` entries follow the Service names; only a unit whose content
+changed outside its `AddHost=` lines is restarted, while an `AddHost=`-only
+change updates the running pod's `/etc/hosts` in place. Applies are debounced
+(200 ms) and serialized.
 Rootless hosts apply with `podman unshare --rootless-netns nft -f -` after turning off
 `net.bridge.bridge-nf-call-iptables` and `bridge-nf-call-ip6tables` in that
 network namespace; rootful hosts use `nft -f -` and leave the host sysctls
@@ -1194,11 +1196,14 @@ CIDR of `/16` or longer, and q8s logs once and omits the entries when the
 configured range is shorter. Pods with another `dnsPolicy` and pods that are
 not hostNetwork render without these entries. The same `dnsPolicy` on a
 Deployment, Job or CronJob pod template renders the same entries. A Service
-create or delete re-renders the affected pods and Deployment instances,
-restarting only units whose file content changed. A pod's own
-`spec.hostAliases` are rendered first, in spec order, and these Service
-entries follow, so a duplicate hostname keeps both lines and the user's line
-wins in `/etc/hosts`.
+create or delete re-renders the affected pods and Deployment instances. When
+only the `AddHost=` entries changed, q8s writes the new unit files and updates
+each running pod's `/etc/hosts` in place, without restarting the pod; a unit
+whose file changed in any other way is still restarted. This is a deviation
+from Kubernetes, which resolves these names through cluster DNS; q8s uses the
+pod's hosts file instead. A pod's own `spec.hostAliases` are rendered first, in
+spec order, and these Service entries follow, so a duplicate hostname keeps
+both lines and the user's line wins in `/etc/hosts`.
 
 Rootless those loopback addresses are where the Service proxy listens. q8s
 binds one listener per TCP Service port in the host network namespace and hands

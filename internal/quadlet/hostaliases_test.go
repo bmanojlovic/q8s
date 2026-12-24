@@ -244,3 +244,111 @@ func TestContainerRejectsInvalidUserHostAliases(t *testing.T) {
 		})
 	}
 }
+
+func TestHostAliasesOnly(t *testing.T) {
+	const base = "[Container]\nImage=example.com/app:1\nAddHost=web:192.0.2.10\nLabel=q8s.io/template-hash=aaaaaaaaaaaa\n"
+	for _, tc := range []struct {
+		name string
+		old  string
+		new  string
+		want bool
+	}{
+		{
+			name: "AddHost added",
+			old:  "[Container]\nImage=example.com/app:1\nLabel=q8s.io/template-hash=aaaaaaaaaaaa\n",
+			new:  base,
+			want: true,
+		},
+		{
+			name: "AddHost changed",
+			old:  base,
+			new:  strings.Replace(base, "AddHost=web:192.0.2.10", "AddHost=web:192.0.2.20", 1),
+			want: true,
+		},
+		{
+			name: "AddHost removed",
+			old:  base,
+			new:  "[Container]\nImage=example.com/app:1\nLabel=q8s.io/template-hash=aaaaaaaaaaaa\n",
+			want: true,
+		},
+		{
+			name: "another line changed",
+			old:  base,
+			new:  strings.Replace(base, "Image=example.com/app:1", "Image=example.com/app:2", 1),
+			want: false,
+		},
+		{
+			name: "template hash changed",
+			old:  "[Container]\nImage=example.com/app:1\nAddHost=web:192.0.2.10\nLabel=q8s.io/template-hash=aaaaaaaaaaaa\n",
+			new:  "[Container]\nImage=example.com/app:1\nAddHost=web:192.0.2.20\nLabel=q8s.io/template-hash=bbbbbbbbbbbb\n",
+			want: false,
+		},
+		{
+			name: "identical",
+			old:  base,
+			new:  base,
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := quadlet.HostAliasesOnly([]byte(tc.old), []byte(tc.new)); got != tc.want {
+				t.Fatalf("HostAliasesOnly = %v, want %v\nold:\n%s\nnew:\n%s", got, tc.want, tc.old, tc.new)
+			}
+		})
+	}
+}
+
+func TestAddHostEntriesIPv6(t *testing.T) {
+	content := []byte("Image=example.com/app:1\n" +
+		"AddHost=web:192.0.2.10\n" +
+		"AddHost=db.example.com:2001:db8::1\n" +
+		"AddHost=loopback:2001:db8::2\n")
+	got := quadlet.AddHostEntries(content)
+	want := []quadlet.AddHostEntry{
+		{IP: "192.0.2.10", Name: "web"},
+		{IP: "2001:db8::1", Name: "db.example.com"},
+		{IP: "2001:db8::2", Name: "loopback"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("AddHostEntries = %#v, want %#v", got, want)
+	}
+}
+
+func TestTemplateHashIgnoresServiceHostAliasesButNotUserAliases(t *testing.T) {
+	pod := simplePod("default", "hostnet", "example.com/app:1")
+	pod.Spec.HostNetwork = true
+	pod.Spec.DNSPolicy = corev1.DNSClusterFirstWithHostNet
+	hashOf := func(out string) string {
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, "Label=q8s.io/template-hash=") {
+				return line
+			}
+		}
+		return ""
+	}
+	render := func(aliasIP string) string {
+		out, err := quadlet.Container(pod.Name, pod, "", nil, nil, "", nil, quadlet.WorkloadMount{
+			HostAliases: []quadlet.HostAlias{{IP: aliasIP, Names: []string{"web"}}},
+		})
+		if err != nil {
+			t.Fatalf("Container: %v", err)
+		}
+		return string(out)
+	}
+	first := render("192.0.2.10")
+	second := render("192.0.2.20")
+	if first == second {
+		t.Fatal("service alias change did not change the rendered unit")
+	}
+	if hashOf(first) == "" || hashOf(first) != hashOf(second) {
+		t.Fatalf("service alias change changed the template hash: %q then %q", hashOf(first), hashOf(second))
+	}
+
+	pod.Spec.HostAliases = []corev1.HostAlias{{IP: "192.0.2.30", Hostnames: []string{"user.example.com"}}}
+	userFirst := render("192.0.2.10")
+	pod.Spec.HostAliases = []corev1.HostAlias{{IP: "192.0.2.31", Hostnames: []string{"user.example.com"}}}
+	userSecond := render("192.0.2.10")
+	if hashOf(userFirst) == hashOf(userSecond) {
+		t.Fatalf("template hostAliases change kept template hash %q", hashOf(userFirst))
+	}
+}

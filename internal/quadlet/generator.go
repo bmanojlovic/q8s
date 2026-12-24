@@ -43,16 +43,25 @@ const (
 	ClaimUIDLabel       = "q8s.io/claim-uid"
 )
 
-// withTemplateHash appends the template-hash label to the main section of a
-// rendered unit. The hash is computed over the content before the label is
-// added and without the pod's own user labels and annotations, so rendering
-// the same input twice always produces the same hash, and a metadata-only pod
-// label or annotation change leaves every non-user line (this label included)
-// untouched. A template change still changes the hash, because it changes a
-// rendered line that is not user metadata.
+// withTemplateHashForAliases appends the template-hash label to the main
+// section of a rendered unit. The hash is computed over the content before the
+// label is added and without the pod's own user labels and annotations, so
+// rendering the same input twice always produces the same hash, and a
+// metadata-only pod label or annotation change leaves every non-user line (this
+// label included) untouched. A template change still changes the hash, because
+// it changes a rendered line that is not user metadata.
+//
+// AddHost= lines are left out of the hash because q8s's own Service aliases
+// change when a Service is created or deleted; the pod's explicit
+// spec.hostAliases are folded back in so a template hostAliases change still
+// changes the hash.
 // Only .container and .pod content is passed here: a .timer has no Label key.
-func withTemplateHash(content []byte) []byte {
-	sum := sha256.Sum256(StripUserMetadata(content))
+func withTemplateHashForAliases(content []byte, userAliases []corev1.HostAlias) []byte {
+	hashContent := stripAddHostLines(StripUserMetadata(content))
+	if fingerprint := hostAliasesFingerprint(userAliases); fingerprint != "" {
+		hashContent = append(hashContent, []byte("\n\x00user-host-aliases\x00\n"+fingerprint)...)
+	}
+	sum := sha256.Sum256(hashContent)
 	label := fmt.Sprintf("Label=%s=%x\n", TemplateHashLabel, sum[:6])
 	s := string(content)
 	if strings.HasPrefix(s, "[Pod]\n") {
@@ -450,7 +459,7 @@ func ContainerWithDevices(name string, pod *corev1.Pod, configDir string, servic
 	if err != nil {
 		return nil, err
 	}
-	return withTemplateHash(content), nil
+	return withTemplateHashForAliases(content, pod.Spec.HostAliases), nil
 }
 
 // JobContainer generates a .container quadlet for a Job's pod template.
@@ -673,7 +682,7 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 
 	// No [Install] — the job is started on demand, not by a target.
 
-	return withTemplateHash([]byte(b.String())), nil
+	return withTemplateHashForAliases([]byte(b.String()), job.Spec.Template.Spec.HostAliases), nil
 }
 
 // JobUnits renders every quadlet file of a Job. A Job without init containers
@@ -1090,7 +1099,7 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 
 	// No [Install] — activated by the timer.
 
-	return withTemplateHash([]byte(b.String())), nil
+	return withTemplateHashForAliases([]byte(b.String()), cj.Spec.JobTemplate.Spec.Template.Spec.HostAliases), nil
 }
 
 // CronTimer generates the .timer quadlet for a CronJob.

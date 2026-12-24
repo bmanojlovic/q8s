@@ -289,7 +289,7 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 		return nil, err
 	}
 	files := map[string][]byte{
-		layout.podFile: withTemplateHash(podContent),
+		layout.podFile: withTemplateHashForAliases(podContent, pod.Spec.HostAliases),
 	}
 	// Init containers render first, in spec order. Each plain init unit
 	// Requires the one before it, and the app containers Require the last
@@ -329,7 +329,7 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 		if err != nil {
 			return nil, err
 		}
-		files[filename] = withTemplateHash(content)
+		files[filename] = withTemplateHashForAliases(content, pod.Spec.HostAliases)
 		if sidecar {
 			sidecars = append(sidecars, layout.initContainerService(c))
 		} else {
@@ -359,7 +359,7 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 		if err != nil {
 			return nil, err
 		}
-		files[filename] = withTemplateHash(content)
+		files[filename] = withTemplateHashForAliases(content, pod.Spec.HostAliases)
 	}
 	return files, nil
 }

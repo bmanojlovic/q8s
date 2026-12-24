@@ -1,11 +1,14 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -132,4 +135,269 @@ func (s *Server) rerenderHostNetworkPods(namespace string) {
 			s.redeployDeploymentInstanceQuadlet(dep, i)
 		}
 	}
+}
+
+// hostAliasPair is one (ip, hostname) pair from an AddHost= line.
+type hostAliasPair struct {
+	IP   string
+	Name string
+}
+
+// podInfraContainerID returns the infra container of a Podman pod. An empty
+// string means the pod does not exist (or has no infra container), which the
+// hosts update skips silently. Tests replace it.
+var podInfraContainerID = func(podName string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := podmanCommand(ctx, "pod", "inspect", podName, "--format", "{{.InfraContainerID}}")
+	if err != nil {
+		if podmanMissing(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("podman pod inspect %s: %w", podName, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// containerHostsPath returns the hosts file path of a running container. It
+// returns an empty string when the container does not exist or is not running,
+// so the caller skips silently and the next start picks up the unit's entries.
+// Tests replace it.
+var containerHostsPath = func(container string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := podmanCommand(ctx, "inspect", "--format", "{{.State.Running}}", container)
+	if err != nil {
+		if podmanMissing(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("podman inspect %s: %w", container, err)
+	}
+	if strings.TrimSpace(string(out)) != "true" {
+		return "", nil
+	}
+	out, err = podmanCommand(ctx, "inspect", "--format", "{{.HostsPath}}", container)
+	if err != nil {
+		if podmanMissing(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("podman inspect %s: %w", container, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// podmanMissing reports whether a podman inspect error means the object is not
+// there, which is a normal skip rather than a failure to log.
+func podmanMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such") || strings.Contains(msg, "does not exist")
+}
+
+// hostAliasDiff returns the (ip, name) pairs removed from and added to one
+// unit file between its old and new content, in file order and without
+// duplicates.
+func hostAliasDiff(oldContent, newContent []byte) (removed, added []hostAliasPair) {
+	oldEntries := quadlet.AddHostEntries(oldContent)
+	newEntries := quadlet.AddHostEntries(newContent)
+	oldSet := make(map[hostAliasPair]bool, len(oldEntries))
+	newSet := make(map[hostAliasPair]bool, len(newEntries))
+	for _, e := range oldEntries {
+		oldSet[hostAliasPair{IP: e.IP, Name: e.Name}] = true
+	}
+	for _, e := range newEntries {
+		newSet[hostAliasPair{IP: e.IP, Name: e.Name}] = true
+	}
+	seen := make(map[hostAliasPair]bool)
+	for _, e := range oldEntries {
+		p := hostAliasPair{IP: e.IP, Name: e.Name}
+		if !newSet[p] && !seen[p] {
+			seen[p] = true
+			removed = append(removed, p)
+		}
+	}
+	seen = make(map[hostAliasPair]bool)
+	for _, e := range newEntries {
+		p := hostAliasPair{IP: e.IP, Name: e.Name}
+		if !oldSet[p] && !seen[p] {
+			seen[p] = true
+			added = append(added, p)
+		}
+	}
+	return removed, added
+}
+
+// quadletLineValue returns the value of the first rendered key=value line.
+func quadletLineValue(content []byte, key string) string {
+	prefix := key + "="
+	for _, line := range strings.Split(string(content), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.HasPrefix(line, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		}
+	}
+	return ""
+}
+
+// updateHostsFiles updates the running containers' hosts files for the files
+// whose only change was AddHost= lines. It logs one line per pod and never
+// triggers a restart; an error is logged and stops the update for this pod.
+func (s *Server) updateHostsFiles(ns, podName string, hostsFiles map[string]bool, oldContents, files map[string][]byte) {
+	if len(hostsFiles) == 0 {
+		return
+	}
+	names := make([]string, 0, len(hostsFiles))
+	for name := range hostsFiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var removed, added []hostAliasPair
+	removedSeen := make(map[hostAliasPair]bool)
+	addedSeen := make(map[hostAliasPair]bool)
+	for _, name := range names {
+		oldContent, ok := oldContents[name]
+		if !ok {
+			continue
+		}
+		r, a := hostAliasDiff(oldContent, files[name])
+		for _, p := range r {
+			if !removedSeen[p] {
+				removedSeen[p] = true
+				removed = append(removed, p)
+			}
+		}
+		for _, p := range a {
+			if !addedSeen[p] {
+				addedSeen[p] = true
+				added = append(added, p)
+			}
+		}
+	}
+
+	var containers []string
+	containerSeen := make(map[string]bool)
+	for _, name := range names {
+		var container string
+		switch {
+		case strings.HasSuffix(name, ".pod"):
+			pod := quadletLineValue(files[name], "PodName")
+			if pod == "" {
+				continue
+			}
+			infra, err := podInfraContainerID(pod)
+			if err != nil {
+				fmt.Printf("hosts: update %s/%s: %v\n", ns, podName, err)
+				return
+			}
+			if infra == "" {
+				continue
+			}
+			container = infra
+		case strings.HasSuffix(name, ".container"):
+			container = quadletLineValue(files[name], "ContainerName")
+			if container == "" {
+				container = strings.TrimSuffix(name, ".container")
+			}
+		default:
+			continue
+		}
+		if container != "" && !containerSeen[container] {
+			containerSeen[container] = true
+			containers = append(containers, container)
+		}
+	}
+
+	var paths []string
+	pathSeen := make(map[string]bool)
+	for _, container := range containers {
+		path, err := containerHostsPath(container)
+		if err != nil {
+			fmt.Printf("hosts: update %s/%s: %v\n", ns, podName, err)
+			return
+		}
+		if path == "" || pathSeen[path] {
+			continue
+		}
+		pathSeen[path] = true
+		paths = append(paths, path)
+	}
+	if len(paths) == 0 {
+		return
+	}
+	for _, path := range paths {
+		if err := rewriteHostsFile(path, removed, added); err != nil {
+			fmt.Printf("hosts: update %s/%s: %v\n", ns, podName, err)
+			return
+		}
+	}
+	fmt.Printf("hosts: updated %s/%s (+%d -%d), no restart\n", ns, podName, len(added), len(removed))
+}
+
+// rewriteHostsFile removes exact <ip> <name> lines and appends missing added
+// pairs to path in place, truncating the same inode the container bind-mounts.
+func rewriteHostsFile(path string, removed, added []hostAliasPair) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	removedSet := make(map[hostAliasPair]bool, len(removed))
+	for _, p := range removed {
+		removedSet[p] = true
+	}
+	text := string(data)
+	trailingNewline := strings.HasSuffix(text, "\n")
+	var lines []string
+	if text != "" {
+		lines = strings.Split(text, "\n")
+		if trailingNewline {
+			lines = lines[:len(lines)-1]
+		}
+	}
+	kept := make([]string, 0, len(lines)+len(added))
+	for _, line := range lines {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && removedSet[hostAliasPair{IP: fields[0], Name: fields[1]}] {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	present := make(map[hostAliasPair]bool)
+	for _, line := range kept {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			continue
+		}
+		for _, name := range fields[1:] {
+			present[hostAliasPair{IP: fields[0], Name: name}] = true
+		}
+	}
+	appended := 0
+	for _, p := range added {
+		if present[p] {
+			continue
+		}
+		kept = append(kept, p.IP+"\t"+p.Name)
+		present[p] = true
+		appended++
+	}
+	out := strings.Join(kept, "\n")
+	if len(kept) > 0 && (trailingNewline || appended > 0) {
+		out += "\n"
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(out); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
