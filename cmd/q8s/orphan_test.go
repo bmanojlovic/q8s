@@ -341,3 +341,28 @@ func TestRunningContainerOfDeactivatingUnitRestoresNothing(t *testing.T) {
 		}
 	}
 }
+
+// TestInfraContainerRestoresNothing: a pod's infra container stays running
+// with an active unit while the app containers of a deleted Deployment wait
+// out the grace period; it must not bring the Deployment back.
+func TestInfraContainerRestoresNothing(t *testing.T) {
+	st := orphanTestStore(t)
+	started := make(chan orphanCall, 1)
+	c := deploymentPodContainer("ns_x-0-pod.service")
+	c.State = "running"
+	c.IsInfra = true
+	stubOrphanSeams(t, []podman.ContainerInfo{c}, recordingRemover(started))
+	mgr := newFakeUnitManager(map[string]*systemd.UnitState{
+		"ns_x-0-pod.service": {Load: "loaded", Active: "active"},
+	})
+
+	reconcilePodmanPods(st, mgr)
+
+	assertNoOrphanCall(t, started)
+	if _, err := st.GetDeployment("ns", "x"); err == nil {
+		t.Error("Deployment ns/x was restored from an infra container")
+	}
+	if _, err := st.GetPod("ns", "x-0"); err == nil {
+		t.Error("Pod ns/x-0 was imported from an infra container")
+	}
+}

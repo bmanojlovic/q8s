@@ -1132,7 +1132,10 @@ func reconcilePodmanPods(st *store.Store, mgr unitManager) map[string][]podman.C
 		if !wouldRestoreOrImport(st, c, ns, name) {
 			continue
 		}
-		if unitDeactivating(c, mgr) {
+		// An infra container only holds the pod's namespaces: its unit stops
+		// after the app containers', so on a delete it is still active
+		// while they wait out the grace period. The app containers decide.
+		if c.IsInfra || unitDeactivating(c, mgr) {
 			continue
 		}
 
