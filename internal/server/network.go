@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -246,15 +247,55 @@ func (s *Server) refreshPodQuadlets(pod *corev1.Pod, name string) {
 	}
 }
 
-// attachNamespaceNetwork is the namespace-create side: make the network
-// exist, then join every opted-in pod to it without a restart. Each pod's
-// quadlet is re-rendered first so a restart or bare-quadlet recovery also
-// knows about the new Network= line.
+// namespaceAttachPollInterval and namespaceAttachTimeout bound how long the
+// attach-all pods wait for a new namespace network's subnet. The network unit
+// starts asynchronously, so the namespace create response must not block on
+// it, but the quadlets must still get the pinned :ip= address once it exists.
+var (
+	namespaceAttachPollInterval = 250 * time.Millisecond
+	namespaceAttachTimeout      = 30 * time.Second
+)
+
+// attachNamespaceNetwork is the namespace-create side: make the network unit
+// start, then join every opted-in pod to it from one goroutine per namespace
+// without a restart. The goroutine waits for the network's subnet before
+// re-rendering each pod's quadlet, so the new Network= line carries the pinned
+// address from the start. A namespace deleted while waiting is left alone; a
+// subnet that never appears falls back to attaching without the address.
 func (s *Server) attachNamespaceNetwork(ns string) {
 	if err := s.ensureNetwork(ns); err != nil {
 		fmt.Printf("ensure network q8s-%s: %v\n", ns, err)
 	}
 	s.invalidatePodCIDR()
+	go s.attachNamespaceNetworkWhenReady(ns, namespaceAttachPollInterval, namespaceAttachTimeout)
+}
+
+func (s *Server) attachNamespaceNetworkWhenReady(ns string, poll, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := s.config.Store.GetNamespace(ns); err != nil {
+			return
+		}
+		if _, err := s.subnetForNamespace(ns); err == nil {
+			break
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			// Attach anyway, without the pinned address: the pods still join
+			// the network, and the next start pins the address without a
+			// restart (see quadlet.NetworkLinesOnly in ReconcileQuadlets).
+			fmt.Printf("attach namespace network q8s-%s: subnet did not appear within %s, attaching without a fixed address\n", ns, timeout)
+			break
+		}
+		wait := poll
+		if remaining < wait {
+			wait = remaining
+		}
+		time.Sleep(wait)
+	}
+	if _, err := s.config.Store.GetNamespace(ns); err != nil {
+		return
+	}
 	for _, pod := range s.config.Store.AllPods() {
 		if pod.Spec.HostNetwork || !attachAllNetworks(pod) {
 			continue

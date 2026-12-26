@@ -36,13 +36,14 @@ type netTestCall struct {
 // fakeNetTestOps records every network operation and serves canned subnets.
 // Tests replace Server.network.ops with it, so nothing shells out to podman.
 type fakeNetTestOps struct {
-	mu           sync.Mutex
-	subnets      map[string]string
-	pools        []string
-	ensures      []string
-	connects     []netTestCall
-	disconnects  []netTestCall
-	onDisconnect func(network, container string)
+	mu             sync.Mutex
+	subnets        map[string]string
+	subnetFailures map[string]int
+	pools          []string
+	ensures        []string
+	connects       []netTestCall
+	disconnects    []netTestCall
+	onDisconnect   func(network, container string)
 }
 
 func (f *fakeNetTestOps) EnsureNetwork(ns string) error {
@@ -55,6 +56,10 @@ func (f *fakeNetTestOps) EnsureNetwork(ns string) error {
 func (f *fakeNetTestOps) NetworkSubnet(name string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if n := f.subnetFailures[name]; n > 0 {
+		f.subnetFailures[name] = n - 1
+		return "", fmt.Errorf("network %s is not ready", name)
+	}
 	subnet, ok := f.subnets[name]
 	if !ok {
 		return "", fmt.Errorf("no such network %s", name)
@@ -362,6 +367,14 @@ func TestNamespaceCreateAttachesOptedInPod(t *testing.T) {
 	netTestCreatePod(t, ts, "a", "traefik", map[string]string{annAttachAllNetworks: "true"})
 	netTestCreateNamespace(t, ts, "c")
 
+	eventually(t, "attach-all pod connected to new namespace", func() bool {
+		for _, call := range fake.connectCalls() {
+			if call == (netTestCall{Network: "q8s-c", Container: "a_traefik", IP: "10.89.3.254"}) {
+				return true
+			}
+		}
+		return false
+	})
 	calls := fake.connectCalls()
 	want := netTestCall{Network: "q8s-c", Container: "a_traefik", IP: "10.89.3.254"}
 	found := false

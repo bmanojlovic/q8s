@@ -1200,7 +1200,9 @@ addresses podman's own IPAM hands out from the bottom. The network address,
 the subnet broadcast address, the gateway (the first host address) and the
 last usable address are never assigned: the last usable address belongs to an
 attach-all-networks pod such as Traefik on every namespace network. An
-attach-all-networks pod keeps that existing pinning.
+attach-all-networks pod keeps that existing pinning. When a namespace is
+created, q8s waits for its network to exist before pinning the new address in
+the pod's quadlet, and joining a new namespace network never restarts the pod.
 
 A full namespace subnet does not fall back to a podman-assigned address. The
 pod stays `Pending` with a `PodScheduled=False` condition, reason

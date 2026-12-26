@@ -5378,7 +5378,15 @@ func (s *Server) ReconcileQuadlets() {
 
 	missing := func(path string) bool { _, err := os.Stat(path); return err != nil }
 
-	write := func(dir, filename string, content []byte, unitName string) (changed, metadataOnly bool) {
+	write := func(dir, filename string, content []byte, unitName string, allowNetworkOnly bool) (changed, metadataOnly bool) {
+		existing, readErr := os.ReadFile(filepath.Join(dir, filename))
+		networkOnly := false
+		if readErr == nil && allowNetworkOnly && strings.HasSuffix(filename, ".container") {
+			networkOnly = quadlet.NetworkLinesOnly(existing, content)
+			if !networkOnly {
+				networkOnly = quadlet.NetworkLinesAndStopTimeoutOnly(existing, content) && !stopTimeoutValueChanged(existing, content)
+			}
+		}
 		changedFiles, metadataFiles, _, err := writeQuadletFilesTrackedSplit(dir, map[string][]byte{filename: content})
 		if err != nil {
 			fmt.Printf("reconcile: write %s: %v\n", filename, err)
@@ -5392,7 +5400,7 @@ func (s *Server) ReconcileQuadlets() {
 		if unitName != "" {
 			startUnits = append(startUnits, unitName)
 		}
-		return true, metadataFiles[filename]
+		return true, metadataFiles[filename] || networkOnly
 	}
 
 	// Existing pod units are re-rendered too, not only missing ones: a q8s
@@ -5412,7 +5420,7 @@ func (s *Server) ReconcileQuadlets() {
 		units []string
 	}
 	var startIfUnknown []unknownCheck
-	writePod := func(ns, name string, files map[string][]byte, spec *corev1.PodSpec, wasMissing bool) {
+	writePod := func(ns, name string, files map[string][]byte, spec *corev1.PodSpec, wasMissing bool, attachAll bool) {
 		changed := false
 		restart := false
 		for filename, content := range files {
@@ -5420,7 +5428,7 @@ func (s *Server) ReconcileQuadlets() {
 			if wasMissing && strings.HasSuffix(filename, ".container") {
 				unit = strings.TrimSuffix(filename, ".container") + ".service"
 			}
-			fileChanged, metadataOnly := write(quadletDir, filename, content, unit)
+			fileChanged, metadataOnly := write(quadletDir, filename, content, unit, attachAll)
 			if !fileChanged {
 				continue
 			}
@@ -5520,7 +5528,7 @@ func (s *Server) ReconcileQuadlets() {
 			}) {
 				continue
 			}
-			writePod(dep.Namespace, instanceName, files, &resolved.Spec, wasMissing)
+			writePod(dep.Namespace, instanceName, files, &resolved.Spec, wasMissing, attachAllNetworks(pod))
 			s.clearPodWaitingForClaim(dep.Namespace, instanceName)
 			s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
 			s.clearPodWaitingForDevice(dep.Namespace, instanceName)
@@ -5596,7 +5604,7 @@ func (s *Server) ReconcileQuadlets() {
 				continue
 			}
 		}
-		writePod(pod.Namespace, pod.Name, files, &resolved.Spec, wasMissing)
+		writePod(pod.Namespace, pod.Name, files, &resolved.Spec, wasMissing, attachAllNetworks(pod))
 		s.clearPodWaitingForClaim(pod.Namespace, pod.Name)
 		s.clearPodWaitingForConfigRef(pod.Namespace, pod.Name)
 		s.clearPodWaitingForDevice(pod.Namespace, pod.Name)
@@ -5652,7 +5660,7 @@ func (s *Server) ReconcileQuadlets() {
 		if existing, _ := os.ReadFile(f); string(existing) == string(content) {
 			continue
 		}
-		write(quadletDir, base+".volume", content, base+"-volume.service")
+		write(quadletDir, base+".volume", content, base+"-volume.service", false)
 	}
 
 	for _, job := range s.config.Store.AllJobs() {
@@ -5700,7 +5708,7 @@ func (s *Server) ReconcileQuadlets() {
 			if jobUnit != "" && filename == names.Host(names.KindJobFile, job.Namespace, job.Name) {
 				unit = jobUnit
 			}
-			write(quadletDir, filename, content, unit)
+			write(quadletDir, filename, content, unit, false)
 		}
 		if s.removeStaleJobUnits(quadletDir, job.Namespace, job.Name, filenameSet(files)) {
 			needReload = true
@@ -5743,7 +5751,7 @@ func (s *Server) ReconcileQuadlets() {
 				continue
 			}
 			for filename, content := range files {
-				write(quadletDir, filename, content, "")
+				write(quadletDir, filename, content, "", false)
 			}
 			if s.removeStaleCronJobUnits(quadletDir, cj.Namespace, cj.Name, filenameSet(files)) {
 				needReload = true
@@ -5755,7 +5763,7 @@ func (s *Server) ReconcileQuadlets() {
 				fmt.Printf("reconcile cronjob %s/%s timer: %v\n", cj.Namespace, cj.Name, err)
 				continue
 			}
-			write(timerDir, names.Host(names.KindCronJobTimer, cj.Namespace, cj.Name), content, "")
+			write(timerDir, names.Host(names.KindCronJobTimer, cj.Namespace, cj.Name), content, "", false)
 		}
 		if regen && !cronJobSuspended(cj) {
 			startUnits = append(startUnits, names.Host(names.KindCronJobTimer, cj.Namespace, cj.Name))
