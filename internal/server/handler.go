@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -77,6 +78,13 @@ var podmanCommand = func(ctx context.Context, args ...string) ([]byte, error) {
 		}
 	}
 	return out, err
+}
+
+// stopContainerHook stops one container with an explicit podman stop timeout.
+// Tests replace it so they never reach a real podman.
+var stopContainerHook = func(ctx context.Context, container string, timeout int64) error {
+	_, err := podmanCommand(ctx, "stop", "-t", strconv.FormatInt(timeout, 10), container)
+	return err
 }
 
 // podmanEnv drops the variables systemd gives the q8s service itself. With
@@ -803,11 +811,11 @@ func writeQuadletFilesTracked(dir string, files map[string][]byte) (map[string]b
 
 // writeQuadletFilesTrackedSplit is writeQuadletFilesTracked and also reports,
 // for every written file, whether the previous file on disk differed only in
-// the pod's own user labels and annotations (see quadlet.UserMetadataOnly), or
-// only in AddHost= lines (see quadlet.HostAliasesOnly). A file that matches
-// both descriptions is reported as neither and takes the normal restart path.
-// Callers that restart units use the sets to rewrite such files without
-// restarting the running container.
+// the pod's own user labels and annotations (see quadlet.UserMetadataOnly),
+// only in AddHost= lines (see quadlet.HostAliasesOnly), or only in stop
+// timeout lines (see quadlet.StopTimeoutOnly). Stop-timeout-only files are
+// reported with the metadata-only set. Callers that restart units use the
+// sets to rewrite such files without restarting the running container.
 func writeQuadletFilesTrackedSplit(dir string, files map[string][]byte) (map[string]bool, map[string]bool, map[string]bool, error) {
 	names := make([]string, 0, len(files))
 	for name := range files {
@@ -826,7 +834,10 @@ func writeQuadletFilesTrackedSplit(dir string, files map[string][]byte) (map[str
 		if readErr == nil {
 			metadata := quadlet.UserMetadataOnly(existing, files[name])
 			hosts := quadlet.HostAliasesOnly(existing, files[name])
-			if metadata && !hosts {
+			stop := quadlet.StopTimeoutOnly(existing, files[name]) && !stopTimeoutValueChanged(existing, files[name])
+			if stop && !metadata && !hosts {
+				metadataOnly[name] = true
+			} else if metadata && !hosts {
 				metadataOnly[name] = true
 			} else if hosts && !metadata {
 				hostsOnly[name] = true
@@ -877,6 +888,35 @@ func sameTemplateHash(existing, content []byte) bool {
 		return false
 	}
 	return bytes.Equal(existing, content)
+}
+
+// stopTimeoutValues returns the stop timeout values present in a unit. A
+// missing key means an older unit rendered before the lines existed.
+func stopTimeoutValues(content []byte) map[string]string {
+	values := make(map[string]string)
+	for _, line := range strings.Split(string(content), "\n") {
+		switch {
+		case strings.HasPrefix(line, "PodmanArgs=--stop-timeout="):
+			values["PodmanArgs=--stop-timeout="] = strings.TrimPrefix(line, "PodmanArgs=--stop-timeout=")
+		case strings.HasPrefix(line, "TimeoutStopSec="):
+			values["TimeoutStopSec="] = strings.TrimPrefix(line, "TimeoutStopSec=")
+		}
+	}
+	return values
+}
+
+// stopTimeoutValueChanged reports whether a stop timeout key that existed in
+// old changed in new. A key only present in new is the upgrade adding the
+// line, not a template change of the grace period.
+func stopTimeoutValueChanged(oldContent, newContent []byte) bool {
+	oldValues := stopTimeoutValues(oldContent)
+	newValues := stopTimeoutValues(newContent)
+	for key, oldValue := range oldValues {
+		if newValue, ok := newValues[key]; !ok || newValue != oldValue {
+			return true
+		}
+	}
+	return false
 }
 
 // filenameSet turns a rendered file map into the keep set for stale cleanup.
@@ -1381,7 +1421,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		s.redeployPodQuadlet(updated)
 		encode(w, updated, http.StatusOK)
 	case http.MethodDelete:
-		policy, ok := s.deletePropagation(w, r)
+		policy, grace, ok := s.deletePodOptions(w, r)
 		if !ok {
 			return
 		}
@@ -1398,7 +1438,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 					}
 					return names
 				},
-				func(n string) error { _, err := s.deletePodWithPropagation(policy, ns, n); return err })
+				func(n string) error { _, err := s.deletePodWithPropagation(policy, grace, ns, n); return err })
 			return
 		}
 		// Like Kubernetes, a pod DELETE answers with the deleted Pod (its uid
@@ -1414,7 +1454,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			encode(w, deletedPodResponse(pod), http.StatusOK)
 			return
 		}
-		pod, err := s.deletePodWithPropagation(policy, ns, name)
+		pod, err := s.deletePodWithPropagation(policy, grace, ns, name)
 		if err != nil {
 			s.respondStoreError(w, err, http.StatusNotFound, "NotFound")
 			return
@@ -7186,19 +7226,32 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
 		return true
 	}
-	if len(changed) > 0 && len(hostsOnly) == len(changed) && !removed && !socketChanged {
-		// Only Service AddHost= lines changed: keep the instance running and
-		// update its live hosts file in place after the reload.
-		if err := s.daemonReload(); err != nil {
-			fmt.Printf("daemon-reload: %v\n", err)
-		} else {
-			s.updateHostsFiles(dep.Namespace, instanceName, hostsOnly, oldFiles, files)
+	if len(changed) > 0 && !removed && !socketChanged {
+		noRestart := true
+		for name := range changed {
+			if hostsOnly[name] {
+				continue
+			}
+			if old, ok := oldFiles[name]; !ok || !quadlet.StopTimeoutOnly(old, files[name]) || stopTimeoutValueChanged(old, files[name]) {
+				noRestart = false
+				break
+			}
 		}
-		s.clearPodWaitingForClaim(dep.Namespace, instanceName)
-		s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
-		s.clearPodWaitingForDevice(dep.Namespace, instanceName)
-		s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
-		return true
+		if noRestart {
+			// Only AddHost= lines or stop timeout lines changed: keep the
+			// instance running, reload its units and update its live hosts
+			// file in place when needed.
+			if err := s.daemonReload(); err != nil {
+				fmt.Printf("daemon-reload: %v\n", err)
+			} else if len(hostsOnly) > 0 {
+				s.updateHostsFiles(dep.Namespace, instanceName, hostsOnly, oldFiles, files)
+			}
+			s.clearPodWaitingForClaim(dep.Namespace, instanceName)
+			s.clearPodWaitingForConfigRef(dep.Namespace, instanceName)
+			s.clearPodWaitingForDevice(dep.Namespace, instanceName)
+			s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
+			return true
+		}
 	}
 	// Every restart here comes from a pod template change (or from a socket
 	// unit the service has to pick up fds from), and a template change
@@ -8441,11 +8494,18 @@ func (s *Server) deleteObjectByName(kind, ns, name string, del func(ns, name str
 }
 
 func (s *Server) deletePodByName(ns, name string) error {
+	return s.deletePodByNameWithGrace(ns, name, nil)
+}
+
+func (s *Server) deletePodByNameWithGrace(ns, name string, grace *int64) error {
 	pod, err := s.config.Store.GetPod(ns, name)
 	if err != nil {
 		return err
 	}
 	s.cancelImagePull(imagePullPodKey(ns, name))
+	if grace != nil {
+		s.stopPodContainers(ns, name, &pod.Spec, *grace)
+	}
 	s.stopPodUnit(pod)
 	s.removePodSockets(ns, name)
 	s.removePodQuadlet(pod)
@@ -8461,11 +8521,61 @@ func (s *Server) deletePodByName(ns, name string) error {
 	return nil
 }
 
+// podAppContainerNames returns the Podman container names of the pod's app
+// containers, including native sidecars. Plain init containers and ephemeral
+// containers are not included.
+func podAppContainerNames(ns, name string, spec *corev1.PodSpec) []string {
+	if spec == nil || len(spec.Containers) == 0 {
+		return nil
+	}
+	// A container with a preStop hook is left to its unit's stop: the hook
+	// runs in the unit's ExecStop and must come before SIGTERM, which an
+	// earlier podman stop would send first. It stops with the pod's own grace
+	// period.
+	if !quadlet.IsPodShape(spec) {
+		if quadlet.HasPreStop(spec.Containers[0]) {
+			return nil
+		}
+		return []string{names.Host(names.KindPodContainer, ns, name, "")}
+	}
+	containers := make([]string, 0, len(spec.Containers)+len(spec.InitContainers))
+	for _, c := range spec.Containers {
+		if !quadlet.HasPreStop(c) {
+			containers = append(containers, names.Host(names.KindPodContainer, ns, name, c.Name))
+		}
+	}
+	for _, c := range spec.InitContainers {
+		if quadlet.IsNativeSidecar(c) && !quadlet.HasPreStop(c) {
+			containers = append(containers, names.Host(names.KindPodContainer, ns, name, c.Name))
+		}
+	}
+	return containers
+}
+
+// stopPodContainers stops every app container of the pod in parallel with an
+// explicit podman stop timeout. Each call is bounded by timeout + 15 seconds.
+func (s *Server) stopPodContainers(ns, name string, spec *corev1.PodSpec, timeout int64) {
+	containers := podAppContainerNames(ns, name, spec)
+	var wg sync.WaitGroup
+	for _, container := range containers {
+		wg.Add(1)
+		go func(container string) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout+15)*time.Second)
+			defer cancel()
+			if err := stopContainerHook(ctx, container, timeout); err != nil {
+				fmt.Printf("stop container %s: %v\n", container, err)
+			}
+		}(container)
+	}
+	wg.Wait()
+}
+
 // deletePodForAPI is the Pod DELETE handler's delete. It takes the Pod lock
 // and, for a Deployment replica, the Deployment lock first (see the lock order
 // in objlock.go), then runs deletePodByNameForAPI. Both locks are taken here
 // so an internal call can never re-lock an object the handler already holds.
-func (s *Server) deletePodForAPI(ns, name string) (*corev1.Pod, error) {
+func (s *Server) deletePodForAPI(ns, name string, grace *int64) (*corev1.Pod, error) {
 	unlockPod := s.lockObject("Pod", ns, name)
 	defer unlockPod()
 
@@ -8483,7 +8593,7 @@ func (s *Server) deletePodForAPI(ns, name string) (*corev1.Pod, error) {
 			defer unlockPod()
 		}
 	}
-	return s.deletePodByNameForAPI(ns, name)
+	return s.deletePodByNameForAPI(ns, name, grace)
 }
 
 // deletePodByNameForAPI is the Pod DELETE handler's delete. Unlike
@@ -8491,12 +8601,12 @@ func (s *Server) deletePodForAPI(ns, name string) (*corev1.Pod, error) {
 // request: q8s has no ReplicaSet controller that would bring it back. Internal
 // deletes (Deployment delete, scale-down, namespace delete, rollout) keep
 // using deletePodByName and never recreate anything.
-func (s *Server) deletePodByNameForAPI(ns, name string) (*corev1.Pod, error) {
+func (s *Server) deletePodByNameForAPI(ns, name string, grace *int64) (*corev1.Pod, error) {
 	pod, err := s.config.Store.GetPod(ns, name)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.deletePodByName(ns, name); err != nil {
+	if err := s.deletePodByNameWithGrace(ns, name, grace); err != nil {
 		return nil, err
 	}
 	s.recreateDeploymentReplica(pod)

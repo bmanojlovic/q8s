@@ -44,47 +44,62 @@ func decodeDeleteOptions(body []byte) (metav1.DeleteOptions, error) {
 	return options, err
 }
 
-// deletePropagationPolicy reads propagationPolicy from the query string or a
-// DeleteOptions body. Query parameters take precedence, as they do in the
-// Kubernetes API server. Foreground is accepted and treated as Background:
-// q8s has no finalizer-based foreground deletion, and the GC pass removes
-// dependents after the owner is gone.
-func deletePropagationPolicy(r *http.Request) (metav1.DeletionPropagation, error) {
-	policy := ""
-
+// resolveDeleteOptions reads DeleteOptions from the body and applies the
+// query parameters, which take precedence, as they do in the Kubernetes API
+// server.
+func resolveDeleteOptions(r *http.Request) (metav1.DeleteOptions, error) {
+	var options metav1.DeleteOptions
 	body, err := readDeleteOptionsBody(r)
 	if err != nil {
-		return "", err
+		return options, err
 	}
 	if len(body) > 0 {
-		options, err := decodeDeleteOptions(body)
+		options, err = decodeDeleteOptions(body)
 		if err != nil {
-			return "", fmt.Errorf("decode DeleteOptions: %v", err)
-		}
-		if options.PropagationPolicy != nil {
-			policy = string(*options.PropagationPolicy)
+			return options, fmt.Errorf("decode DeleteOptions: %v", err)
 		}
 		// The API server still honours the deprecated field for old clients.
 		//lint:ignore SA1019 kept for clients that still send orphanDependents
 		if options.OrphanDependents != nil && *options.OrphanDependents {
-			policy = string(metav1.DeletePropagationOrphan)
+			policy := metav1.DeletePropagationOrphan
+			options.PropagationPolicy = &policy
 		}
 	}
 
 	query := r.URL.Query()
 	if value, ok := query["propagationPolicy"]; ok && len(value) > 0 {
-		policy = value[len(value)-1]
+		policy := metav1.DeletionPropagation(value[len(value)-1])
+		options.PropagationPolicy = &policy
 	}
 	if value, ok := query["orphanDependents"]; ok && len(value) > 0 {
 		orphan, err := strconv.ParseBool(value[len(value)-1])
 		if err != nil {
-			return "", fmt.Errorf("invalid orphanDependents value %q", value[len(value)-1])
+			return options, fmt.Errorf("invalid orphanDependents value %q", value[len(value)-1])
 		}
 		if orphan {
-			policy = string(metav1.DeletePropagationOrphan)
+			policy := metav1.DeletePropagationOrphan
+			options.PropagationPolicy = &policy
 		}
 	}
+	if value, ok := query["gracePeriodSeconds"]; ok && len(value) > 0 {
+		raw := value[len(value)-1]
+		grace, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return options, fmt.Errorf("invalid gracePeriodSeconds value %q", raw)
+		}
+		options.GracePeriodSeconds = &grace
+	}
+	if options.GracePeriodSeconds != nil && *options.GracePeriodSeconds < 0 {
+		return options, fmt.Errorf("invalid gracePeriodSeconds value %d: must be non-negative", *options.GracePeriodSeconds)
+	}
+	return options, nil
+}
 
+func propagationPolicyFromOptions(options metav1.DeleteOptions) (metav1.DeletionPropagation, error) {
+	policy := ""
+	if options.PropagationPolicy != nil {
+		policy = string(*options.PropagationPolicy)
+	}
 	switch metav1.DeletionPropagation(policy) {
 	case "", metav1.DeletePropagationBackground:
 		return metav1.DeletePropagationBackground, nil
@@ -95,6 +110,34 @@ func deletePropagationPolicy(r *http.Request) (metav1.DeletionPropagation, error
 	default:
 		return "", fmt.Errorf("invalid propagationPolicy %q", policy)
 	}
+}
+
+// deletePropagationPolicy reads propagationPolicy from the query string or a
+// DeleteOptions body. Query parameters take precedence, as they do in the
+// Kubernetes API server. Foreground is accepted and treated as Background:
+// q8s has no finalizer-based foreground deletion, and the GC pass removes
+// dependents after the owner is gone.
+func deletePropagationPolicy(r *http.Request) (metav1.DeletionPropagation, error) {
+	options, err := resolveDeleteOptions(r)
+	if err != nil {
+		return "", err
+	}
+	return propagationPolicyFromOptions(options)
+}
+
+// deletePodOptions resolves both the propagation policy and the optional
+// explicit grace period of a Pod DELETE.
+func (s *Server) deletePodOptions(w http.ResponseWriter, r *http.Request) (metav1.DeletionPropagation, *int64, bool) {
+	options, err := resolveDeleteOptions(r)
+	if err == nil {
+		var policy metav1.DeletionPropagation
+		policy, err = propagationPolicyFromOptions(options)
+		if err == nil {
+			return policy, options.GracePeriodSeconds, true
+		}
+	}
+	s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+	return "", nil, false
 }
 
 func readDeleteOptionsBody(r *http.Request) ([]byte, error) {
@@ -141,11 +184,11 @@ func (s *Server) deleteDeploymentByNameOrphan(namespace, name string) error {
 	return nil
 }
 
-func (s *Server) deletePodWithPropagation(policy metav1.DeletionPropagation, namespace, name string) (*corev1.Pod, error) {
+func (s *Server) deletePodWithPropagation(policy metav1.DeletionPropagation, grace *int64, namespace, name string) (*corev1.Pod, error) {
 	if policy == metav1.DeletePropagationOrphan {
 		if err := s.orphanDependents("Pod", namespace, name); err != nil {
 			return nil, err
 		}
 	}
-	return s.deletePodForAPI(namespace, name)
+	return s.deletePodForAPI(namespace, name, grace)
 }

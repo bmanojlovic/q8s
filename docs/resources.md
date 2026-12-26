@@ -12,6 +12,37 @@ A Deployment pulls the new image before it writes the new unit files and before 
 
 Deviation: starts systemd makes on its own, such as boot, `Restart=always` after a crash, or a CronJob timer firing later, still pull inside the unit as before and are subject to its start timeout. Deploying a CronJob pre-pulls its image so the first timer run finds it locally; the deviation only matters if the image was removed in the meantime.
 
+## Termination grace period
+
+Every app container unit renders the pod's `terminationGracePeriodSeconds` as
+`PodmanArgs=--stop-timeout=<grace>` in `[Container]` and
+`TimeoutStopSec=<grace+15>` in `[Service]`. This covers single-container Pods,
+Pod and Deployment instances, Job and CronJob containers, and native sidecars.
+Plain init containers and ephemeral containers get no stop timeout lines. The
+Podman pod's `.pod` unit carries `[Service] TimeoutStopSec=<grace+15>`. The
+default grace of 30 renders `--stop-timeout=30` and `TimeoutStopSec=45`;
+a grace of 0 renders `--stop-timeout=0` and `TimeoutStopSec=15`. A grace value
+other than the default is part of the template hash, so changing it rolls a
+Deployment, while the default keeps the pre-upgrade hash and adding the new
+lines to an existing unit does not restart it.
+
+`kubectl delete pod --grace-period=<N>` stops each app container of the pod
+with `podman stop -t <N>` in parallel before the existing unit stop. Without
+the option the unit's own stop timeout is used. A query parameter wins over
+the DeleteOptions body.
+
+Deviations from Kubernetes:
+
+- `--grace-period` does not apply to a container with a preStop hook: the hook
+  runs in the unit's stop, before SIGTERM, so that container stops through
+  its unit with the pod's own grace period.
+- After upgrading q8s, a running container keeps podman's previous 10 second
+  stop timeout until its next restart. The new systemd `TimeoutStopSec` takes
+  effect immediately after the daemon reload.
+- A preStop hook runs before SIGTERM and does not consume the grace period, so
+  the total stop can reach the preStop duration plus the grace period, still
+  bounded by `TimeoutStopSec` at grace + 15 seconds.
+
 ## Init containers and native sidecars
 
 A Pod or Deployment pod template may set `spec.initContainers`. They run one at a time, in spec order, before any app container starts. A pod with any init container renders as a Podman pod even when it has a single app container: every init container gets its own `.container` unit, a plain init container is a systemd `Type=oneshot` service with `RemainAfterExit=yes`, and every later init container and every app container has `Requires=`/`After=` on the last plain init service before it. If a plain init container fails, the app containers do not start; `restartPolicy: Never` makes the pod Failed, while `Always` and `OnFailure` retry the init container, and once a retry succeeds the init unit starts the units after it (`ExecStartPost=`), because systemd does not queue the start jobs that failed with it again. The `.pod` gets `--exit-policy=continue` (through `PodmanArgs`, so podman older than 5.5 accepts it), since while an init container runs it is the only container in the pod and the default policy would stop the pod when it exits.

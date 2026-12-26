@@ -189,11 +189,21 @@ func writeLifecycleHookLines(b *strings.Builder, c corev1.Container, grace int64
 	}
 	if HasPreStop(c) {
 		b.WriteString(fmt.Sprintf("ExecStop=-%s hook prestop\n", hookBinary))
-		// systemd must not kill the preStop hook before it can finish. The
-		// extra 15 seconds cover podman's own stop/remove work.
-		b.WriteString(fmt.Sprintf("TimeoutStopSec=%d\n", grace+15))
 	}
 	if HasPostStart(c) {
 		b.WriteString(fmt.Sprintf("ExecStartPost=%s hook poststart\n", hookBinary))
 	}
+}
+
+// writeContainerStopTimeout adds the podman run stop timeout to a container
+// unit. PodmanArgs is used instead of the native StopTimeout= key because
+// older quadlet generators reject unknown keys and then emit no unit at all.
+func writeContainerStopTimeout(b *strings.Builder, grace int64) {
+	b.WriteString(fmt.Sprintf("PodmanArgs=--stop-timeout=%d\n", grace))
+}
+
+// writeServiceStopTimeout gives systemd enough time to let podman finish its
+// own stop timeout. The extra 15 seconds cover podman's stop and remove work.
+func writeServiceStopTimeout(b *strings.Builder, grace int64) {
+	b.WriteString(fmt.Sprintf("TimeoutStopSec=%d\n", grace+15))
 }

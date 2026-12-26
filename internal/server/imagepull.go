@@ -231,8 +231,8 @@ func parseContainerImageFile(content []byte) (string, string, bool) {
 // containerImageRefsForDeploy returns the refs a deploy path has to classify
 // before writing files. A fresh deploy parses every rendered .container file;
 // a restart only looks at container files whose content really differs from
-// disk, ignoring metadata-only and host-alias-only rewrites like
-// writeQuadletFilesTrackedSplit does. An unchanged restart needs no pull.
+// disk, ignoring metadata-only, host-alias-only and stop-timeout-only rewrites
+// like writeQuadletFilesTrackedSplit does. An unchanged restart needs no pull.
 func containerImageRefsForDeploy(files map[string][]byte, dir string, restart bool) []imageRef {
 	if !restart {
 		return parseContainerImages(files)
@@ -247,7 +247,7 @@ func containerImageRefsForDeploy(files map[string][]byte, dir string, restart bo
 			if sameTemplateHash(old, content) {
 				continue
 			}
-			if quadlet.UserMetadataOnly(old, content) || quadlet.HostAliasesOnly(old, content) {
+			if quadlet.UserMetadataOnly(old, content) || quadlet.HostAliasesOnly(old, content) || quadlet.StopTimeoutOnly(old, content) {
 				continue
 			}
 		}

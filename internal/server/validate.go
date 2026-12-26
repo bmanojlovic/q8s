@@ -887,6 +887,10 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec, values ...podSpecVa
 	}
 	defaultPodSpec(spec, !strings.HasPrefix(kind, "job") && !strings.HasPrefix(kind, "cronjob"))
 	defaultHostNetworkHostPorts(spec)
+	if spec != nil && spec.TerminationGracePeriodSeconds != nil && *spec.TerminationGracePeriodSeconds < 0 {
+		return fmt.Errorf("%s.terminationGracePeriodSeconds: Invalid value: %d: must be greater than or equal to 0",
+			validation.fieldPath, *spec.TerminationGracePeriodSeconds)
+	}
 	if err := validatePodHostAliases(validation.fieldPath, spec); err != nil {
 		return err
 	}

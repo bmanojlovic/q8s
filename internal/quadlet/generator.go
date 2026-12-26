@@ -54,12 +54,22 @@ const (
 // AddHost= lines are left out of the hash because q8s's own Service aliases
 // change when a Service is created or deleted; the pod's explicit
 // spec.hostAliases are folded back in so a template hostAliases change still
+// changes the hash. Stop timeout lines are left out too so an upgrade that
+// only adds them does not rewrite the hash of a default-grace unit; a grace
+// period other than the default is folded back in so a template change still
 // changes the hash.
 // Only .container and .pod content is passed here: a .timer has no Label key.
-func withTemplateHashForAliases(content []byte, userAliases []corev1.HostAlias) []byte {
-	hashContent := stripAddHostLines(StripUserMetadata(content))
+func withTemplateHashForAliases(content []byte, userAliases []corev1.HostAlias, grace ...int64) []byte {
+	hashContent := stripStopTimeoutLines(stripAddHostLines(StripUserMetadata(content)))
 	if fingerprint := hostAliasesFingerprint(userAliases); fingerprint != "" {
 		hashContent = append(hashContent, []byte("\n\x00user-host-aliases\x00\n"+fingerprint)...)
+	}
+	gracePeriod := DefaultTerminationGracePeriodSeconds
+	if len(grace) > 0 {
+		gracePeriod = grace[0]
+	}
+	if gracePeriod != DefaultTerminationGracePeriodSeconds {
+		hashContent = append(hashContent, []byte(fmt.Sprintf("\n\x00termination-grace-period\x00\n%d", gracePeriod))...)
 	}
 	sum := sha256.Sum256(hashContent)
 	label := fmt.Sprintf("Label=%s=%x\n", TemplateHashLabel, sum[:6])
@@ -459,7 +469,7 @@ func ContainerWithDevices(name string, pod *corev1.Pod, configDir string, servic
 	if err != nil {
 		return nil, err
 	}
-	return withTemplateHashForAliases(content, pod.Spec.HostAliases), nil
+	return withTemplateHashForAliases(content, pod.Spec.HostAliases, TerminationGracePeriodSeconds(&pod.Spec)), nil
 }
 
 // JobContainer generates a .container quadlet for a Job's pod template.
@@ -511,6 +521,7 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 
 	writeResourceLimits(&b, spec.Containers[0].Resources.Limits)
 	writePodRunFlags(&b, spec, spec.Containers[0])
+	writeContainerStopTimeout(&b, TerminationGracePeriodSeconds(&spec))
 	if err := writeCapabilities(&b, spec.Containers[0]); err != nil {
 		return nil, fmt.Errorf("container %q: %w", spec.Containers[0].Name, err)
 	}
@@ -679,10 +690,11 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 	b.WriteString("RemainAfterExit=yes\n")
 	writeHookLines(&b)
 	writeLifecycleHookLines(&b, spec.Containers[0], TerminationGracePeriodSeconds(&spec))
+	writeServiceStopTimeout(&b, TerminationGracePeriodSeconds(&spec))
 
 	// No [Install] — the job is started on demand, not by a target.
 
-	return withTemplateHashForAliases([]byte(b.String()), job.Spec.Template.Spec.HostAliases), nil
+	return withTemplateHashForAliases([]byte(b.String()), job.Spec.Template.Spec.HostAliases, TerminationGracePeriodSeconds(&job.Spec.Template.Spec)), nil
 }
 
 // JobUnits renders every quadlet file of a Job. A Job without init containers
@@ -934,6 +946,7 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 
 	writeResourceLimits(&b, spec.Containers[0].Resources.Limits)
 	writePodRunFlags(&b, spec, spec.Containers[0])
+	writeContainerStopTimeout(&b, TerminationGracePeriodSeconds(&spec))
 	if err := writeCapabilities(&b, spec.Containers[0]); err != nil {
 		return nil, fmt.Errorf("container %q: %w", spec.Containers[0].Name, err)
 	}
@@ -1096,10 +1109,11 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 	b.WriteString("Restart=no\n")
 	writeHookLines(&b)
 	writeLifecycleHookLines(&b, spec.Containers[0], TerminationGracePeriodSeconds(&spec))
+	writeServiceStopTimeout(&b, TerminationGracePeriodSeconds(&spec))
 
 	// No [Install] — activated by the timer.
 
-	return withTemplateHashForAliases([]byte(b.String()), cj.Spec.JobTemplate.Spec.Template.Spec.HostAliases), nil
+	return withTemplateHashForAliases([]byte(b.String()), cj.Spec.JobTemplate.Spec.Template.Spec.HostAliases, TerminationGracePeriodSeconds(&cj.Spec.JobTemplate.Spec.Template.Spec)), nil
 }
 
 // CronTimer generates the .timer quadlet for a CronJob.

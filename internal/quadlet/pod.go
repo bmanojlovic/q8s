@@ -289,7 +289,7 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 		return nil, err
 	}
 	files := map[string][]byte{
-		layout.podFile: withTemplateHashForAliases(podContent, pod.Spec.HostAliases),
+		layout.podFile: withTemplateHashForAliases(podContent, pod.Spec.HostAliases, TerminationGracePeriodSeconds(&pod.Spec)),
 	}
 	// Init containers render first, in spec order. Each plain init unit
 	// Requires the one before it, and the app containers Require the last
@@ -329,7 +329,7 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 		if err != nil {
 			return nil, err
 		}
-		files[filename] = withTemplateHashForAliases(content, pod.Spec.HostAliases)
+		files[filename] = withTemplateHashForAliases(content, pod.Spec.HostAliases, TerminationGracePeriodSeconds(&pod.Spec))
 		if sidecar {
 			sidecars = append(sidecars, layout.initContainerService(c))
 		} else {
@@ -359,7 +359,7 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 		if err != nil {
 			return nil, err
 		}
-		files[filename] = withTemplateHashForAliases(content, pod.Spec.HostAliases)
+		files[filename] = withTemplateHashForAliases(content, pod.Spec.HostAliases, TerminationGracePeriodSeconds(&pod.Spec))
 	}
 	return files, nil
 }
@@ -473,6 +473,12 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 	}
 	labels.WriteString(fmt.Sprintf("Label=q8s.io/containers=%s\n", strings.Join(names, ",")))
 	writePodLabelArgs(&b, labels.String())
+
+	// The pod service stops the pod as a whole, so its stop budget follows
+	// the pod's grace period. Quadlet appends its generated ExecStop line
+	// after this section; q8s leaves that line untouched.
+	b.WriteString("\n[Service]\n")
+	writeServiceStopTimeout(&b, TerminationGracePeriodSeconds(&pod.Spec))
 
 	return []byte(b.String()), nil
 }
@@ -609,6 +615,9 @@ func renderContainer(r containerRender) ([]byte, error) {
 
 	writeResourceLimits(&b, c.Resources.Limits)
 	writePodRunFlags(&b, pod.Spec, c)
+	if !r.oneshot {
+		writeContainerStopTimeout(&b, TerminationGracePeriodSeconds(&pod.Spec))
+	}
 	if err := writeCapabilities(&b, c); err != nil {
 		return nil, fmt.Errorf("container %q: %w", c.Name, err)
 	}
@@ -822,6 +831,9 @@ func renderContainer(r containerRender) ([]byte, error) {
 
 	writeHookLines(&b)
 	writeLifecycleHookLines(&b, c, TerminationGracePeriodSeconds(&pod.Spec))
+	if !r.oneshot {
+		writeServiceStopTimeout(&b, TerminationGracePeriodSeconds(&pod.Spec))
+	}
 
 	if !r.noInstall {
 		b.WriteString("\n[Install]\n")

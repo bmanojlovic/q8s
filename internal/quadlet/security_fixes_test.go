@@ -82,6 +82,7 @@ func TestDeploymentReplicaWithoutEmptyDirRendersUnchanged(t *testing.T) {
 Image=nginx:1.0
 Pull=missing
 ContainerName=default_web-0
+PodmanArgs=--stop-timeout=30
 HostName=web-0
 Network=q8s-default.network
 NetworkAlias=web-0.default
@@ -101,6 +102,7 @@ StartLimitIntervalSec=60
 [Service]
 Restart=always
 RestartSec=5
+TimeoutStopSec=45
 
 [Install]
 WantedBy=default.target

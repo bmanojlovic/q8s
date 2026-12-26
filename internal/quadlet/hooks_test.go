@@ -227,7 +227,7 @@ func TestPostStartHookLine(t *testing.T) {
 	out := string(mustContainer(t, pod, ""))
 	assertContains(t, out, hookLines()+"ExecStartPost="+testHookBinary+" hook poststart\n")
 	assertNotContains(t, out, "ExecStop=")
-	assertNotContains(t, out, "TimeoutStopSec=")
+	assertContains(t, out, "TimeoutStopSec=45\n")
 }
 
 func TestPreStopDefaultStopBudget(t *testing.T) {
