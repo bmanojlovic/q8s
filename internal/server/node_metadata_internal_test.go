@@ -255,6 +255,9 @@ func TestNodePutFullObjectBuiltinLabelRemovalRejected(t *testing.T) {
 	srv, _ := newReviewServer(t)
 	current := getSyntheticNode(t, srv)
 	delete(current.Labels, "kubernetes.io/os")
+	// The node's resourceVersion follows its live content, so it can move
+	// between the GET and the PUT; this test is about labels, not the lock.
+	current.ResourceVersion = ""
 	body, err := json.Marshal(current)
 	if err != nil {
 		t.Fatal(err)
