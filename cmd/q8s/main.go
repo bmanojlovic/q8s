@@ -1113,9 +1113,26 @@ func reconcilePodmanPods(st *store.Store, mgr unitManager) map[string][]podman.C
 			continue
 		}
 		appByPod[ns+"/"+name] = true
+		// A stopping or stopped container is on its way out: a quadlet unit's
+		// stop ends with removing its container, a delete stops the units
+		// before it removes the object, and that stop can take the whole
+		// termination grace period. Such a container must never bring back
+		// the Deployment or Pod that was just deleted.
+		if c.State == "stopping" || c.State == "stopped" {
+			continue
+		}
 		// Only import into namespaces that exist — prevents re-importing
 		// containers whose pods were explicitly deleted.
 		if _, err := st.GetNamespace(ns); err != nil {
+			continue
+		}
+		// podman still reports a container as running while its unit waits
+		// out the termination grace period, so the unit is asked too, but
+		// only when something would be restored or imported.
+		if !wouldRestoreOrImport(st, c, ns, name) {
+			continue
+		}
+		if unitDeactivating(c, mgr) {
 			continue
 		}
 

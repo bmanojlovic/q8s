@@ -286,3 +286,58 @@ func TestOrphanInfraUsesPodID(t *testing.T) {
 		t.Errorf("isOrphanContainer = %v %v %q, want pod by ID", orphan, isPod, target)
 	}
 }
+
+// TestStoppingContainerRestoresNothing: a delete stops the units before it
+// removes the Deployment, and the stop can take the whole termination grace
+// period. A container still stopping in that window must not bring back the
+// Deployment or Pod that was just deleted.
+func TestStoppingContainerRestoresNothing(t *testing.T) {
+	for _, state := range []string{"stopping", "stopped"} {
+		st := orphanTestStore(t)
+		started := make(chan orphanCall, 1)
+		c := deploymentPodContainer("ns_x-0-pod.service")
+		c.State = state
+		stubOrphanSeams(t, []podman.ContainerInfo{c}, recordingRemover(started))
+		mgr := newFakeUnitManager(map[string]*systemd.UnitState{
+			"ns_x-0-pod.service": {Load: "loaded", Active: "deactivating", Sub: "stop"},
+		})
+
+		reconcilePodmanPods(st, mgr)
+
+		assertNoOrphanCall(t, started)
+		if _, err := st.GetDeployment("ns", "x"); err == nil {
+			t.Errorf("Deployment ns/x was restored from a %s container", state)
+		}
+		if _, err := st.GetPod("ns", "x-0"); err == nil {
+			t.Errorf("Pod ns/x-0 was imported from a %s container", state)
+		}
+	}
+}
+
+// TestRunningContainerOfDeactivatingUnitRestoresNothing: podman lists a
+// container as running while its unit waits out the termination grace
+// period, so the unit state decides. An active unit still restores.
+func TestRunningContainerOfDeactivatingUnitRestoresNothing(t *testing.T) {
+	for _, tc := range []struct {
+		active  string
+		restore bool
+	}{{"deactivating", false}, {"active", true}} {
+		st := orphanTestStore(t)
+		started := make(chan orphanCall, 1)
+		c := deploymentPodContainer("ns_x-0.service")
+		c.State = "running"
+		stubOrphanSeams(t, []podman.ContainerInfo{c}, recordingRemover(started))
+		mgr := newFakeUnitManager(map[string]*systemd.UnitState{
+			"ns_x-0.service": {Load: "loaded", Active: tc.active},
+		})
+
+		reconcilePodmanPods(st, mgr)
+
+		assertNoOrphanCall(t, started)
+		_, depErr := st.GetDeployment("ns", "x")
+		_, podErr := st.GetPod("ns", "x-0")
+		if (depErr == nil) != tc.restore || (podErr == nil) != tc.restore {
+			t.Errorf("unit %s: deployment restored=%v pod imported=%v, want %v", tc.active, depErr == nil, podErr == nil, tc.restore)
+		}
+	}
+}

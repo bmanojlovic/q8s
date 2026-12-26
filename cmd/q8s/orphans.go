@@ -10,6 +10,7 @@ import (
 
 	"q8s/internal/names"
 	"q8s/internal/podman"
+	"q8s/internal/store"
 )
 
 // podmanSystemdUnitLabel is the label Podman puts on a container it started
@@ -108,4 +109,30 @@ func removeOrphanAsync(isPod bool, target string) {
 		}
 		fmt.Printf("removed orphaned %s %s\n", kind, target)
 	}()
+}
+
+// wouldRestoreOrImport reports whether the reconcile would create anything
+// for c: its owning Deployment or its pod is missing from the store.
+func wouldRestoreOrImport(st *store.Store, c podman.ContainerInfo, ns, name string) bool {
+	if depName := c.PodDeployment(); depName != "" {
+		if _, err := st.GetDeployment(ns, depName); err != nil {
+			return true
+		}
+	}
+	_, err := st.GetPod(ns, name)
+	return err != nil
+}
+
+// unitDeactivating reports whether the systemd unit that runs c is stopping.
+// A delete stops the units before it removes the object, and the stop can
+// take the whole termination grace period, during which podman still lists
+// the container as running. Such a container must never bring back the
+// Deployment or Pod that was just deleted.
+func unitDeactivating(c podman.ContainerInfo, mgr unitManager) bool {
+	unit := c.Labels[podmanSystemdUnitLabel]
+	if unit == "" || mgr == nil {
+		return false
+	}
+	state, err := mgr.UnitState(unit)
+	return err == nil && state != nil && state.Active == "deactivating"
 }
