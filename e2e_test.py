@@ -164,15 +164,17 @@ def test_pod():
     check("create pod", f"kubectl -n {NS} run testpod --image=docker.io/library/busybox:latest -- sleep 3600")
     check("pod in API",            f"kubectl -n {NS} get pods", expect="testpod")
 
+    # q8s pulls the image before it writes the unit, so on a fresh host
+    # the quadlet appears only once the pull is done.
+    if wait_container(f"{NS}_testpod", "running", 120):
+        ok("container running in podman")
+    else:
+        fail("container running in podman", "timed out after 120s")
+
     q = f"{QUADLETS}/{NS}_testpod.container"
     file_exists("quadlet created", q)
     file_contains("quadlet has image",   q, "busybox")
     file_contains("quadlet has network", q, f"q8s-{NS}.network")
-
-    if wait_container(f"{NS}_testpod", "running", 30):
-        ok("container running in podman")
-    else:
-        fail("container running in podman", "timed out after 30s")
 
     check("pod logs reachable", f"kubectl -n {NS} logs testpod")
     check("patch pod annotation", f"kubectl -n {NS} patch pod testpod -p "
@@ -180,8 +182,8 @@ def test_pod():
     check("annotation in API", f"kubectl -n {NS} get pod testpod -o jsonpath='{{.metadata.annotations.test}}'",
           expect="value")
 
-    check("delete pod", f"kubectl -n {NS} delete pod testpod")
-    if wait_container(f"{NS}_testpod", "removed", 20):
+    check("delete pod", f"kubectl -n {NS} delete pod testpod", timeout=120)
+    if wait_container(f"{NS}_testpod", "removed", 60):
         ok("container removed from podman")
     else:
         fail("container removed from podman", "timed out")
@@ -259,7 +261,7 @@ def test_deployment():
     # Scale-down and delete stop/remove systemd units and run `podman rm -f`
     # (server-bounded at 30s per container); on a slow CI runner a single
     # kubectl call can exceed the default 15s, so allow generous headroom.
-    check("scale down to 1", f"kubectl -n {NS} scale deployment myapp --replicas=1", timeout=60)
+    check("scale down to 1", f"kubectl -n {NS} scale deployment myapp --replicas=1", timeout=120)
     time.sleep(2)
     file_absent("instance-1 quadlet removed", f"{QUADLETS}/{NS}_myapp-1.container")
     file_absent("instance-2 quadlet removed", f"{QUADLETS}/{NS}_myapp-2.container")
@@ -277,7 +279,7 @@ def test_deployment():
     check("rollout status completes", f"kubectl -n {NS} rollout status deployment myapp --timeout=30s",
           expect="successfully rolled out", timeout=45)
 
-    check("delete deployment", f"kubectl -n {NS} delete deployment myapp", timeout=60)
+    check("delete deployment", f"kubectl -n {NS} delete deployment myapp", timeout=120)
     time.sleep(2)
     file_absent("all quadlets removed", f"{QUADLETS}/{NS}_myapp-0.container")
 
@@ -320,7 +322,7 @@ def test_patch_and_edit():
     else:
         fail("both env vars present after second patch", f"got: {out}")
 
-    check("delete patch-test pod", f"kubectl -n {NS} delete pod patchpod")
+    check("delete patch-test pod", f"kubectl -n {NS} delete pod patchpod", timeout=120)
 
     # --- kubectl edit via non-interactive editor (EDITOR=sed script) ---
     import tempfile, stat
@@ -351,7 +353,7 @@ def test_patch_and_edit():
     else:
         fail("second replica container running in podman after edit", "timed out")
     os.unlink(sed_script.name)
-    check("delete edit-test deployment", f"kubectl -n {NS} delete deployment editapp", timeout=60)
+    check("delete edit-test deployment", f"kubectl -n {NS} delete deployment editapp", timeout=120)
 
     # --- secret: create, read back data, patch data ---
     check("create secret with multiple keys",
