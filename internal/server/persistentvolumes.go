@@ -219,7 +219,7 @@ func persistentVolumeObject(vol podmanVolumeInfo, pvc *corev1.PersistentVolumeCl
 		}
 		pv.Spec.AccessModes = append([]corev1.PersistentVolumeAccessMode(nil), pvc.Spec.AccessModes...)
 		if q, ok := pvc.Spec.Resources.Requests[corev1.ResourceStorage]; ok {
-			pv.Spec.Capacity = corev1.ResourceList{corev1.ResourceStorage: q.DeepCopy()}
+			pv.Spec.Capacity = corev1.ResourceList{corev1.ResourceStorage: q}
 		}
 		return pv
 	}

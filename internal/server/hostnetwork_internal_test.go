@@ -50,7 +50,7 @@ func TestHostAliasesForClusterFirstWithHostNet(t *testing.T) {
 			ClusterIP: "172.30.1.10",
 			Selector:  map[string]string{"app": "web"},
 			Ports: []corev1.ServicePort{{
-				Name: "http", Port: 80, TargetPort: intstr.FromInt(8080), Protocol: corev1.ProtocolTCP,
+				Name: "http", Port: 80, TargetPort: intstr.FromInt32(8080), Protocol: corev1.ProtocolTCP,
 			}},
 		},
 	}
@@ -147,7 +147,7 @@ func TestHostAliasesForShortServiceCIDR(t *testing.T) {
 		Spec: corev1.ServiceSpec{
 			ClusterIP: "172.30.1.10",
 			Ports: []corev1.ServicePort{{
-				Port: 80, TargetPort: intstr.FromInt(8080), Protocol: corev1.ProtocolTCP,
+				Port: 80, TargetPort: intstr.FromInt32(8080), Protocol: corev1.ProtocolTCP,
 			}},
 		},
 	}); err != nil {

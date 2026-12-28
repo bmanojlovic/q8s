@@ -24,7 +24,7 @@ func internalEndpointService(t *testing.T, st *store.Store, ns, name string, sel
 			Ports: []corev1.ServicePort{{
 				Name:       "http",
 				Port:       80,
-				TargetPort: intstr.FromInt(8080),
+				TargetPort: intstr.FromInt32(8080),
 				Protocol:   corev1.ProtocolTCP,
 			}},
 		},

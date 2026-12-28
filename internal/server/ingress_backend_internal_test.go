@@ -24,7 +24,7 @@ func webService(ns string) *corev1.Service {
 			Selector: map[string]string{"app": "web"},
 			Ports: []corev1.ServicePort{{
 				Port:       80,
-				TargetPort: intstr.FromInt(8080),
+				TargetPort: intstr.FromInt32(8080),
 			}},
 		},
 	}

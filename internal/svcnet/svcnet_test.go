@@ -50,19 +50,19 @@ func tcpPort(port int32, target intstr.IntOrString) corev1.ServicePort {
 }
 
 func TestRenderRulesetGolden(t *testing.T) {
-	web := testService("default", "web", "uid-web", "192.0.2.10", corev1.ServiceTypeClusterIP, tcpPort(80, intstr.FromInt(8080)))
-	webTwo := testService("default", "web", "uid-web", "192.0.2.10", corev1.ServiceTypeClusterIP, tcpPort(80, intstr.FromInt(8080)))
+	web := testService("default", "web", "uid-web", "192.0.2.10", corev1.ServiceTypeClusterIP, tcpPort(80, intstr.FromInt32(8080)))
+	webTwo := testService("default", "web", "uid-web", "192.0.2.10", corev1.ServiceTypeClusterIP, tcpPort(80, intstr.FromInt32(8080)))
 	udp := testService("default", "dns", "uid-dns", "192.0.2.11", corev1.ServiceTypeClusterIP, corev1.ServicePort{
-		Name: "dns", Port: 53, TargetPort: intstr.FromInt(5353), Protocol: corev1.ProtocolUDP,
+		Name: "dns", Port: 53, TargetPort: intstr.FromInt32(5353), Protocol: corev1.ProtocolUDP,
 	})
 	named := testService("default", "named", "uid-named", "192.0.2.12", corev1.ServiceTypeClusterIP,
 		tcpPort(80, intstr.FromString("http")))
 	empty := testService("default", "empty", "uid-empty", "192.0.2.13", corev1.ServiceTypeClusterIP,
-		tcpPort(80, intstr.FromInt(8080)))
+		tcpPort(80, intstr.FromInt32(8080)))
 	headless := testService("default", "headless", "uid-headless", corev1.ClusterIPNone, corev1.ServiceTypeClusterIP,
-		tcpPort(80, intstr.FromInt(8080)))
+		tcpPort(80, intstr.FromInt32(8080)))
 	external := testService("default", "external", "uid-external", "192.0.2.14", corev1.ServiceTypeExternalName,
-		tcpPort(80, intstr.FromInt(8080)))
+		tcpPort(80, intstr.FromInt32(8080)))
 
 	webPod := testPod("default", "web-0", "10.89.0.4", map[string]string{"app": "web"},
 		corev1.ContainerPort{Name: "http", ContainerPort: 8080})
@@ -116,7 +116,7 @@ func TestRenderRulesetGolden(t *testing.T) {
 		},
 		{
 			name:     "several namespaces",
-			services: []*corev1.Service{web, testService("other", "api", "uid-api", "192.0.2.20", corev1.ServiceTypeClusterIP, tcpPort(443, intstr.FromInt(8443)))},
+			services: []*corev1.Service{web, testService("other", "api", "uid-api", "192.0.2.20", corev1.ServiceTypeClusterIP, tcpPort(443, intstr.FromInt32(8443)))},
 			pods: []*corev1.Pod{webPod,
 				testPod("other", "api-0", "10.90.0.4", map[string]string{"app": "api"},
 					corev1.ContainerPort{ContainerPort: 8443})},
@@ -358,7 +358,7 @@ func (f *fakeRunner) applies() []Command {
 
 func testPlan() *Plan {
 	return Build(
-		[]*corev1.Service{testService("default", "web", "uid-web", "192.0.2.10", corev1.ServiceTypeClusterIP, tcpPort(80, intstr.FromInt(8080)))},
+		[]*corev1.Service{testService("default", "web", "uid-web", "192.0.2.10", corev1.ServiceTypeClusterIP, tcpPort(80, intstr.FromInt32(8080)))},
 		[]*corev1.Pod{testPod("default", "web-0", "10.89.0.4", map[string]string{"app": "web"},
 			corev1.ContainerPort{ContainerPort: 8080})},
 		map[string]string{"default": "10.89.0.0/24"},
@@ -633,10 +633,10 @@ func TestBuildServiceEndpoints(t *testing.T) {
 	svc := testService("default", "web", "uid-web", "192.0.2.10", corev1.ServiceTypeClusterIP,
 		tcpPort(80, intstr.FromString("http")))
 	selectorless := testService("default", "manual", "uid-manual", "192.0.2.11", corev1.ServiceTypeClusterIP,
-		tcpPort(80, intstr.FromInt(8080)))
+		tcpPort(80, intstr.FromInt32(8080)))
 	selectorless.Spec.Selector = nil
 	external := testService("default", "external", "uid-external", "", corev1.ServiceTypeExternalName,
-		tcpPort(80, intstr.FromInt(8080)))
+		tcpPort(80, intstr.FromInt32(8080)))
 	external.Spec.Selector = map[string]string{"app": "web"}
 
 	ready := testPod("default", "ready", "10.89.0.20", map[string]string{"app": "web"},

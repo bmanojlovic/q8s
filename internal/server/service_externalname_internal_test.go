@@ -368,7 +368,7 @@ func TestSelectorServiceSchemeAnnotation(t *testing.T) {
 		}},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{"app": "web"},
-			Ports:    []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt(8080)}},
+			Ports:    []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(8080)}},
 		},
 	}); err != nil {
 		t.Fatal(err)

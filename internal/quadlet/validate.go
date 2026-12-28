@@ -9,7 +9,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 )
 
 // This file validates every client-supplied string field before it's
@@ -350,7 +350,7 @@ func validateLabelPair(key, value string) error {
 // could corrupt the Annotation= line it is written into (a newline opens a
 // new directive, an '=' splits key and value), so it is an error.
 func validateAnnotationKey(key string) error {
-	if msgs := validation.IsQualifiedName(key); len(msgs) > 0 {
+	if msgs := content.IsLabelKey(key); len(msgs) > 0 {
 		return fmt.Errorf("annotation key %q is invalid: %s", key, strings.Join(msgs, "; "))
 	}
 	return nil

@@ -1008,7 +1008,7 @@ func hostNetworkProxyStore(t *testing.T, port int32, protocol corev1.Protocol, h
 		Spec: corev1.ServiceSpec{
 			ClusterIP: clusterIP,
 			Ports: []corev1.ServicePort{{
-				Name: "http", Port: port, TargetPort: intstr.FromInt(8080), Protocol: protocol,
+				Name: "http", Port: port, TargetPort: intstr.FromInt32(8080), Protocol: protocol,
 			}},
 		},
 	}); err != nil {

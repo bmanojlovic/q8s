@@ -47,7 +47,7 @@ func TestOpenAPIV2CoversDiscovery(t *testing.T) {
 	if doc.Swagger != "2.0" {
 		t.Fatalf("swagger = %q, want 2.0", doc.Swagger)
 	}
-	if doc.Info.Title != "q8s" || doc.Info.Version != "v1.36.2" {
+	if doc.Info.Title != "q8s" || doc.Info.Version != "v1.38.0" {
 		t.Fatalf("info = %+v", doc.Info)
 	}
 	if _, ok := doc.Definitions["io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"]; !ok {

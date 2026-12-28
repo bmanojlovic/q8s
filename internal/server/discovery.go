@@ -466,7 +466,7 @@ func q8sBuildMetadata(buildVersion, revision string, modified bool) string {
 // version embedded in the binary by the Go toolchain. The module uses scheme
 // v0.{minor}.{patch} which maps to Kubernetes v1.{minor}.{patch}.
 func getVersionInfo() version.Info {
-	major, minor, kube := "1", "36", "v1.36.0"
+	major, minor, kube := "1", "38", "v1.38.0"
 	revision, buildDate, modified := "", "", false
 	if bi, ok := debug.ReadBuildInfo(); ok {
 		for _, setting := range bi.Settings {

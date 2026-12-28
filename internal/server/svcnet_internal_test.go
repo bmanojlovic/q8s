@@ -53,7 +53,7 @@ func aliasTestService(ns, name, clusterIP string) *corev1.Service {
 			ClusterIP: clusterIP,
 			Selector:  map[string]string{"app": "web"},
 			Ports: []corev1.ServicePort{{
-				Name: "http", Port: 80, TargetPort: intstr.FromInt(8080), Protocol: corev1.ProtocolTCP,
+				Name: "http", Port: 80, TargetPort: intstr.FromInt32(8080), Protocol: corev1.ProtocolTCP,
 			}},
 		},
 	}

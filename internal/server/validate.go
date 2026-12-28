@@ -14,6 +14,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -60,10 +61,10 @@ func validateLabels(field string, labels map[string]string) error {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if msgs := validation.IsQualifiedName(k); len(msgs) > 0 {
+		if msgs := content.IsLabelKey(k); len(msgs) > 0 {
 			return fmt.Errorf("%s: Invalid value: %q: %s", field, k, strings.Join(msgs, "; "))
 		}
-		if msgs := validation.IsValidLabelValue(labels[k]); len(msgs) > 0 {
+		if msgs := content.IsLabelValue(labels[k]); len(msgs) > 0 {
 			return fmt.Errorf("%s[%q]: Invalid value: %q: %s", field, k, labels[k], strings.Join(msgs, "; "))
 		}
 	}
@@ -83,7 +84,7 @@ func validateAnnotations(field string, annotations map[string]string) error {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if msgs := validation.IsQualifiedName(k); len(msgs) > 0 {
+		if msgs := content.IsLabelKey(k); len(msgs) > 0 {
 			return fmt.Errorf("%s: Invalid value: %q: %s", field, k, strings.Join(msgs, "; "))
 		}
 	}
@@ -102,11 +103,11 @@ func validateLabelSelector(field string, selector *metav1.LabelSelector) error {
 	}
 	for i, expr := range selector.MatchExpressions {
 		exprField := fmt.Sprintf("%s.matchExpressions[%d]", field, i)
-		if msgs := validation.IsQualifiedName(expr.Key); len(msgs) > 0 {
+		if msgs := content.IsLabelKey(expr.Key); len(msgs) > 0 {
 			return fmt.Errorf("%s.key: Invalid value: %q: %s", exprField, expr.Key, strings.Join(msgs, "; "))
 		}
 		for _, value := range expr.Values {
-			if msgs := validation.IsValidLabelValue(value); len(msgs) > 0 {
+			if msgs := content.IsLabelValue(value); len(msgs) > 0 {
 				return fmt.Errorf("%s.values: Invalid value: %q: %s", exprField, value, strings.Join(msgs, "; "))
 			}
 		}

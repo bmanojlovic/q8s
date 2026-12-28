@@ -34,7 +34,7 @@ func makeIngressRouteTCP(ns, name string) *traefik.IngressRouteTCP {
 				Match: "HostSNI(`*`)",
 				Services: []traefik.ServiceTCP{{
 					Name:          "stalwart",
-					Port:          intstr.FromInt(25),
+					Port:          intstr.FromInt32(25),
 					ProxyProtocol: &traefik.ProxyProtocol{Version: 2},
 				}},
 			}},

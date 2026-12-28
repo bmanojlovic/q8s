@@ -7,7 +7,7 @@
 // matches the k8s.io/api version in go.mod, plus the Traefik CRD YAML, and run:
 //
 //	go run ./hack/gen-openapi \
-//	    -swagger /path/to/k8s-v1.36.2-swagger.json \
+//	    -swagger /path/to/k8s-v1.38.0-swagger.json \
 //	    -crds /path/to/traefik-v3.6-crds.yml
 //
 // -crds is optional. Without it the existing crds.json is read to keep the
@@ -42,7 +42,7 @@ import (
 // openapiVersion is reported in the generated document's info section. It
 // tracks the upstream swagger used to generate it (the Kubernetes version
 // whose API definitions match the k8s.io/api module in go.mod).
-const openapiVersion = "v1.36.2"
+const openapiVersion = "v1.38.0"
 
 // gvk identifies a Kubernetes type as it appears in
 // x-kubernetes-group-version-kind.

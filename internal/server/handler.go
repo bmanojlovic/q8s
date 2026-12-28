@@ -61,7 +61,7 @@ func init() {
 }
 
 func encoder() *jsonser.Serializer {
-	return jsonser.NewSerializer(jsonser.SimpleMetaFactory{}, scheme, scheme, false)
+	return jsonser.NewSerializerWithOptions(jsonser.SimpleMetaFactory{}, scheme, scheme, jsonser.SerializerOptions{})
 }
 
 // podmanCommand runs one podman invocation and returns its stdout. Tests

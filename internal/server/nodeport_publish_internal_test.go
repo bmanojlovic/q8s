@@ -17,7 +17,7 @@ func nodePortPublishService(name string, nodePort int32, app string) *corev1.Ser
 			Selector: map[string]string{"app": app},
 			Ports: []corev1.ServicePort{{
 				Port:       80,
-				TargetPort: intstr.FromInt(80),
+				TargetPort: intstr.FromInt32(80),
 				NodePort:   nodePort,
 			}},
 		},

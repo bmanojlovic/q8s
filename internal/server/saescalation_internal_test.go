@@ -278,6 +278,7 @@ func TestServiceAccountEscalationOnCreate(t *testing.T) {
 
 	t.Run("the deprecated serviceAccount field gives no credential", func(t *testing.T) {
 		pod := saEscalationPod("pod-deprecated", "demo", "")
+		//lint:ignore SA1019 the test is about the deprecated field.
 		pod.Spec.DeprecatedServiceAccount = "strong"
 		requireStatus(t, weak.do(t, http.MethodPost,
 			env.URL("/api/v1/namespaces/demo/pods"), pod), http.StatusCreated)

@@ -8,7 +8,7 @@ import (
 	"unicode"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 )
 
 // Extended resource names use the Kubernetes qualified-name syntax and must
@@ -30,7 +30,7 @@ func ValidateDeviceName(name string) error {
 	if strings.HasPrefix(name, requestsResourcePrefix) {
 		return fmt.Errorf("device resource name %q must not use the reserved %s prefix", name, requestsResourcePrefix)
 	}
-	if msgs := validation.IsQualifiedName(name); len(msgs) > 0 {
+	if msgs := content.IsLabelKey(name); len(msgs) > 0 {
 		return fmt.Errorf("device resource name %q is not a valid Kubernetes resource name: %s", name, strings.Join(msgs, "; "))
 	}
 	parts := strings.Split(name, "/")

@@ -21,7 +21,7 @@ func TestTCPBackendAddressesFollowIngressBackendRules(t *testing.T) {
 			Ports: []corev1.ServicePort{{
 				Name:       "smtp",
 				Port:       25,
-				TargetPort: intstr.FromInt(2525),
+				TargetPort: intstr.FromInt32(2525),
 			}},
 		},
 	}); err != nil {

@@ -61,18 +61,18 @@ func TestSvcProxyDesiredSet(t *testing.T) {
 
 	services := []*corev1.Service{
 		svcProxyTestService("default", "web", "172.30.1.10",
-			corev1.ServicePort{Name: "http", Port: 80, TargetPort: intstr.FromInt(8080), Protocol: corev1.ProtocolTCP},
-			corev1.ServicePort{Name: "dns", Port: 53, TargetPort: intstr.FromInt(5353), Protocol: corev1.ProtocolUDP},
-			corev1.ServicePort{Name: "metrics", Port: 9090, TargetPort: intstr.FromInt(9090)},
+			corev1.ServicePort{Name: "http", Port: 80, TargetPort: intstr.FromInt32(8080), Protocol: corev1.ProtocolTCP},
+			corev1.ServicePort{Name: "dns", Port: 53, TargetPort: intstr.FromInt32(5353), Protocol: corev1.ProtocolUDP},
+			corev1.ServicePort{Name: "metrics", Port: 9090, TargetPort: intstr.FromInt32(9090)},
 		),
 		svcProxyTestService("default", "headless", corev1.ClusterIPNone,
-			corev1.ServicePort{Port: 81, TargetPort: intstr.FromInt(8081), Protocol: corev1.ProtocolTCP},
+			corev1.ServicePort{Port: 81, TargetPort: intstr.FromInt32(8081), Protocol: corev1.ProtocolTCP},
 		),
 		svcProxyTestService("other", "other", "172.30.2.10",
-			corev1.ServicePort{Port: 80, TargetPort: intstr.FromInt(8080), Protocol: corev1.ProtocolTCP},
+			corev1.ServicePort{Port: 80, TargetPort: intstr.FromInt32(8080), Protocol: corev1.ProtocolTCP},
 		),
 		svcProxyTestService("depns", "api", "172.30.3.10",
-			corev1.ServicePort{Port: 8443, TargetPort: intstr.FromInt(8443), Protocol: corev1.ProtocolTCP},
+			corev1.ServicePort{Port: 8443, TargetPort: intstr.FromInt32(8443), Protocol: corev1.ProtocolTCP},
 		),
 	}
 	for _, svc := range services {
@@ -186,7 +186,7 @@ func listenersAddress(addr net.Addr) string {
 func TestSvcProxyBindEACCESRecordsEventOnce(t *testing.T) {
 	st := store.New()
 	if _, err := st.CreateService(svcProxyTestService("default", "web", "172.30.1.10",
-		corev1.ServicePort{Name: "https", Port: 443, TargetPort: intstr.FromInt(8443), Protocol: corev1.ProtocolTCP},
+		corev1.ServicePort{Name: "https", Port: 443, TargetPort: intstr.FromInt32(8443), Protocol: corev1.ProtocolTCP},
 	)); err != nil {
 		t.Fatal(err)
 	}
@@ -252,9 +252,9 @@ func TestSvcProxyDesiredSkipsHostPortAndHostNetworkContainerPortClaims(t *testin
 		t.Fatal(err)
 	}
 	if _, err := st.CreateService(svcProxyTestService("default", "app", "172.30.1.20",
-		corev1.ServicePort{Name: "http", Port: 8123, TargetPort: intstr.FromInt(8123), Protocol: corev1.ProtocolTCP},
-		corev1.ServicePort{Name: "alt", Port: 8080, TargetPort: intstr.FromInt(8080), Protocol: corev1.ProtocolTCP},
-		corev1.ServicePort{Name: "other", Port: 9090, TargetPort: intstr.FromInt(8123), Protocol: corev1.ProtocolTCP},
+		corev1.ServicePort{Name: "http", Port: 8123, TargetPort: intstr.FromInt32(8123), Protocol: corev1.ProtocolTCP},
+		corev1.ServicePort{Name: "alt", Port: 8080, TargetPort: intstr.FromInt32(8080), Protocol: corev1.ProtocolTCP},
+		corev1.ServicePort{Name: "other", Port: 9090, TargetPort: intstr.FromInt32(8123), Protocol: corev1.ProtocolTCP},
 	)); err != nil {
 		t.Fatal(err)
 	}
