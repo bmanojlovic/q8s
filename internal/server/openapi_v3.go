@@ -158,26 +158,28 @@ func buildOpenAPIV3(crds []*unstructured.Unstructured) (*openapiV3Snapshot, erro
 				return err
 			}
 			name := openapiv2.DefinitionName(group, version.Name, kind)
-			if _, exists := doc.schemas[name]; exists {
-				// Never replace or duplicate a schema that is already present.
-				continue
-			}
-			newSchemas := make(map[string]map[string]interface{}, 2)
-			schema := version.Schema
-			withTypeMeta := true
-			if schema != nil {
-				schema = runtimeDeepCopyJSON(schema)
-				withTypeMeta = !openapiv2.OpenForClientValidation(schema)
-			}
-			if err := openapiv2.AddV3(newSchemas, group, version.Name, kind, schema, withTypeMeta); err != nil {
-				return err
-			}
-			for defName, def := range newSchemas {
-				if _, exists := doc.schemas[defName]; exists {
-					continue
+			if _, exists := doc.schemas[name]; !exists {
+				newSchemas := make(map[string]map[string]interface{}, 2)
+				schema := version.Schema
+				withTypeMeta := true
+				if schema != nil {
+					schema = runtimeDeepCopyJSON(schema)
+					withTypeMeta = !openapiv2.OpenForClientValidation(schema)
 				}
-				doc.schemas[defName] = def
+				if err := openapiv2.AddV3(newSchemas, group, version.Name, kind, schema, withTypeMeta); err != nil {
+					return err
+				}
+				for defName, def := range newSchemas {
+					// Never replace or duplicate a schema that is already present.
+					if _, exists := doc.schemas[defName]; exists {
+						continue
+					}
+					doc.schemas[defName] = def
+				}
 			}
+			plural, _, _ := unstructured.NestedString(obj, "spec", "names", "plural")
+			scope, _, _ := unstructured.NestedString(obj, "spec", "scope")
+			addOpenAPIV3CRDPaths(doc.doc, group, version.Name, kind, plural, scope)
 		}
 		return nil
 	}
@@ -204,7 +206,6 @@ func buildOpenAPIV3(crds []*unstructured.Unstructured) (*openapiV3Snapshot, erro
 		if err := ensureOpenAPIV3Refs(doc.schemas, apiV1Schemas); err != nil {
 			return nil, fmt.Errorf("resolve refs for %s: %w", path, err)
 		}
-		doc.doc["paths"] = map[string]interface{}{}
 		doc.doc["components"] = map[string]interface{}{"schemas": doc.schemas}
 		body, err := json.Marshal(doc.doc)
 		if err != nil {
@@ -239,6 +240,62 @@ func openAPIV3Path(group, version string) string {
 		return "api/" + version
 	}
 	return "apis/" + group + "/" + version
+}
+
+// addOpenAPIV3CRDPaths adds minimal list/get/post/put/patch/delete paths for a
+// CRD group-version. Existing paths are left alone so embedded documents win.
+func addOpenAPIV3CRDPaths(doc map[string]interface{}, group, version, kind, plural, scope string) {
+	if plural == "" {
+		return
+	}
+	paths, _ := doc["paths"].(map[string]interface{})
+	if paths == nil {
+		paths = map[string]interface{}{}
+		doc["paths"] = paths
+	}
+	base := "/apis/" + group + "/" + version
+	operation := func(action string) map[string]interface{} {
+		return map[string]interface{}{
+			"x-kubernetes-action": action,
+			"x-kubernetes-group-version-kind": map[string]interface{}{
+				"group":   group,
+				"version": version,
+				"kind":    kind,
+			},
+		}
+	}
+	addPath := func(path string, ops map[string]interface{}) {
+		if _, exists := paths[path]; exists {
+			return
+		}
+		paths[path] = ops
+	}
+	itemOps := func() map[string]interface{} {
+		return map[string]interface{}{
+			"get":    operation("get"),
+			"put":    operation("put"),
+			"patch":  operation("patch"),
+			"delete": operation("delete"),
+		}
+	}
+	if scope == "Cluster" {
+		addPath(base+"/"+plural, map[string]interface{}{
+			"get":    operation("list"),
+			"post":   operation("post"),
+			"delete": operation("deletecollection"),
+		})
+		addPath(base+"/"+plural+"/{name}", itemOps())
+		return
+	}
+	addPath(base+"/"+plural, map[string]interface{}{
+		"get": operation("list"),
+	})
+	addPath(base+"/namespaces/{namespace}/"+plural, map[string]interface{}{
+		"get":    operation("list"),
+		"post":   operation("post"),
+		"delete": operation("deletecollection"),
+	})
+	addPath(base+"/namespaces/{namespace}/"+plural+"/{name}", itemOps())
 }
 
 func openAPIV3ComponentSchemas(doc map[string]interface{}) (map[string]interface{}, error) {

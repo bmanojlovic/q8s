@@ -482,3 +482,134 @@ func TestBuildV3Documents(t *testing.T) {
 		t.Fatalf("documents = %v, want only api/v1", docs)
 	}
 }
+
+const openAPIV3WithPaths = `{
+  "openapi": "3.0.0",
+  "info": {"title": "Kubernetes", "version": "unversioned"},
+  "paths": {
+    "/api/v1/namespaces/{namespace}/pods/{name}": {
+      "parameters": [
+        {"in": "path", "name": "name", "required": true, "schema": {"type": "string"}}
+      ],
+      "get": {
+        "description": "read the specified Pod",
+        "operationId": "readCoreV1NamespacedPod",
+        "responses": {"200": {"description": "OK"}},
+        "tags": ["core_v1"],
+        "x-kubernetes-action": "get",
+        "x-kubernetes-group-version-kind": {"group": "", "version": "v1", "kind": "Pod"}
+      },
+      "patch": {
+        "description": "partially update the specified Pod",
+        "operationId": "patchCoreV1NamespacedPod",
+        "parameters": [
+          {"in": "query", "name": "fieldValidation", "schema": {"type": "string"}},
+          {"in": "query", "name": "labelSelector", "schema": {"type": "string"}},
+          {"in": "path", "name": "name", "required": true, "schema": {"type": "string"}}
+        ],
+        "responses": {"200": {"description": "OK"}},
+        "tags": ["core_v1"],
+        "x-kubernetes-action": "patch",
+        "x-kubernetes-group-version-kind": {"group": "", "version": "v1", "kind": "Pod"}
+      }
+    },
+    "/api/v1/watch/pods": {
+      "get": {
+        "x-kubernetes-action": "watchlist",
+        "x-kubernetes-group-version-kind": {"group": "", "version": "v1", "kind": "Pod"}
+      }
+    },
+    "/api/v1/namespaces/{namespace}/pods/{name}/status": {
+      "get": {
+        "x-kubernetes-action": "get",
+        "x-kubernetes-group-version-kind": {"group": "", "version": "v1", "kind": "Pod"}
+      }
+    },
+    "/apis/other.example.com/v1/others": {
+      "get": {
+        "x-kubernetes-action": "list",
+        "x-kubernetes-group-version-kind": {"group": "other.example.com", "version": "v1", "kind": "Other"}
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "io.k8s.api.core.v1.Pod": {
+        "type": "object",
+        "x-kubernetes-group-version-kind": [{"group": "", "version": "v1", "kind": "Pod"}]
+      }
+    }
+  }
+}`
+
+func TestTrimOpenAPIV3Paths(t *testing.T) {
+	out, hasKind, err := trimOpenAPIV3([]byte(openAPIV3WithPaths))
+	if err != nil {
+		t.Fatalf("trimOpenAPIV3: %v", err)
+	}
+	if !hasKind {
+		t.Fatal("trimOpenAPIV3 reported no served kind")
+	}
+	var doc struct {
+		Paths map[string]map[string]map[string]interface{} `json:"paths"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("decode output: %v", err)
+	}
+	if len(doc.Paths) != 1 {
+		t.Fatalf("paths = %v, want only the Pod item path", doc.Paths)
+	}
+	const podPath = "/api/v1/namespaces/{namespace}/pods/{name}"
+	item, ok := doc.Paths[podPath]
+	if !ok {
+		t.Fatalf("missing kept path %s", podPath)
+	}
+	for _, dropped := range []string{
+		"/api/v1/watch/pods",
+		"/api/v1/namespaces/{namespace}/pods/{name}/status",
+		"/apis/other.example.com/v1/others",
+	} {
+		if _, ok := doc.Paths[dropped]; ok {
+			t.Errorf("path %s was kept", dropped)
+		}
+	}
+	if _, ok := item["parameters"]; ok {
+		t.Fatal("path-level parameters were kept")
+	}
+	get := item["get"]
+	if len(get) != 2 {
+		t.Fatalf("get operation has keys %v, want only the two x- fields", get)
+	}
+	if get["x-kubernetes-action"] != "get" {
+		t.Errorf("get x-kubernetes-action = %v", get["x-kubernetes-action"])
+	}
+	gvk, _ := get["x-kubernetes-group-version-kind"].(map[string]interface{})
+	if gvk["group"] != "" || gvk["version"] != "v1" || gvk["kind"] != "Pod" {
+		t.Errorf("get gvk = %v", gvk)
+	}
+	if _, ok := item["patch"]["parameters"]; ok {
+		t.Fatal("non-allowlisted query parameters were kept")
+	}
+
+	old := keptQueryParams
+	keptQueryParams = map[string]bool{"fieldValidation": true}
+	defer func() { keptQueryParams = old }()
+	out, hasKind, err = trimOpenAPIV3([]byte(openAPIV3WithPaths))
+	if err != nil || !hasKind {
+		t.Fatalf("second trimOpenAPIV3: hasKind=%v err=%v", hasKind, err)
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("decode second output: %v", err)
+	}
+	params, ok := doc.Paths[podPath]["patch"]["parameters"].([]interface{})
+	if !ok {
+		t.Fatalf("allowlisted parameter missing: %v", doc.Paths[podPath]["patch"])
+	}
+	if len(params) != 1 {
+		t.Fatalf("parameters = %v, want only fieldValidation", params)
+	}
+	param, _ := params[0].(map[string]interface{})
+	if param["name"] != "fieldValidation" {
+		t.Fatalf("kept parameter = %v, want fieldValidation", param)
+	}
+}

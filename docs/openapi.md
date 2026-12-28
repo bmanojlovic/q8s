@@ -57,9 +57,13 @@ changes produces no diff. The generator fails on a dangling `$ref`.
 
 For OpenAPI v3, each upstream group-version file is trimmed with the same
 kept kinds and transitive `$ref` closure (using `#/components/schemas/...`
-references), with `paths` emptied. The output maps the index path (`api/v1`,
-`apis/apps/v1`, ...) to its document; group-versions with no served kind are
-omitted.
+references). Its `paths` keep resource collection and item operations for the
+served kinds, with each operation reduced to `x-kubernetes-action` and
+`x-kubernetes-group-version-kind` (what `kubectl explain` looks up), and no
+watch paths, subresources, descriptions or responses; this minimal path
+representation is a deviation from kube-apiserver. The output maps the index
+path (`api/v1`, `apis/apps/v1`, ...) to its document; group-versions with no
+served kind are omitted.
 
 When adding or removing a served Kubernetes resource, update both the
 discovery handlers in `internal/server/discovery.go` and `servedGVKs` in the

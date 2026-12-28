@@ -179,9 +179,6 @@ func TestOpenAPIV3IndexAndDocuments(t *testing.T) {
 		if doc.OpenAPI == "" {
 			t.Errorf("%s: missing openapi version", path)
 		}
-		if len(doc.Paths) != 0 {
-			t.Errorf("%s: paths = %v, want empty", path, doc.Paths)
-		}
 		assertOpenAPIV3RefsResolve(t, path, doc.Components.Schemas)
 
 		if path == "api/v1" {
@@ -385,6 +382,129 @@ func TestOpenAPIV3IncludesInstalledCRD(t *testing.T) {
 	if srv.openapiV3.builds != 3 {
 		t.Fatalf("builds after CRD delete = %d, want 3", srv.openapiV3.builds)
 	}
+}
+
+func assertOpenAPIV3MinimalOperation(t *testing.T, doc openAPIV3Document, path, method, action, group, version, kind string) {
+	t.Helper()
+	rawItem, ok := doc.Paths[path]
+	if !ok {
+		t.Fatalf("missing path %s", path)
+	}
+	item, ok := rawItem.(map[string]interface{})
+	if !ok {
+		t.Fatalf("path %s has unexpected shape %v", path, rawItem)
+	}
+	rawOp, ok := item[method]
+	if !ok {
+		t.Fatalf("path %s is missing %s", path, method)
+	}
+	op, ok := rawOp.(map[string]interface{})
+	if !ok {
+		t.Fatalf("path %s %s has unexpected shape %v", path, method, rawOp)
+	}
+	if len(op) != 2 {
+		t.Errorf("path %s %s has keys %v, want only the two x- fields", path, method, op)
+	}
+	if op["x-kubernetes-action"] != action {
+		t.Errorf("path %s %s action = %v, want %s", path, method, op["x-kubernetes-action"], action)
+	}
+	gvk, _ := op["x-kubernetes-group-version-kind"].(map[string]interface{})
+	if gvk["group"] != group || gvk["version"] != version || gvk["kind"] != kind {
+		t.Errorf("path %s %s gvk = %v, want %s/%s %s", path, method, gvk, group, version, kind)
+	}
+}
+
+func TestOpenAPIV3BuiltinPaths(t *testing.T) {
+	srv, _ := newReviewServer(t)
+
+	apps := decodeOpenAPIV3Document(t, openAPIV3TestGet(t, srv, "/openapi/v3/apis/apps/v1", nil))
+	deploymentPath := "/apis/apps/v1/namespaces/{namespace}/deployments/{name}"
+	for method, action := range map[string]string{
+		"get":    "get",
+		"put":    "put",
+		"patch":  "patch",
+		"delete": "delete",
+	} {
+		assertOpenAPIV3MinimalOperation(t, apps, deploymentPath, method, action, "apps", "v1", "Deployment")
+	}
+
+	core := decodeOpenAPIV3Document(t, openAPIV3TestGet(t, srv, "/openapi/v3/api/v1", nil))
+	assertOpenAPIV3MinimalOperation(t, core, "/api/v1/namespaces/{namespace}/pods", "get", "list", "", "v1", "Pod")
+}
+
+func openAPIV3ClusterTestCRD() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apiextensions.k8s.io/v1",
+		"kind":       "CustomResourceDefinition",
+		"metadata":   map[string]interface{}{"name": "clusterthings.clusters.example.com"},
+		"spec": map[string]interface{}{
+			"group": "clusters.example.com",
+			"scope": "Cluster",
+			"names": map[string]interface{}{
+				"plural":   "clusterthings",
+				"singular": "clusterthing",
+				"kind":     "ClusterThing",
+				"listKind": "ClusterThingList",
+			},
+			"versions": []interface{}{
+				map[string]interface{}{
+					"name":    "v1",
+					"served":  true,
+					"storage": true,
+					"schema": map[string]interface{}{
+						"openAPIV3Schema": map[string]interface{}{"type": "object"},
+					},
+				},
+			},
+		},
+	}}
+}
+
+func TestOpenAPIV3CRDPaths(t *testing.T) {
+	srv, _ := newReviewServer(t)
+	if _, err := srv.config.CRStore.CreateCRD(openAPITestCRD()); err != nil {
+		t.Fatalf("CreateCRD namespaced: %v", err)
+	}
+	if _, err := srv.config.CRStore.CreateCRD(openAPIV3ClusterTestCRD()); err != nil {
+		t.Fatalf("CreateCRD cluster: %v", err)
+	}
+
+	namespaced := decodeOpenAPIV3Document(t, openAPIV3TestGet(t, srv, "/openapi/v3/apis/widgets.example.com/v1alpha1", nil))
+	base := "/apis/widgets.example.com/v1alpha1"
+	assertOpenAPIV3MinimalOperation(t, namespaced, base+"/widgets", "get", "list", openAPITestGroup, openAPITestVersion, openAPITestKind)
+	assertOpenAPIV3MinimalOperation(t, namespaced, base+"/namespaces/{namespace}/widgets", "get", "list", openAPITestGroup, openAPITestVersion, openAPITestKind)
+	assertOpenAPIV3MinimalOperation(t, namespaced, base+"/namespaces/{namespace}/widgets", "post", "post", openAPITestGroup, openAPITestVersion, openAPITestKind)
+	assertOpenAPIV3MinimalOperation(t, namespaced, base+"/namespaces/{namespace}/widgets", "delete", "deletecollection", openAPITestGroup, openAPITestVersion, openAPITestKind)
+	item := base + "/namespaces/{namespace}/widgets/{name}"
+	for method, action := range map[string]string{
+		"get":    "get",
+		"put":    "put",
+		"patch":  "patch",
+		"delete": "delete",
+	} {
+		assertOpenAPIV3MinimalOperation(t, namespaced, item, method, action, openAPITestGroup, openAPITestVersion, openAPITestKind)
+	}
+
+	cluster := decodeOpenAPIV3Document(t, openAPIV3TestGet(t, srv, "/openapi/v3/apis/clusters.example.com/v1", nil))
+	clusterBase := "/apis/clusters.example.com/v1"
+	assertOpenAPIV3MinimalOperation(t, cluster, clusterBase+"/clusterthings", "get", "list", "clusters.example.com", "v1", "ClusterThing")
+	assertOpenAPIV3MinimalOperation(t, cluster, clusterBase+"/clusterthings", "post", "post", "clusters.example.com", "v1", "ClusterThing")
+	assertOpenAPIV3MinimalOperation(t, cluster, clusterBase+"/clusterthings", "delete", "deletecollection", "clusters.example.com", "v1", "ClusterThing")
+	clusterItem := clusterBase + "/clusterthings/{name}"
+	for method, action := range map[string]string{
+		"get":    "get",
+		"put":    "put",
+		"patch":  "patch",
+		"delete": "delete",
+	} {
+		assertOpenAPIV3MinimalOperation(t, cluster, clusterItem, method, action, "clusters.example.com", "v1", "ClusterThing")
+	}
+	if _, ok := cluster.Paths[clusterBase+"/namespaces/{namespace}/clusterthings"]; ok {
+		t.Fatal("cluster-scoped CRD has a namespaced path")
+	}
+
+	traefik := decodeOpenAPIV3Document(t, openAPIV3TestGet(t, srv, "/openapi/v3/apis/traefik.io/v1alpha1", nil))
+	assertOpenAPIV3MinimalOperation(t, traefik, "/apis/traefik.io/v1alpha1/namespaces/{namespace}/middlewares", "get", "list", "traefik.io", "v1alpha1", "Middleware")
 }
 
 // openapiv2ObjectMetaRefV3 mirrors the metadata ref Kubernetes uses in v3

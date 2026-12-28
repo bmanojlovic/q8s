@@ -57,6 +57,11 @@ type gvk struct {
 	Kind    string
 }
 
+// keptQueryParams lists the query parameters retained on OpenAPI v3
+// operations. It is intentionally empty for now; fieldValidation will be
+// added when the server implements it.
+var keptQueryParams = map[string]bool{}
+
 // servedGVKs is the single place listing the Kubernetes resource kinds q8s
 // serves. It must stay in sync with discovery: handleAPIV1, handleAppsV1,
 // handleBatchV1, handleNetworkingV1, handleStorageV1, handleCoordinationV1,
@@ -449,13 +454,158 @@ func trimOpenAPIV3(raw []byte) ([]byte, bool, error) {
 		}
 	}
 
-	doc["paths"] = map[string]interface{}{}
+	doc["paths"] = trimOpenAPIV3Paths(doc["paths"], wanted)
 	doc["components"] = map[string]interface{}{"schemas": selected}
 	out, err := json.Marshal(doc)
 	if err != nil {
 		return nil, false, err
 	}
 	return out, true, nil
+}
+
+// trimOpenAPIV3Paths keeps minimal operation objects for the served kinds.
+// Watch paths, subresource paths and paths for dropped kinds are removed.
+func trimOpenAPIV3Paths(raw interface{}, wanted map[gvk]bool) map[string]interface{} {
+	paths, _ := raw.(map[string]interface{})
+	kept := make(map[string]interface{})
+	for path, rawItem := range paths {
+		if strings.Contains(path, "/watch/") {
+			continue
+		}
+		if hasOpenAPIV3Subresource(path) {
+			continue
+		}
+		item, ok := rawItem.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		qualifies := false
+		for _, rawOp := range item {
+			op, ok := rawOp.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			for _, entry := range operationGVKs(op) {
+				if wanted[entry] {
+					qualifies = true
+					break
+				}
+			}
+			if qualifies {
+				break
+			}
+		}
+		if !qualifies {
+			continue
+		}
+		ops := make(map[string]interface{})
+		for _, method := range []string{"get", "put", "post", "delete", "patch"} {
+			op, ok := item[method].(map[string]interface{})
+			if !ok {
+				continue
+			}
+			gvks := operationGVKs(op)
+			hasGVK := len(gvks) > 0
+			keptGVK := false
+			for _, entry := range gvks {
+				if wanted[entry] {
+					keptGVK = true
+					break
+				}
+			}
+			action, hasAction := op["x-kubernetes-action"].(string)
+			if hasGVK && !keptGVK {
+				continue
+			}
+			if !hasGVK && (!hasAction || action == "") {
+				continue
+			}
+			minimal := make(map[string]interface{})
+			if hasAction && action != "" {
+				minimal["x-kubernetes-action"] = action
+			}
+			if rawGVK, ok := op["x-kubernetes-group-version-kind"]; ok {
+				minimal["x-kubernetes-group-version-kind"] = rawGVK
+			}
+			if params := keptOpenAPIV3QueryParams(op["parameters"]); len(params) > 0 {
+				minimal["parameters"] = params
+			}
+			ops[method] = minimal
+		}
+		if len(ops) > 0 {
+			kept[path] = ops
+		}
+	}
+	return kept
+}
+
+// hasOpenAPIV3Subresource reports whether {name} is followed by another path
+// segment, as in /pods/{name}/status or /pods/{name}/log.
+func hasOpenAPIV3Subresource(path string) bool {
+	segments := strings.Split(path, "/")
+	for i, segment := range segments {
+		if segment == "{name}" && i != len(segments)-1 {
+			return true
+		}
+	}
+	return false
+}
+
+// operationGVKs returns the x-kubernetes-group-version-kind entries of an
+// operation. Upstream operations use a single object, but tolerate the array
+// form used by schemas too.
+func operationGVKs(op map[string]interface{}) []gvk {
+	raw, ok := op["x-kubernetes-group-version-kind"]
+	if !ok {
+		return nil
+	}
+	parse := func(value interface{}) (gvk, bool) {
+		m, ok := value.(map[string]interface{})
+		if !ok {
+			return gvk{}, false
+		}
+		group, _ := m["group"].(string)
+		version, _ := m["version"].(string)
+		kind, _ := m["kind"].(string)
+		return gvk{Group: group, Version: version, Kind: kind}, true
+	}
+	switch value := raw.(type) {
+	case map[string]interface{}:
+		if entry, ok := parse(value); ok {
+			return []gvk{entry}
+		}
+	case []interface{}:
+		entries := make([]gvk, 0, len(value))
+		for _, item := range value {
+			if entry, ok := parse(item); ok {
+				entries = append(entries, entry)
+			}
+		}
+		return entries
+	}
+	return nil
+}
+
+// keptOpenAPIV3QueryParams filters operation parameters to allowlisted query
+// parameters.
+func keptOpenAPIV3QueryParams(raw interface{}) []interface{} {
+	list, _ := raw.([]interface{})
+	var kept []interface{}
+	for _, item := range list {
+		param, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if in, _ := param["in"].(string); in != "query" {
+			continue
+		}
+		name, _ := param["name"].(string)
+		if !keptQueryParams[name] {
+			continue
+		}
+		kept = append(kept, param)
+	}
+	return kept
 }
 
 // addCRDDefinitions adds Swagger 2.0 definitions for the Traefik CRDs q8s
