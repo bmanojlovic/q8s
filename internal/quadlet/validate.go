@@ -196,6 +196,41 @@ func ValidateSubPath(value string) error {
 	return nil
 }
 
+// ValidateBindMountOptions checks one volumeMounts[].bindMountOptions list.
+// Only noexec, nodev and nosuid are supported; any other option or duplicate
+// is rejected so the generated mount line stays a fixed, safe option list.
+func ValidateBindMountOptions(field string, options []string) error {
+	seen := make(map[string]bool, len(options))
+	for i, option := range options {
+		switch option {
+		case "noexec", "nodev", "nosuid":
+			if seen[option] {
+				return fmt.Errorf("%s[%d]: Duplicate value: %q: bindMountOptions must not contain duplicate options", field, i, option)
+			}
+			seen[option] = true
+		default:
+			return fmt.Errorf("%s[%d]: Unsupported value: %q: bindMountOptions must be one of noexec, nodev, nosuid", field, i, option)
+		}
+	}
+	return nil
+}
+
+// ValidateSeccompProfile rejects the OCI seccomp profile source, which q8s
+// cannot fetch or apply. Other seccomp profile types are left untouched as
+// before. field is the full path of the seccompProfile object.
+func ValidateSeccompProfile(field string, profile *corev1.SeccompProfile) error {
+	if profile == nil {
+		return nil
+	}
+	if profile.Type == corev1.SeccompProfileTypeOCI {
+		return fmt.Errorf("%s.type: Unsupported value: %q: OCI seccomp profiles are not supported by q8s", field, profile.Type)
+	}
+	if profile.OCI != nil {
+		return fmt.Errorf("%s.oci: Unsupported value: OCI seccomp profiles are not supported by q8s", field)
+	}
+	return nil
+}
+
 // namedVolumeSubPathRE matches the subPath values q8s accepts for a directory
 // it creates inside a named Podman volume. It is deliberately narrower than
 // ValidateSubPath: the path is still a host path built by the pre hook, and

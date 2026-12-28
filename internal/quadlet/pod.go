@@ -92,6 +92,12 @@ func IsNativeSidecar(c corev1.Container) bool {
 	return c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways
 }
 
+// PodNetworkIsolated reports whether the pod spec asks for an isolated
+// network namespace with only loopback, rendered as podman Network=none.
+func PodNetworkIsolated(spec *corev1.PodSpec) bool {
+	return spec != nil && spec.PodNetwork != nil && *spec.PodNetwork == corev1.PodNetworkIsolated
+}
+
 // AllContainers returns the pod's init containers in spec order followed by
 // its app containers.
 func AllContainers(spec *corev1.PodSpec) []corev1.Container {
@@ -373,6 +379,9 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 	if err := ValidateSysctls(pod.Spec); err != nil {
 		return nil, err
 	}
+	if err := ValidateEmptyDirModes(&pod.Spec); err != nil {
+		return nil, err
+	}
 	var b strings.Builder
 
 	b.WriteString("[Pod]\n")
@@ -411,18 +420,22 @@ func renderPod(name string, pod *corev1.Pod, serviceAliases []string, networks [
 				b.WriteString(fmt.Sprintf("PodmanArgs=--hostname=%s\n", h))
 			}
 		}
-		if err := writeNetworks(&b, pod.Namespace, networks); err != nil {
-			return nil, err
-		}
-		// A Job or CronJob pod has a synthetic pod name that is not a valid
-		// DNS label; it needs no Service alias, so aliases stay Pod-only.
-		if identity == nil {
-			aliases, err := networkAliases(pod.Namespace, name, serviceAliases)
-			if err != nil {
+		if PodNetworkIsolated(&pod.Spec) {
+			b.WriteString("Network=none\n")
+		} else {
+			if err := writeNetworks(&b, pod.Namespace, networks); err != nil {
 				return nil, err
 			}
-			for _, alias := range aliases {
-				b.WriteString(fmt.Sprintf("NetworkAlias=%s\n", alias))
+			// A Job or CronJob pod has a synthetic pod name that is not a valid
+			// DNS label; it needs no Service alias, so aliases stay Pod-only.
+			if identity == nil {
+				aliases, err := networkAliases(pod.Namespace, name, serviceAliases)
+				if err != nil {
+					return nil, err
+				}
+				for _, alias := range aliases {
+					b.WriteString(fmt.Sprintf("NetworkAlias=%s\n", alias))
+				}
 			}
 		}
 	}
@@ -573,6 +586,9 @@ func writeNetworks(b *strings.Builder, ns string, networks []NetworkAttachment) 
 func renderContainer(r containerRender) ([]byte, error) {
 	pod := r.pod
 	c := r.container
+	if err := ValidateEmptyDirModes(&pod.Spec); err != nil {
+		return nil, err
+	}
 
 	var b strings.Builder
 
@@ -690,15 +706,19 @@ func renderContainer(r containerRender) ([]byte, error) {
 			if h := podHostname(pod, r.podName); h != "" {
 				b.WriteString(fmt.Sprintf("HostName=%s\n", h))
 			}
-			if err := writeNetworks(&b, pod.Namespace, r.networks); err != nil {
-				return nil, err
-			}
-			aliases, err := networkAliases(pod.Namespace, r.podName, r.serviceAliases)
-			if err != nil {
-				return nil, err
-			}
-			for _, alias := range aliases {
-				b.WriteString(fmt.Sprintf("NetworkAlias=%s\n", alias))
+			if PodNetworkIsolated(&pod.Spec) {
+				b.WriteString("Network=none\n")
+			} else {
+				if err := writeNetworks(&b, pod.Namespace, r.networks); err != nil {
+					return nil, err
+				}
+				aliases, err := networkAliases(pod.Namespace, r.podName, r.serviceAliases)
+				if err != nil {
+					return nil, err
+				}
+				for _, alias := range aliases {
+					b.WriteString(fmt.Sprintf("NetworkAlias=%s\n", alias))
+				}
 			}
 		}
 	}
@@ -944,7 +964,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 					return nil, err
 				}
 				if pvc, ok := r.pvcMap[vol.PersistentVolumeClaim.ClaimName]; ok {
-					line, err := pvcVolumeDirective(pod.Namespace, pvc, vm.MountPath, subPath, readOnly, userNS)
+					line, err := pvcVolumeDirective(pod.Namespace, pvc, vm.MountPath, subPath, readOnly, userNS, vm.BindMountOptions)
 					if err != nil {
 						return nil, err
 					}
@@ -955,7 +975,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 				} else if subPath != "" {
 					// PVC not found in map - fall back to named volume with :z
 					volumeName := names.EffectivePVCVolumeName(pod.Namespace, vol.PersistentVolumeClaim.ClaimName, "", false)
-					line, err := namedVolumeMountDirective(volumeName, vm.MountPath, subPath, readOnly, "z", userNS)
+					line, err := namedVolumeMountDirective(volumeName, vm.MountPath, subPath, readOnly, "z", userNS, vm.BindMountOptions)
 					if err != nil {
 						return nil, err
 					}
@@ -963,7 +983,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 					volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volumeName, volumeBase: volumeName, subPath: subPath})
 				} else {
 					// PVC not found in map - fall back to named volume with :z
-					b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.EffectivePVCFileBase(pod.Namespace, vol.PersistentVolumeClaim.ClaimName, "", false), vm.MountPath, volumeOptions(readOnly, "z", userNS)))
+					b.WriteString(fmt.Sprintf("Volume=%s.volume:%s%s\n", names.EffectivePVCFileBase(pod.Namespace, vol.PersistentVolumeClaim.ClaimName, "", false), vm.MountPath, volumeOptions(readOnly, "z", userNS, vm.BindMountOptions)))
 				}
 			case vol.ConfigMap != nil:
 				if err := validateObjectRefName("configMap.name", vol.ConfigMap.Name); err != nil {
@@ -972,7 +992,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 				if err := validateProjectedVolumeName(&vol); err != nil {
 					return nil, err
 				}
-				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS)
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
 			case vol.Secret != nil:
 				if err := validateObjectRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 					return nil, err
@@ -980,14 +1000,14 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 				if err := validateProjectedVolumeName(&vol); err != nil {
 					return nil, err
 				}
-				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS)
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
 			case vol.Projected != nil, vol.DownwardAPI != nil:
 				if err := validateProjectedVolumeName(&vol); err != nil {
 					return nil, err
 				}
-				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS)
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
 			case vol.HostPath != nil:
-				line, err := hostPathVolumeDirective(vol, vm.MountPath, subPath, readOnly)
+				line, err := hostPathVolumeDirective(vol, vm.MountPath, subPath, readOnly, vm.BindMountOptions)
 				if err != nil {
 					return nil, err
 				}
@@ -1002,7 +1022,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 				// host-global volume shared with every other namespace.
 				volName := EmptyDirVolumeName(pod.Namespace, r.emptyDirOwner(), vol.Name)
 				if subPath != "" {
-					line, err := namedVolumeMountDirective(volName, vm.MountPath, subPath, readOnly, "", userNS)
+					line, err := namedVolumeMountDirective(volName, vm.MountPath, subPath, readOnly, "", userNS, vm.BindMountOptions)
 					if err != nil {
 						return nil, err
 					}
@@ -1010,7 +1030,7 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 					volumeSubPaths = addNamedVolumeSubPath(volumeSubPaths, namedVolumeSubPath{volumeName: volName, subPath: subPath})
 					break
 				}
-				b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", volName, vm.MountPath, volumeOptions(readOnly, "", userNS)))
+				b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", volName, vm.MountPath, volumeOptions(readOnly, "", userNS, vm.BindMountOptions)))
 			}
 		}
 	}

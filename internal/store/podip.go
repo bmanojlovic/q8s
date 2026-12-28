@@ -218,9 +218,9 @@ func (s *Store) podIPsInUseLocked(ns string, excludePod types.NamespacedName, ex
 		if key.Namespace != ns || key == excludePod {
 			continue
 		}
-		// A hostNetwork pod reports the node address; it is not on the
-		// namespace network and does not consume one of its addresses.
-		if pod.Spec.HostNetwork {
+		// A hostNetwork or isolated pod is not on the namespace network and
+		// does not consume one of its addresses.
+		if pod.Spec.HostNetwork || quadlet.PodNetworkIsolated(&pod.Spec) {
 			continue
 		}
 		if ip, ok := normalizeIPv4(pod.Status.PodIP); ok {
@@ -234,6 +234,9 @@ func (s *Store) podIPsInUseLocked(ns string, excludePod types.NamespacedName, ex
 	}
 	for key, job := range s.jobs {
 		if key.Namespace != ns || key.Name == excludeJob {
+			continue
+		}
+		if quadlet.PodNetworkIsolated(&job.Spec.Template.Spec) {
 			continue
 		}
 		if ip, ok := normalizeIPv4(job.Annotations[quadlet.AnnotationPodIP]); ok {

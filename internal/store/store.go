@@ -2034,6 +2034,9 @@ func (s *Store) UpdatePodIP(ns, name, ip string) {
 		if !ok {
 			return false, nil
 		}
+		if pod.Spec.HostNetwork || quadlet.PodNetworkIsolated(&pod.Spec) {
+			return s.bindPodToNodeLocked(pod, true), nil
+		}
 		if pod.Status.PodIP != "" {
 			return s.bindPodToNodeLocked(pod, true), nil
 		}

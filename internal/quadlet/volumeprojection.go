@@ -239,12 +239,15 @@ func volumeSourcePath(source, subPath string) string {
 // point at the per-workload directory. Both come from VolumeHostDir. A
 // subPath selects one entry below that directory, exactly as Kubernetes
 // resolves a ConfigMap or Secret subPath below the volume root.
-func writeVolumeSourceLine(b *strings.Builder, configDir, namespace, workload string, vol *corev1.Volume, mountPath, subPath string, userNS bool) {
+func writeVolumeSourceLine(b *strings.Builder, configDir, namespace, workload string, vol *corev1.Volume, mountPath, subPath string, userNS bool, bindOptions []string) {
+	if ValidateBindMountOptions("mount bindMountOptions", bindOptions) != nil {
+		return
+	}
 	dir, _ := VolumeHostDir(configDir, namespace, workload, vol)
 	if dir == "" {
 		return
 	}
-	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", volumeSourcePath(dir, subPath), mountPath, volumeOptions(true, "z", userNS)))
+	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", volumeSourcePath(dir, subPath), mountPath, volumeOptions(true, "z", userNS, bindOptions)))
 }
 
 // safePathElementRE matches a generated workload name (it may carry the "_"

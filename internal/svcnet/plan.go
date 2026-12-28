@@ -280,6 +280,9 @@ func endpointAddress(pod *corev1.Pod, subnet, hostEndpointIP string) string {
 	if pod.Spec.HostNetwork {
 		return hostEndpointIP
 	}
+	if pod.Spec.PodNetwork != nil && *pod.Spec.PodNetwork == corev1.PodNetworkIsolated {
+		return ""
+	}
 	return podIPv4(pod, subnet)
 }
 

@@ -136,9 +136,9 @@ func writeWorkloadMount(b *strings.Builder, workload WorkloadMount, c corev1.Con
 	nsMountPath := WorkloadMountPath + "/ns/" + workload.Namespace
 	nsDir := filepath.Join(workload.Dir, "ns", workload.Namespace)
 	sockDir := filepath.Join(workload.Dir, "sock")
-	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", nsDir, nsMountPath, volumeOptions(true, "z", userNS)))
-	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", sockDir, WorkloadSockMountPath, volumeOptions(true, "z", userNS)))
-	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", workload.BinDir, WorkloadBinMountPath, volumeOptions(true, "z", userNS)))
+	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", nsDir, nsMountPath, volumeOptions(true, "z", userNS, nil)))
+	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", sockDir, WorkloadSockMountPath, volumeOptions(true, "z", userNS, nil)))
+	b.WriteString(fmt.Sprintf("Volume=%s:%s%s\n", workload.BinDir, WorkloadBinMountPath, volumeOptions(true, "z", userNS, nil)))
 	if containerSetsEnv(c, workloadKubeconfigEnv) {
 		return nil
 	}

@@ -97,3 +97,59 @@ func NamedVolumeSubPaths(pod *corev1.Pod, container string, pvcMap map[string]*c
 	})
 	return sorted, nil
 }
+
+// EmptyDirVolumeMode is one emptyDir named volume and the permission bits its
+// directory should have. The pre hook applies the mode to the volume's
+// mountpoint before the container starts.
+type EmptyDirVolumeMode struct {
+	Volume string
+	Mode   int32
+}
+
+// EmptyDirVolumeModes returns the (volume, mode) pairs of the emptyDir volumes
+// with a mode set that one container mounts. An empty container selects every
+// container of the pod spec. owner overrides the emptyDir volume owner
+// component, matching NamedVolumeSubPaths. Pairs are unique and sorted by
+// volume name.
+func EmptyDirVolumeModes(pod *corev1.Pod, container string, owner ...string) ([]EmptyDirVolumeMode, error) {
+	if pod == nil {
+		return nil, fmt.Errorf("pod is required")
+	}
+	if err := ValidateEmptyDirModes(&pod.Spec); err != nil {
+		return nil, err
+	}
+	emptyDirOwner := emptyDirVolumeOwner(pod)
+	if len(owner) > 0 && owner[0] != "" {
+		emptyDirOwner = owner[0]
+	}
+	found := container == ""
+	seen := make(map[string]bool)
+	var modes []EmptyDirVolumeMode
+	for _, c := range AllContainers(&pod.Spec) {
+		if container != "" && c.Name != container {
+			continue
+		}
+		found = true
+		for _, vol := range pod.Spec.Volumes {
+			if vol.EmptyDir == nil || vol.EmptyDir.Mode == nil {
+				continue
+			}
+			for _, vm := range c.VolumeMounts {
+				if vm.Name != vol.Name || isEmptyDirShm(vol, vm.MountPath) {
+					continue
+				}
+				volumeName := EmptyDirVolumeName(pod.Namespace, emptyDirOwner, vol.Name)
+				if seen[volumeName] {
+					continue
+				}
+				seen[volumeName] = true
+				modes = append(modes, EmptyDirVolumeMode{Volume: volumeName, Mode: *vol.EmptyDir.Mode})
+			}
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("container %q is not part of pod %s/%s", container, pod.Namespace, pod.Name)
+	}
+	sort.SliceStable(modes, func(i, j int) bool { return modes[i].Volume < modes[j].Volume })
+	return modes, nil
+}

@@ -138,6 +138,18 @@ func ValidateContainerCapabilities(fieldPrefix string, c corev1.Container) error
 		if err := ValidateSELinuxOptions(selinuxFieldPrefix(fieldPrefix), c.SecurityContext.SELinuxOptions); err != nil {
 			return err
 		}
+		seccompField := "securityContext.seccompProfile"
+		cgroupField := "securityContext.cgroupOptions"
+		if fieldPrefix != "" {
+			seccompField = fieldPrefix + "." + seccompField
+			cgroupField = fieldPrefix + "." + cgroupField
+		}
+		if err := ValidateSeccompProfile(seccompField, c.SecurityContext.SeccompProfile); err != nil {
+			return err
+		}
+		if c.SecurityContext.CgroupOptions != nil {
+			return fmt.Errorf("%s: Unsupported value: cgroupOptions is not supported by q8s", cgroupField)
+		}
 	}
 	if c.SecurityContext == nil || c.SecurityContext.Capabilities == nil {
 		return nil
@@ -285,10 +297,16 @@ func MergeSELinuxOptions(podOpts, containerOpts *corev1.SELinuxOptions) *corev1.
 // options writes nothing, keeping its rendered unit and template hash
 // unchanged.
 func writeSELinuxOptions(b *strings.Builder, spec corev1.PodSpec, c corev1.Container) error {
+	if c.HostCgroupNamespace != nil && *c.HostCgroupNamespace && spec.HostUsers != nil && !*spec.HostUsers {
+		return fmt.Errorf("hostCgroupNamespace: must not be true when spec.hostUsers is false")
+	}
 	var podOpts *corev1.SELinuxOptions
 	if spec.SecurityContext != nil {
 		podOpts = spec.SecurityContext.SELinuxOptions
 		if err := ValidateSELinuxOptions("spec.securityContext.seLinuxOptions", podOpts); err != nil {
+			return err
+		}
+		if err := ValidateSeccompProfile("spec.securityContext.seccompProfile", spec.SecurityContext.SeccompProfile); err != nil {
 			return err
 		}
 	}

@@ -336,9 +336,22 @@ func validateNewEphemeralContainer(spec *corev1.PodSpec, previous []corev1.Ephem
 			return fmt.Errorf("%s.env[%d]: %v", field, i, err)
 		}
 	}
+	if c.HostCgroupNamespace != nil && *c.HostCgroupNamespace &&
+		spec.HostUsers != nil && !*spec.HostUsers {
+		return fmt.Errorf("%s.hostCgroupNamespace: Forbidden: must not be true when spec.hostUsers is false", field)
+	}
+	if c.HostCgroupNamespace != nil {
+		return fmt.Errorf("%s.hostCgroupNamespace: Unsupported value: hostCgroupNamespace is not allowed for ephemeral containers", field)
+	}
 	if c.SecurityContext != nil {
 		if c.SecurityContext.Privileged != nil && *c.SecurityContext.Privileged {
 			return fmt.Errorf("%s.securityContext.privileged: Forbidden: privileged is not supported by q8s for ephemeral containers", field)
+		}
+		if c.SecurityContext.CgroupOptions != nil {
+			return fmt.Errorf("%s.securityContext.cgroupOptions: Unsupported value: cgroupOptions is not supported by q8s", field)
+		}
+		if err := quadlet.ValidateSeccompProfile(field+".securityContext.seccompProfile", c.SecurityContext.SeccompProfile); err != nil {
+			return err
 		}
 		// kubectl debug's default "general" profile adds SYS_PTRACE so the
 		// debugger can inspect the target's processes. That one is allowed;

@@ -481,6 +481,10 @@ func (s *Server) hookActions(phase string) []hookAction {
 	switch phase {
 	case hookPhasePre:
 		return []hookAction{{
+			name:     "empty-dir-modes",
+			required: true,
+			run:      s.ensureEmptyDirModes,
+		}, {
 			name:     "named-volume-subpaths",
 			required: true,
 			run:      s.ensureNamedVolumeSubPathDirs,
@@ -795,6 +799,66 @@ func (s *Server) ensureNamedVolumeSubPathDirs(ctx context.Context, target hookTa
 		if err := s.ensureNamedVolumeSubPath(ctx, mount.Volume, mount.SubPath); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// ensureEmptyDirModes applies the emptyDir.mode permission bits to each
+// named Podman volume the unit's container mounts. An emptyDir volume has no
+// .volume unit, so the pre hook creates the volume with --ignore, reads its
+// mountpoint and sets the mode there before the container starts. Rootless
+// the volume directory belongs to a mapped uid, so chmod runs through
+// `podman unshare`, matching the subPath directory creation.
+func (s *Server) ensureEmptyDirModes(ctx context.Context, target hookTarget) error {
+	if target.Pod == nil {
+		return nil
+	}
+	modes, err := quadlet.EmptyDirVolumeModes(target.Pod, target.Container, target.emptyDirOwner)
+	if err != nil {
+		return err
+	}
+	for _, mode := range modes {
+		if err := s.ensureEmptyDirMode(ctx, mode.Volume, mode.Mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func emptyDirFileMode(mode int32) os.FileMode {
+	perm := os.FileMode(mode & 0777)
+	if mode&01000 != 0 {
+		perm |= os.ModeSticky
+	}
+	return perm
+}
+
+func (s *Server) ensureEmptyDirMode(ctx context.Context, volume string, mode int32) error {
+	if mode < 0 || mode > 01777 {
+		return fmt.Errorf("volume %s emptyDir mode %d is out of range", volume, mode)
+	}
+	if _, err := s.hookPodman(ctx, "volume", "create", "--ignore", volume); err != nil {
+		return fmt.Errorf("create volume %s: %w", volume, err)
+	}
+	out, err := s.hookPodman(ctx, "volume", "inspect", "--format", "{{.Mountpoint}}", volume)
+	if err != nil {
+		return fmt.Errorf("inspect volume %s: %w", volume, err)
+	}
+	mountpoint := strings.TrimSpace(string(out))
+	if mountpoint == "" {
+		return fmt.Errorf("volume %s has no mountpoint", volume)
+	}
+	if !filepath.IsAbs(mountpoint) {
+		return fmt.Errorf("volume %s mountpoint %q is not absolute", volume, mountpoint)
+	}
+	if s.hookRootless() {
+		if _, err := s.hookPodman(ctx, "unshare", "chmod", fmt.Sprintf("%04o", mode), mountpoint); err != nil {
+			return fmt.Errorf("chmod volume %s to %04o: %w", volume, mode, err)
+		}
+		return nil
+	}
+	if err := os.Chmod(mountpoint, emptyDirFileMode(mode)); err != nil {
+		return fmt.Errorf("chmod volume %s to %04o: %w", volume, mode, err)
 	}
 	return nil
 }

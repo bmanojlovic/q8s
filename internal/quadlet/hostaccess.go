@@ -31,6 +31,10 @@ func HostAccessReasons(spec corev1.PodSpec, annotations map[string]string) []str
 		}
 		reasons = append(reasons, addedCapabilityReasons(container,
 			fmt.Sprintf("spec.containers[%d]", i))...)
+		if container.HostCgroupNamespace != nil && *container.HostCgroupNamespace {
+			reasons = append(reasons,
+				fmt.Sprintf("spec.containers[%d].hostCgroupNamespace", i))
+		}
 	}
 	for i, container := range spec.InitContainers {
 		if containerPrivileged(container) {
@@ -39,6 +43,17 @@ func HostAccessReasons(spec corev1.PodSpec, annotations map[string]string) []str
 		}
 		reasons = append(reasons, addedCapabilityReasons(container,
 			fmt.Sprintf("spec.initContainers[%d]", i))...)
+		if container.HostCgroupNamespace != nil && *container.HostCgroupNamespace {
+			reasons = append(reasons,
+				fmt.Sprintf("spec.initContainers[%d].hostCgroupNamespace", i))
+		}
+	}
+	for i := range spec.EphemeralContainers {
+		container := &spec.EphemeralContainers[i]
+		if container.HostCgroupNamespace != nil && *container.HostCgroupNamespace {
+			reasons = append(reasons,
+				fmt.Sprintf("spec.ephemeralContainers[%d].hostCgroupNamespace", i))
+		}
 	}
 	for i, vol := range spec.Volumes {
 		if vol.HostPath != nil {

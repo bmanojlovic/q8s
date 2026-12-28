@@ -248,6 +248,9 @@ func validateDownwardAPIVolumeItems(field string, defaultMode *int32, items []co
 	for i := range items {
 		item := &items[i]
 		itemField := fmt.Sprintf("%s.items[%d]", field, i)
+		if item.User != nil {
+			return fmt.Errorf("%s.user: Unsupported value: file ownership of projected volumes is not supported by q8s", itemField)
+		}
 		if _, err := quadlet.ProjectedVolumeItemPath(item.Path); err != nil {
 			return fmt.Errorf("%s.path: Invalid value: %q: %v", itemField, item.Path, err)
 		}
@@ -322,7 +325,7 @@ func cronJobPodSpecValidation(spec *corev1.PodSpec) podSpecValidation {
 		downwardFieldMetadataName: "the pod name of a CronJob run is only known when the run starts",
 		downwardFieldMetadataUID:  "the pod UID of a CronJob run is only known when the run starts",
 	}
-	if spec == nil || !spec.HostNetwork {
+	if spec == nil || (!spec.HostNetwork && !quadlet.PodNetworkIsolated(spec)) {
 		reason := "the pod address of a CronJob run is only known when the run starts"
 		denied[downwardFieldPodIP] = reason
 		denied[downwardFieldPodIPs] = reason
@@ -463,6 +466,12 @@ func (s *Server) downwardEnvFactsForPod(pod *corev1.Pod) downwardEnvFacts {
 		facts.nodeName = nodeName()
 	}
 	facts.setHostIPs(pod.Status.HostIP, pod.Status.HostIPs)
+	if quadlet.PodNetworkIsolated(&pod.Spec) {
+		facts.podIP = ""
+		facts.podIPs = nil
+		facts.podIPKnown = true
+		return facts
+	}
 	fallback := ""
 	if pod.Spec.HostNetwork {
 		fallback = getInternalIP()
@@ -494,6 +503,12 @@ func downwardEnvFactsForJob(job *batchv1.Job) downwardEnvFacts {
 		serviceAccount: downwardServiceAccount(template.Spec.ServiceAccountName),
 	}
 	facts.setNodeIPs()
+	if quadlet.PodNetworkIsolated(&template.Spec) {
+		facts.podIP = ""
+		facts.podIPs = nil
+		facts.podIPKnown = true
+		return facts
+	}
 	fallback := ""
 	ip := ""
 	if template.Spec.HostNetwork {
@@ -520,6 +535,10 @@ func downwardEnvFactsForCronJob(cj *batchv1.CronJob) downwardEnvFacts {
 	facts.setNodeIPs()
 	if template.Spec.HostNetwork {
 		facts.setPodIPs("", nil, getInternalIP())
+	} else if quadlet.PodNetworkIsolated(&template.Spec) {
+		facts.podIP = ""
+		facts.podIPs = nil
+		facts.podIPKnown = true
 	}
 	return facts
 }

@@ -147,12 +147,33 @@ func httpProbeHealthCmd(c corev1.Container, kind string, get *corev1.HTTPGetActi
 	return jsonExecCommand(args)
 }
 
+// validateHTTPGetProtocol rejects protocol values the in-container probe
+// script cannot honor. HTTP1 and an unset protocol use the existing HTTP/1.1
+// client path; HTTP2 cannot be guaranteed by curl, wget or python3, and any
+// other value is invalid.
+func validateHTTPGetProtocol(kind string, protocol *corev1.HTTPProtocol) error {
+	if protocol == nil {
+		return nil
+	}
+	switch *protocol {
+	case corev1.HTTPProtocolHTTP1:
+		return nil
+	case corev1.HTTPProtocolHTTP2:
+		return fmt.Errorf("%s: httpGet protocol %q is not supported by q8s: the in-container probe cannot guarantee HTTP/2", kind, *protocol)
+	default:
+		return fmt.Errorf("%s: httpGet protocol %q is not supported by q8s: only HTTP1 is supported", kind, *protocol)
+	}
+}
+
 // HTTPGetArgv builds the argv of an httpGet probe or lifecycle hook. It is the
 // single definition shared by probes and lifecycle hooks: the command is an sh
 // script that runs inside the container, so a hook has the same client
 // requirements (curl, else wget, else python3) and the same validation as a
 // probe. kind prefixes validation errors with the field name.
 func HTTPGetArgv(c corev1.Container, kind string, get *corev1.HTTPGetAction) ([]string, error) {
+	if err := validateHTTPGetProtocol(kind, get.Protocol); err != nil {
+		return nil, err
+	}
 	port, err := resolveProbePort(c, get.Port)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", kind, err)

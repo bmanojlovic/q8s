@@ -115,9 +115,30 @@ func validateLabelSelector(field string, selector *metav1.LabelSelector) error {
 	return nil
 }
 
+// validateDeploymentScheduling rejects Deployment gang scheduling, which has
+// no meaning on q8s's single node.
+func validateDeploymentScheduling(dep *appsv1.Deployment) error {
+	if dep != nil && dep.Spec.Scheduling != nil {
+		return fmt.Errorf("spec.scheduling: Unsupported value: gang scheduling is not supported by q8s on a single node")
+	}
+	return nil
+}
+
+// validateJobScheduling rejects Job gang scheduling, which has no meaning on
+// q8s's single node.
+func validateJobScheduling(field string, scheduling *batchv1.JobSchedulingConfiguration) error {
+	if scheduling != nil {
+		return fmt.Errorf("%s.scheduling: Unsupported value: gang scheduling is not supported by q8s on a single node", field)
+	}
+	return nil
+}
+
 // validateDeploymentLabels validates the labels and selector q8s stores for a
-// Deployment, including the pod template metadata.
+// Deployment, including the pod template metadata, and rejects gang scheduling.
 func validateDeploymentLabels(dep *appsv1.Deployment) error {
+	if err := validateDeploymentScheduling(dep); err != nil {
+		return err
+	}
 	if err := validateLabels("metadata.labels", dep.Labels); err != nil {
 		return err
 	}
@@ -127,8 +148,12 @@ func validateDeploymentLabels(dep *appsv1.Deployment) error {
 	return validateLabels("spec.template.metadata.labels", dep.Spec.Template.Labels)
 }
 
-// validateJobLabels validates the labels and selector q8s stores for a Job.
+// validateJobLabels validates the labels and selector q8s stores for a Job and
+// rejects gang scheduling.
 func validateJobLabels(job *batchv1.Job) error {
+	if err := validateJobScheduling("spec", job.Spec.Scheduling); err != nil {
+		return err
+	}
 	if err := validateLabels("metadata.labels", job.Labels); err != nil {
 		return err
 	}
@@ -139,8 +164,12 @@ func validateJobLabels(job *batchv1.Job) error {
 }
 
 // validateCronJobLabels validates the labels and selectors q8s stores for a
-// CronJob, including both metadata levels and the pod template.
+// CronJob, including both metadata levels and the pod template, and rejects
+// gang scheduling in the Job template.
 func validateCronJobLabels(cj *batchv1.CronJob) error {
+	if err := validateJobScheduling("spec.jobTemplate.spec", cj.Spec.JobTemplate.Spec.Scheduling); err != nil {
+		return err
+	}
 	if err := validateLabels("metadata.labels", cj.Labels); err != nil {
 		return err
 	}
@@ -180,6 +209,9 @@ func validateVolumes(spec *corev1.PodSpec, denied map[string]string) error {
 	if spec == nil {
 		return nil
 	}
+	if err := quadlet.ValidateEmptyDirModes(spec); err != nil {
+		return err
+	}
 	for i, vol := range spec.Volumes {
 		// The volume name becomes a host path element (emptyDir volumes and
 		// projected Secret/ConfigMap directories), so it must be a safe label
@@ -191,16 +223,21 @@ func validateVolumes(spec *corev1.PodSpec, denied map[string]string) error {
 		typ := volumeSourceType(vol)
 		switch typ {
 		case "persistentVolumeClaim", "configMap", "secret", "emptyDir", "hostPath", "projected", "downwardAPI":
+		case "image":
+			if volumeMountHasBindMountOptions(spec, vol.Name) {
+				return fmt.Errorf("spec.volumes[%d].image: Unsupported value: bindMountOptions is not supported with image volumes", i)
+			}
+			fallthrough
 		default:
 			return fmt.Errorf("spec.volumes[%d]: Unsupported value: %s: q8s supports persistentVolumeClaim, configMap, secret, emptyDir, hostPath (administrators only), projected and downwardAPI volumes", i, typ)
 		}
 		switch {
 		case vol.Secret != nil:
-			if err := validateVolumeProjection(fmt.Sprintf("spec.volumes[%d].secret", i), vol.Secret.DefaultMode, vol.Secret.Items); err != nil {
+			if err := validateVolumeProjection(fmt.Sprintf("spec.volumes[%d].secret", i), vol.Secret.DefaultMode, vol.Secret.DefaultUser, vol.Secret.Items); err != nil {
 				return err
 			}
 		case vol.ConfigMap != nil:
-			if err := validateVolumeProjection(fmt.Sprintf("spec.volumes[%d].configMap", i), vol.ConfigMap.DefaultMode, vol.ConfigMap.Items); err != nil {
+			if err := validateVolumeProjection(fmt.Sprintf("spec.volumes[%d].configMap", i), vol.ConfigMap.DefaultMode, vol.ConfigMap.DefaultUser, vol.ConfigMap.Items); err != nil {
 				return err
 			}
 		case vol.Projected != nil:
@@ -208,6 +245,9 @@ func validateVolumes(spec *corev1.PodSpec, denied map[string]string) error {
 				return err
 			}
 		case vol.DownwardAPI != nil:
+			if vol.DownwardAPI.DefaultUser != nil {
+				return fmt.Errorf("spec.volumes[%d].downwardAPI.defaultUser: Unsupported value: file ownership of projected volumes is not supported by q8s", i)
+			}
 			if err := validateDownwardAPIVolumeItems(fmt.Sprintf("spec.volumes[%d].downwardAPI", i), vol.DownwardAPI.DefaultMode, vol.DownwardAPI.Items, spec, denied); err != nil {
 				return err
 			}
@@ -218,6 +258,19 @@ func validateVolumes(spec *corev1.PodSpec, denied map[string]string) error {
 		}
 	}
 	return validateVolumeMountSubPaths(spec)
+}
+
+// volumeMountHasBindMountOptions reports whether any container mount of the
+// named volume asks for bindMountOptions.
+func volumeMountHasBindMountOptions(spec *corev1.PodSpec, volume string) bool {
+	for _, c := range quadlet.AllContainers(spec) {
+		for _, vm := range c.VolumeMounts {
+			if vm.Name == volume && len(vm.BindMountOptions) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // validateConfigObjectName accepts a Kubernetes DNS subdomain name, the form
@@ -243,9 +296,28 @@ func validateProjectedVolumeSource(field string, source *corev1.ProjectedVolumeS
 	if source.DefaultMode != nil && (*source.DefaultMode < 0 || *source.DefaultMode > 0777) {
 		return fmt.Errorf("%s.defaultMode: Invalid value: %d: must be between 0 and 0777", field, *source.DefaultMode)
 	}
+	if source.DefaultUser != nil {
+		return fmt.Errorf("%s.defaultUser: Unsupported value: file ownership of projected volumes is not supported by q8s", field)
+	}
 	for i := range source.Sources {
 		projection := &source.Sources[i]
 		sourceField := fmt.Sprintf("%s.sources[%d]", field, i)
+		if projection.ConfigMap != nil {
+			for j, item := range projection.ConfigMap.Items {
+				if item.User != nil {
+					return fmt.Errorf("%s.configMap.items[%d].user: Unsupported value: file ownership of projected volumes is not supported by q8s", sourceField, j)
+				}
+			}
+		}
+		if projection.ServiceAccountToken != nil && projection.ServiceAccountToken.User != nil {
+			return fmt.Errorf("%s.serviceAccountToken.user: Unsupported value: file ownership of projected volumes is not supported by q8s", sourceField)
+		}
+		if projection.ClusterTrustBundle != nil && projection.ClusterTrustBundle.User != nil {
+			return fmt.Errorf("%s.clusterTrustBundle.user: Unsupported value: file ownership of projected volumes is not supported by q8s", sourceField)
+		}
+		if projection.PodCertificate != nil && projection.PodCertificate.User != nil {
+			return fmt.Errorf("%s.podCertificate.user: Unsupported value: file ownership of projected volumes is not supported by q8s", sourceField)
+		}
 		set := 0
 		for _, present := range []bool{
 			projection.Secret != nil,
@@ -270,14 +342,14 @@ func validateProjectedVolumeSource(field string, source *corev1.ProjectedVolumeS
 			if err := validateConfigObjectName(sourceField+".secret.name", projection.Secret.Name); err != nil {
 				return err
 			}
-			if err := validateVolumeProjection(sourceField+".secret", nil, projection.Secret.Items); err != nil {
+			if err := validateVolumeProjection(sourceField+".secret", nil, nil, projection.Secret.Items); err != nil {
 				return err
 			}
 		case projection.ConfigMap != nil:
 			if err := validateConfigObjectName(sourceField+".configMap.name", projection.ConfigMap.Name); err != nil {
 				return err
 			}
-			if err := validateVolumeProjection(sourceField+".configMap", nil, projection.ConfigMap.Items); err != nil {
+			if err := validateVolumeProjection(sourceField+".configMap", nil, nil, projection.ConfigMap.Items); err != nil {
 				return err
 			}
 		case projection.DownwardAPI != nil:
@@ -344,6 +416,12 @@ func validateVolumeMountSubPaths(spec *corev1.PodSpec) error {
 		for i, c := range target.list {
 			for j, vm := range c.VolumeMounts {
 				field := fmt.Sprintf("%s[%d].volumeMounts[%d]", target.field, i, j)
+				if err := quadlet.ValidateBindMountOptions(field+".bindMountOptions", vm.BindMountOptions); err != nil {
+					return err
+				}
+				if vol, ok := volumes[vm.Name]; ok && vol.Image != nil && len(vm.BindMountOptions) > 0 {
+					return fmt.Errorf("%s.bindMountOptions: Forbidden: bindMountOptions is not supported with image volumes", field)
+				}
 				if vm.SubPathExpr != "" {
 					return fmt.Errorf("%s.subPathExpr: Unsupported value: %q: subPathExpr is not supported", field, vm.SubPathExpr)
 				}
@@ -375,12 +453,18 @@ func validateVolumeMountSubPaths(spec *corev1.PodSpec) error {
 // as files below a projected per-workload directory. Kubernetes rejects the
 // same shapes. The generator and the file writer would otherwise refuse them
 // later, after the object was already accepted.
-func validateVolumeProjection(field string, defaultMode *int32, items []corev1.KeyToPath) error {
+func validateVolumeProjection(field string, defaultMode *int32, defaultUser *int64, items []corev1.KeyToPath) error {
 	if defaultMode != nil && (*defaultMode < 0 || *defaultMode > 0777) {
 		return fmt.Errorf("%s.defaultMode: Invalid value: %d: must be between 0 and 0777", field, *defaultMode)
 	}
+	if defaultUser != nil {
+		return fmt.Errorf("%s.defaultUser: Unsupported value: file ownership of projected volumes is not supported by q8s", field)
+	}
 	for j, item := range items {
 		itemField := fmt.Sprintf("%s.items[%d]", field, j)
+		if item.User != nil {
+			return fmt.Errorf("%s.user: Unsupported value: file ownership of projected volumes is not supported by q8s", itemField)
+		}
 		if _, err := quadlet.ProjectedVolumeItemPath(item.Path); err != nil {
 			return fmt.Errorf("%s.path: Invalid value: %q: %v", itemField, item.Path, err)
 		}
@@ -898,6 +982,12 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec, values ...podSpecVa
 	if err := validateHostNetworkHostPorts(validation.fieldPath, spec); err != nil {
 		return err
 	}
+	if err := validatePodNetwork(validation.fieldPath, spec); err != nil {
+		return err
+	}
+	if err := validatePodEvictionResponders(validation.fieldPath, spec); err != nil {
+		return err
+	}
 	if err := validateContainerRestartPolicies(kind, spec); err != nil {
 		return err
 	}
@@ -1010,6 +1100,9 @@ func validatePodCapabilities(fieldPath string, spec *corev1.PodSpec) error {
 		if err := quadlet.ValidateSELinuxOptions(fieldPath+".securityContext.seLinuxOptions", spec.SecurityContext.SELinuxOptions); err != nil {
 			return err
 		}
+		if err := quadlet.ValidateSeccompProfile(fieldPath+".securityContext.seccompProfile", spec.SecurityContext.SeccompProfile); err != nil {
+			return err
+		}
 	}
 	targets := []struct {
 		field string
@@ -1023,6 +1116,10 @@ func validatePodCapabilities(fieldPath string, spec *corev1.PodSpec) error {
 			field := fmt.Sprintf("%s[%d]", target.field, i)
 			if err := quadlet.ValidateContainerCapabilities(field, target.list[i]); err != nil {
 				return err
+			}
+			if target.list[i].HostCgroupNamespace != nil && *target.list[i].HostCgroupNamespace &&
+				spec.HostUsers != nil && !*spec.HostUsers {
+				return fmt.Errorf("%s.hostCgroupNamespace: Forbidden: must not be true when spec.hostUsers is false", field)
 			}
 		}
 	}
@@ -1052,6 +1149,100 @@ func validateWorkloadMountConflict(kind string, spec *corev1.PodSpec) error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// validatePodNetwork applies the Kubernetes podNetwork rules. Default behaves
+// as today, Isolated renders Network=none and cannot use hostPort or httpGet
+// probes or lifecycle handlers, any other value is rejected, and the field
+// must be unset with hostNetwork.
+func validatePodNetwork(fieldPath string, spec *corev1.PodSpec) error {
+	if spec == nil || spec.PodNetwork == nil {
+		return nil
+	}
+	value := *spec.PodNetwork
+	if value != corev1.PodNetworkDefault && value != corev1.PodNetworkIsolated {
+		return fmt.Errorf("%s.podNetwork: Unsupported value: %q: must be Default or Isolated", fieldPath, value)
+	}
+	if spec.HostNetwork {
+		return fmt.Errorf("%s.podNetwork: Forbidden: podNetwork must be unset when hostNetwork is true", fieldPath)
+	}
+	if value != corev1.PodNetworkIsolated {
+		return nil
+	}
+	containers := []struct {
+		field string
+		list  []corev1.Container
+	}{
+		{"containers", spec.Containers},
+		{"initContainers", spec.InitContainers},
+	}
+	for _, group := range containers {
+		for i := range group.list {
+			c := &group.list[i]
+			for j, port := range c.Ports {
+				if port.HostPort != 0 {
+					return fmt.Errorf("%s.%s[%d].ports[%d].hostPort: Forbidden: hostPort is not allowed when podNetwork is Isolated",
+						fieldPath, group.field, i, j)
+				}
+			}
+			probes := []struct {
+				name  string
+				probe *corev1.Probe
+			}{
+				{"livenessProbe", c.LivenessProbe},
+				{"readinessProbe", c.ReadinessProbe},
+				{"startupProbe", c.StartupProbe},
+			}
+			for _, item := range probes {
+				if item.probe != nil && item.probe.HTTPGet != nil {
+					return fmt.Errorf("%s.%s[%d].%s.httpGet: Forbidden: httpGet probes are not allowed when podNetwork is Isolated",
+						fieldPath, group.field, i, item.name)
+				}
+			}
+			if c.Lifecycle != nil {
+				handlers := []struct {
+					name    string
+					handler *corev1.LifecycleHandler
+				}{
+					{"postStart", c.Lifecycle.PostStart},
+					{"preStop", c.Lifecycle.PreStop},
+				}
+				for _, item := range handlers {
+					if item.handler != nil && item.handler.HTTPGet != nil {
+						return fmt.Errorf("%s.%s[%d].lifecycle.%s.httpGet: Forbidden: httpGet lifecycle handlers are not allowed when podNetwork is Isolated",
+							fieldPath, group.field, i, item.name)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// podNetworkValue returns the effective pod network value; nil behaves as
+// Default, as in Kubernetes.
+func podNetworkValue(network *corev1.PodNetwork) corev1.PodNetwork {
+	if network == nil {
+		return corev1.PodNetworkDefault
+	}
+	return *network
+}
+
+// validatePodNetworkImmutable rejects a change to spec.podNetwork on an
+// existing Pod. nil and Default are the same effective value.
+func validatePodNetworkImmutable(old, next *corev1.PodNetwork) error {
+	if podNetworkValue(old) != podNetworkValue(next) {
+		return fmt.Errorf("spec.podNetwork: Invalid value: %q: field is immutable", podNetworkValue(next))
+	}
+	return nil
+}
+
+// validatePodEvictionResponders rejects the 1.38 evictionResponders field.
+func validatePodEvictionResponders(fieldPath string, spec *corev1.PodSpec) error {
+	if spec != nil && len(spec.EvictionResponders) > 0 {
+		return fmt.Errorf("%s.evictionResponders: Unsupported value: evictionResponders is not supported by q8s", fieldPath)
 	}
 	return nil
 }

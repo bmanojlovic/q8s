@@ -107,6 +107,16 @@ func (s *Server) ensurePodIPWithin(ns, name string, wait time.Duration) (*corev1
 		}
 		return updated, true
 	}
+	if quadlet.PodNetworkIsolated(&pod.Spec) {
+		if podIPFromStatus(pod) != "" {
+			pod.Status.PodIP = ""
+			pod.Status.PodIPs = nil
+			if updated, err := s.config.Store.UpdatePod(pod); err == nil {
+				return updated, true
+			}
+		}
+		return pod, true
+	}
 	if attachAllNetworks(pod) {
 		// An attach-all pod keeps its existing pinning: the last usable
 		// address on each namespace network, its own included. Its
@@ -343,7 +353,7 @@ func (s *Server) ensureJobPodIP(job *batchv1.Job) (*batchv1.Job, bool) {
 		fmt.Printf("pod IP %s/%s: %v\n", job.Namespace, job.Name, err)
 		return job, false
 	}
-	if stored.Spec.Template.Spec.HostNetwork {
+	if stored.Spec.Template.Spec.HostNetwork || quadlet.PodNetworkIsolated(&stored.Spec.Template.Spec) {
 		// No namespace network address. Drop a stale allocation so another
 		// workload can use it.
 		if stored.Annotations[quadlet.AnnotationPodIP] != "" {
@@ -484,6 +494,11 @@ func (s *Server) previewPodIP(pod *corev1.Pod) {
 				pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
 			}
 		}
+		return
+	}
+	if quadlet.PodNetworkIsolated(&pod.Spec) {
+		pod.Status.PodIP = ""
+		pod.Status.PodIPs = nil
 		return
 	}
 	if podIPFromStatus(pod) != "" {

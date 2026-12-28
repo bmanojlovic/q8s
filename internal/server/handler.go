@@ -1356,6 +1356,10 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if err := validatePodNetworkImmutable(pod.Spec.PodNetwork, patched.Spec.PodNetwork); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
 		if err := s.podHostPortConflict(&patched); err != nil {
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
@@ -3671,6 +3675,10 @@ func (s *Server) handleDeploymentScale(w http.ResponseWriter, r *http.Request, n
 			}
 		}
 		defaultDeployment(dep)
+		if err := validateDeploymentScheduling(dep); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
 		if err := validatePodAnnotations("deployment", &dep.Spec.Template.Spec, dep.Spec.Template.Labels, dep.Spec.Template.Annotations, deploymentReplicas(dep)); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return

@@ -144,6 +144,25 @@ log reader with `type: container_logreader_t` needs a privileged namespace or
 an exempt caller. On a host without SELinux the label is ignored, as the
 container runtime does in Kubernetes.
 
+## Kubernetes 1.38 pod fields
+
+Implemented fields:
+
+- `spec.podNetwork`: `Default` or `Isolated`; `Isolated` renders `Network=none`, gets no pod IP or Service endpoints, forbids `hostPort`, httpGet probes and httpGet lifecycle handlers, must be unset with `hostNetwork`, and is immutable on Pods.
+- `containers[].hostCgroupNamespace` and `initContainers[].hostCgroupNamespace`: `true` renders `PodmanArgs=--cgroupns=host`, `false` renders `PodmanArgs=--cgroupns=private`, and unset renders nothing. `true` is host access (Pod Security `baseline` forbids it) and cannot be `true` when `spec.hostUsers` is `false`; ephemeral containers reject the field.
+- `volumeMounts[].bindMountOptions`: accepts exactly `noexec`, `nodev` and `nosuid` without duplicates, appended to the generated `Volume=` or `Mount=` options; rejected for image volumes.
+- `emptyDir.mode`: accepts permission bits from `0` to `01777` and applies them to the named emptyDir volume mountpoint in the pre hook; rejected for the memory-backed emptyDir mounted at `/dev/shm`.
+- `httpGet.protocol` on probes and lifecycle handlers: unset or `HTTP1` works as before, `HTTP2` is rejected because the in-container probe cannot guarantee HTTP/2, and any other value is rejected.
+- Node `status.nodeInfo.runningInUserNamespace`: `true` when q8s runs rootless and `false` rootful.
+
+Rejected with 422:
+
+- `defaultUser` and item or projection `user` fields on `configMap`, `secret`, `downwardAPI` and `projected` volumes: file ownership of projected volumes is not supported by q8s.
+- `securityContext.cgroupOptions` on containers, init containers and ephemeral containers: cgroupOptions is not supported by q8s.
+- `securityContext.seccompProfile.type: OCI` and `securityContext.seccompProfile.oci`: OCI seccomp profiles are not supported by q8s. Other seccomp profile values are accepted and ignored as before.
+- `spec.evictionResponders`: evictionResponders is not supported by q8s.
+- Deployment `spec.scheduling` and Job `spec.scheduling` (and CronJob `spec.jobTemplate.spec.scheduling`): gang scheduling is not supported by q8s on a single node.
+
 ## core/v1
 
 | Resource | kubectl verbs | Notes |
@@ -180,7 +199,10 @@ changes the rendered container, such as `q8s.io/ulimits` or
 
 The single synthetic node reports the pod network in `spec.podCIDR` and the
 one-entry list `spec.podCIDRs` (Kubernetes allows at most one CIDR per IP
-family). The value is derived from the subnets of the existing `q8s-{ns}`
+family). `status.nodeInfo.runningInUserNamespace` is `true` when q8s runs
+rootless and `false` when it runs rootful. The node does not fill
+`status.runtimeHandlers`, so no runtime handler feature flags are reported.
+The CIDR value is derived from the subnets of the existing `q8s-{ns}`
 namespace networks:
 
 - If podman's `containers.conf` sets `default_subnet_pools` (or the older

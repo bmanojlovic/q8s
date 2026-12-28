@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
+	"q8s/internal/systemd"
 )
 
 // nodeWatchRefreshInterval bounds how often an active node watch rebuilds the
@@ -226,7 +227,7 @@ func (s *Server) nodeDocument() map[string]interface{} {
 				{"type": "Hostname", "address": hostname},
 				{"type": "InternalIP", "address": internalIP},
 			},
-			"nodeInfo": map[string]string{
+			"nodeInfo": map[string]interface{}{
 				"machineID":               getMachineID(),
 				"systemUUID":              getMachineID(),
 				"bootID":                  getBootID(),
@@ -237,6 +238,7 @@ func (s *Server) nodeDocument() map[string]interface{} {
 				"kubeProxyVersion":        kubeletVersion,
 				"operatingSystem":         runtime.GOOS,
 				"architecture":            machineArch,
+				"runningInUserNamespace":  s.config.Mode == systemd.ModeRootless,
 			},
 			"capacity":    capacity,
 			"allocatable": allocatable,

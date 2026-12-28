@@ -305,9 +305,11 @@ func (s *Server) jobPodObjectFor(job *batchv1.Job, run *cronruns.Run) *corev1.Po
 			pod.Status.PodIP = nodeIP
 			pod.Status.PodIPs = []corev1.PodIP{{IP: nodeIP}}
 		}
-	} else if ip, ok := normalizePodIPv4(job.Annotations[quadlet.AnnotationPodIP]); ok {
-		pod.Status.PodIP = ip
-		pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
+	} else if !quadlet.PodNetworkIsolated(&pod.Spec) {
+		if ip, ok := normalizePodIPv4(job.Annotations[quadlet.AnnotationPodIP]); ok {
+			pod.Status.PodIP = ip
+			pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
+		}
 	}
 
 	// A Job with init containers shows their state even before the app unit
