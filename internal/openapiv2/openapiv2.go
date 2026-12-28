@@ -8,8 +8,13 @@ import (
 )
 
 // ObjectMetaRef is the definition Kubernetes publishes for an object's
-// metadata.
+// metadata in Swagger 2.0.
 const ObjectMetaRef = "#/definitions/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"
+
+// ObjectMetaRefV3 is the OpenAPI v3 component reference for the same schema.
+const ObjectMetaRefV3 = "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"
+
+const componentsPrefixV3 = "#/components/schemas/"
 
 // Version is one served version of a CRD and the openAPIV3Schema declared for
 // it. Schema is nil when the version declares no schema.
@@ -62,6 +67,16 @@ func reverseDNSLabels(group string) string {
 // added, with metadata pointing at ObjectMeta. A nil schema becomes an object
 // that preserves unknown fields.
 func Add(defs map[string]map[string]interface{}, group, version, kind string, schema map[string]interface{}, withTypeMeta bool) error {
+	return add(defs, group, version, kind, schema, withTypeMeta, "#/definitions/", ObjectMetaRef)
+}
+
+// AddV3 adds the OpenAPI v3 component schemas for one served CRD version.
+// The schema handling matches Add; only the component reference URI differs.
+func AddV3(defs map[string]map[string]interface{}, group, version, kind string, schema map[string]interface{}, withTypeMeta bool) error {
+	return add(defs, group, version, kind, schema, withTypeMeta, componentsPrefixV3, ObjectMetaRefV3)
+}
+
+func add(defs map[string]map[string]interface{}, group, version, kind string, schema map[string]interface{}, withTypeMeta bool, refPrefix, objectMetaRef string) error {
 	if group == "" || version == "" || kind == "" {
 		return fmt.Errorf("openapiv2: group, version and kind are required")
 	}
@@ -73,18 +88,18 @@ func Add(defs map[string]map[string]interface{}, group, version, kind string, sc
 	}
 	SanitizeSchema(schema)
 	if withTypeMeta {
-		addTypeMeta(schema)
+		addTypeMeta(schema, objectMetaRef)
 	}
 	schema["x-kubernetes-group-version-kind"] = []interface{}{map[string]interface{}{
 		"group": group, "version": version, "kind": kind,
 	}}
 	name := DefinitionName(group, version, kind)
 	defs[name] = schema
-	defs[name+"List"] = listDefinition(name, group, version, kind+"List")
+	defs[name+"List"] = listDefinition(name, group, version, kind+"List", refPrefix)
 	return nil
 }
 
-func addTypeMeta(schema map[string]interface{}) {
+func addTypeMeta(schema map[string]interface{}, objectMetaRef string) {
 	properties, _ := schema["properties"].(map[string]interface{})
 	if properties == nil {
 		properties = map[string]interface{}{}
@@ -92,10 +107,10 @@ func addTypeMeta(schema map[string]interface{}) {
 	}
 	properties["apiVersion"] = map[string]interface{}{"type": "string"}
 	properties["kind"] = map[string]interface{}{"type": "string"}
-	properties["metadata"] = map[string]interface{}{"$ref": ObjectMetaRef}
+	properties["metadata"] = map[string]interface{}{"$ref": objectMetaRef}
 }
 
-func listDefinition(name, group, version, kind string) map[string]interface{} {
+func listDefinition(name, group, version, kind, refPrefix string) map[string]interface{} {
 	return map[string]interface{}{
 		"type": "object",
 		"x-kubernetes-group-version-kind": []interface{}{map[string]interface{}{
@@ -107,7 +122,7 @@ func listDefinition(name, group, version, kind string) map[string]interface{} {
 			"metadata":   map[string]interface{}{"type": "object"},
 			"items": map[string]interface{}{
 				"type":  "array",
-				"items": map[string]interface{}{"$ref": "#/definitions/" + name},
+				"items": map[string]interface{}{"$ref": refPrefix + name},
 			},
 		},
 	}

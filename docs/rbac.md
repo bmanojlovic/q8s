@@ -89,6 +89,9 @@ The following requests are open to every authenticated user:
 - discovery: `GET /api`, `/api/v1`, `/apis`, `/apis/<group>`,
   `/apis/<group>/<version>`, `/version`, `/healthz`, `/openapi/v2` and
   `/openapi/v3/...`; nothing else under `/api` or `/apis` counts as discovery
+  (OpenAPI v3 is served per group-version like kube-apiserver; the deviation
+  is that `metrics.k8s.io` has no v3 document since it has no v2 definitions
+  either)
 - `SelfSubjectAccessReview`, `SelfSubjectRulesReview` and
   `SelfSubjectReview` creation
 

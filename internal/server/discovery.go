@@ -544,13 +544,6 @@ func (s *Server) handleOpenAPIv2(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
-// handleOpenAPIv3 returns 404 so kubectl falls back to the v2 endpoint.
-// Serving our v3 with 406 caused per-group schema fetches to fail without
-// retry; 404 is the clean "not supported" signal kubectl handles gracefully.
-func (s *Server) handleOpenAPIv3(w http.ResponseWriter, r *http.Request) {
-	http.NotFound(w, r)
-}
-
 // getMemoryCapacity reads total system memory from /proc/meminfo and returns
 // it in Ki (kibibytes) as a Kubernetes resource quantity string.
 func getMemoryCapacity() string {

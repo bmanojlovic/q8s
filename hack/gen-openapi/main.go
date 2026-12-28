@@ -1,18 +1,22 @@
 // Command gen-openapi regenerates the API schema files embedded by q8s:
 //
 //	internal/server/openapi_v2.json  trimmed Swagger 2.0 document
+//	internal/server/openapi_v3.json  trimmed OpenAPI v3 documents per group-version
 //	internal/server/crds.json        the read-only Traefik CRD list
 //
 // The upstream inputs are not committed. Fetch the swagger document that
-// matches the k8s.io/api version in go.mod, plus the Traefik CRD YAML, and run:
+// matches the k8s.io/api version in go.mod, the OpenAPI v3 files for the same
+// Kubernetes release, plus the Traefik CRD YAML, and run:
 //
 //	go run ./hack/gen-openapi \
 //	    -swagger /path/to/k8s-v1.38.0-swagger.json \
+//	    -v3dir /path/to/openapi/v3 \
 //	    -crds /path/to/traefik-v3.6-crds.yml
 //
 // -crds is optional. Without it the existing crds.json is read to keep the
 // Traefik definitions in openapi_v2.json, and crds.json itself is left alone;
-// only openapi_v2.json is regenerated.
+// only openapi_v2.json is regenerated. -v3dir is also optional; without it
+// openapi_v3.json is left alone.
 //
 // When bumping k8s.io/api, download the matching
 // https://github.com/kubernetes/kubernetes/blob/<tag>/api/openapi-spec/swagger.json
@@ -31,6 +35,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -114,8 +119,10 @@ var wantedCRDs = map[string]bool{
 
 func main() {
 	swaggerPath := flag.String("swagger", "", "path to the upstream Kubernetes swagger.json")
+	v3Dir := flag.String("v3dir", "", "directory containing the upstream OpenAPI v3 group-version files")
 	crdPath := flag.String("crds", "", "path to the Traefik CRD YAML file")
 	openapiOut := flag.String("openapi-out", "internal/server/openapi_v2.json", "output path for the trimmed Swagger 2.0 document")
+	v3Out := flag.String("v3-out", "internal/server/openapi_v3.json", "output path for the per-group-version OpenAPI v3 documents")
 	crdsOut := flag.String("crds-out", "internal/server/crds.json", "output path for the CustomResourceDefinitionList")
 	flag.Parse()
 
@@ -164,6 +171,16 @@ func main() {
 
 	if err := os.WriteFile(*openapiOut, append(openapi, '\n'), 0644); err != nil {
 		fatalf("write %s: %v", *openapiOut, err)
+	}
+
+	if *v3Dir != "" {
+		documents, err := buildV3Documents(*v3Dir)
+		if err != nil {
+			fatalf("build OpenAPI v3 documents: %v", err)
+		}
+		if err := os.WriteFile(*v3Out, append(documents, '\n'), 0644); err != nil {
+			fatalf("write %s: %v", *v3Out, err)
+		}
 	}
 }
 
@@ -297,6 +314,148 @@ func definitionRefs(value interface{}) []string {
 	walk(value)
 	sort.Strings(refs)
 	return refs
+}
+
+// buildV3Documents reads the per-group-version OpenAPI v3 files from dir and
+// returns one compact JSON object mapping the index path (api/v1,
+// apis/apps/v1, ...) to its trimmed document. Group-versions with no served
+// kind are omitted.
+func buildV3Documents(dir string) ([]byte, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read v3 directory: %w", err)
+	}
+	type input struct {
+		path string
+		file string
+	}
+	var inputs []input
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		path, ok := openAPIV3Path(entry.Name())
+		if !ok {
+			continue
+		}
+		inputs = append(inputs, input{path: path, file: filepath.Join(dir, entry.Name())})
+	}
+	sort.Slice(inputs, func(i, j int) bool { return inputs[i].path < inputs[j].path })
+	documents := make(map[string]json.RawMessage, len(inputs))
+	for _, in := range inputs {
+		raw, err := os.ReadFile(in.file)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", in.file, err)
+		}
+		trimmed, hasKind, err := trimOpenAPIV3(raw)
+		if err != nil {
+			return nil, fmt.Errorf("trim %s: %w", in.file, err)
+		}
+		if !hasKind {
+			continue
+		}
+		documents[in.path] = json.RawMessage(trimmed)
+	}
+	return json.Marshal(documents)
+}
+
+// openAPIV3Path maps an upstream file name such as
+// apis__apps__v1_openapi.json to its index path apis/apps/v1.
+func openAPIV3Path(name string) (string, bool) {
+	const suffix = "_openapi.json"
+	if !strings.HasSuffix(name, suffix) {
+		return "", false
+	}
+	stem := strings.TrimSuffix(name, suffix)
+	parts := strings.Split(stem, "__")
+	if len(parts) < 2 {
+		return "", false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return "", false
+		}
+	}
+	return strings.Join(parts, "/"), true
+}
+
+// trimOpenAPIV3 keeps the schemas of the served kinds, their Lists, the
+// special definitions when present, and the transitive $ref closure of all of
+// them. It mirrors trimSwagger with OpenAPI v3 component references. The
+// bool reports whether at least one served kind was kept.
+func trimOpenAPIV3(raw []byte) ([]byte, bool, error) {
+	var doc map[string]interface{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, false, fmt.Errorf("parse OpenAPI v3 document: %w", err)
+	}
+	components, _ := doc["components"].(map[string]interface{})
+	schemas, _ := components["schemas"].(map[string]interface{})
+	if len(schemas) == 0 {
+		return nil, false, fmt.Errorf("OpenAPI v3 document has no component schemas")
+	}
+
+	wanted := make(map[gvk]bool, len(servedGVKs)*2)
+	for _, g := range servedGVKs {
+		wanted[g] = true
+		wanted[gvk{Group: g.Group, Version: g.Version, Kind: g.Kind + "List"}] = true
+	}
+
+	selected := make(map[string]interface{})
+	for _, name := range extraDefinitions {
+		if def, ok := schemas[name]; ok {
+			selected[name] = def
+		}
+	}
+	hasKind := false
+	for name, rawDef := range schemas {
+		def, ok := rawDef.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		for _, entry := range gvkEntries(def) {
+			if wanted[entry] {
+				selected[name] = def
+				hasKind = true
+				break
+			}
+		}
+	}
+	if !hasKind {
+		return nil, false, nil
+	}
+
+	queue := make([]string, 0, len(selected))
+	for name := range selected {
+		queue = append(queue, name)
+	}
+	sort.Strings(queue)
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		for _, ref := range definitionRefs(selected[name]) {
+			const prefix = "#/components/schemas/"
+			if !strings.HasPrefix(ref, prefix) {
+				return nil, false, fmt.Errorf("schema %q has unsupported $ref %q", name, ref)
+			}
+			refName := strings.TrimPrefix(ref, prefix)
+			if _, ok := schemas[refName]; !ok {
+				return nil, false, fmt.Errorf("schema %q references missing schema %q", name, refName)
+			}
+			if _, ok := selected[refName]; ok {
+				continue
+			}
+			selected[refName] = schemas[refName]
+			queue = append(queue, refName)
+		}
+	}
+
+	doc["paths"] = map[string]interface{}{}
+	doc["components"] = map[string]interface{}{"schemas": selected}
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
 }
 
 // addCRDDefinitions adds Swagger 2.0 definitions for the Traefik CRDs q8s

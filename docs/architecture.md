@@ -41,6 +41,7 @@ internal/
     propagation.go  DELETE propagationPolicy parsing and orphan handling
     apply.go      Server-side apply translation to create/merge-patch
     openapi_v2.json  Generated Swagger 2.0 schema for client-side validation
+    openapi_v3.json  Generated OpenAPI v3 per-group-version documents
     crds.json     Generated Traefik CRD list
     metrics.go    metrics.k8s.io (kubectl top), coordination.k8s.io (lease)
     auth.go       mTLS client certificate middleware and request identity
@@ -73,7 +74,7 @@ internal/
     fsutil.go     Atomic file writes (temporary file, fsync, rename)
 
 hack/
-  gen-openapi/    Generator for internal/server/openapi_v2.json and crds.json
+  gen-openapi/    Generator for internal/server/openapi_v2.json, openapi_v3.json and crds.json
 
   quadlet/
     generator.go  Quadlet file generators (Container, JobContainer, CronContainer, CronTimer, Volume, Network)

@@ -1,15 +1,19 @@
 # OpenAPI schema and embedded CRDs
 
-q8s embeds two generated files in the server binary:
+q8s embeds three generated files in the server binary:
 
 | File | Contents |
 |---|---|
 | `internal/server/openapi_v2.json` | Trimmed Swagger 2.0 document served at `/openapi/v2` |
+| `internal/server/openapi_v3.json` | Trimmed OpenAPI v3 documents per group-version served at `/openapi/v3` |
 | `internal/server/crds.json` | Read-only Traefik `CustomResourceDefinition` list merged into `/apis/apiextensions.k8s.io/v1/customresourcedefinitions` |
 
-Both are outputs; the upstream files are not committed. Regenerate them with
-`hack/gen-openapi`, which needs the upstream Kubernetes `swagger.json` that
-matches `k8s.io/api` and, for a full regeneration, the Traefik CRD YAML.
+They are outputs; the upstream files are not committed. Regenerate them with
+`hack/gen-openapi`, which needs the upstream Kubernetes `swagger.json` and
+OpenAPI v3 files that match `k8s.io/api` and, for a full regeneration, the
+Traefik CRD YAML. q8s serves OpenAPI v3 per group-version like kube-apiserver;
+the deviation is that `metrics.k8s.io` has no v3 document (it has no v2
+definitions either).
 
 ## Regenerate
 
@@ -17,20 +21,24 @@ From the repository root:
 
 ```sh
 go run ./hack/gen-openapi \
-    -swagger /path/to/k8s-v1.36.2-swagger.json \
+    -swagger /path/to/k8s-v1.38.0-swagger.json \
+    -v3dir /path/to/openapi/v3 \
     -crds /path/to/traefik-v3.6-crds.yml
 ```
 
-The default output paths are `internal/server/openapi_v2.json` and
-`internal/server/crds.json`. Pass `-openapi-out` or `-crds-out` to write
-elsewhere.
+The default output paths are `internal/server/openapi_v2.json`,
+`internal/server/openapi_v3.json` and `internal/server/crds.json`. Pass
+`-openapi-out`, `-v3-out` or `-crds-out` to write elsewhere.
 
-`-crds` is optional. Omit it to regenerate only `openapi_v2.json`, for
-example after changing `servedGVKs`: the generator reads the existing
-`crds.json` for the Traefik definitions and leaves that file unchanged.
+`-crds` is optional. Omit it to regenerate only `openapi_v2.json` and
+`openapi_v3.json`, for example after changing `servedGVKs`: the generator
+reads the existing `crds.json` for the Traefik definitions and leaves that
+file unchanged. `-v3dir` is also optional; omit it to leave `openapi_v3.json`
+alone.
 
 The upstream Kubernetes swagger lives at
-`https://github.com/kubernetes/kubernetes/blob/<tag>/api/openapi-spec/swagger.json`.
+`https://github.com/kubernetes/kubernetes/blob/<tag>/api/openapi-spec/swagger.json`;
+the per-group-version OpenAPI v3 files come from the same Kubernetes release.
 The Traefik CRD file is published with each Traefik release as `crds.yaml`.
 
 ## What is kept
@@ -46,6 +54,12 @@ CRD file instead. The generator keeps:
 Everything else from the upstream swagger is dropped. The output is compact
 and deterministic (JSON map keys are sorted), so regenerating without input
 changes produces no diff. The generator fails on a dangling `$ref`.
+
+For OpenAPI v3, each upstream group-version file is trimmed with the same
+kept kinds and transitive `$ref` closure (using `#/components/schemas/...`
+references), with `paths` emptied. The output maps the index path (`api/v1`,
+`apis/apps/v1`, ...) to its document; group-versions with no served kind are
+omitted.
 
 When adding or removing a served Kubernetes resource, update both the
 discovery handlers in `internal/server/discovery.go` and `servedGVKs` in the
@@ -92,5 +106,15 @@ definitions use the Kubernetes naming (reversed group, version, kind), include
 the `<Kind>List` definition with `x-kubernetes-group-version-kind`, and publish
 an object that preserves unknown fields for a served version without a schema.
 The merged document and its protobuf are cached and rebuilt only when the CRD
-store changes. `/openapi/v3` is not served and stays 404 so kubectl falls back
-to v2.
+store changes.
+
+`/openapi/v3` serves an index of all group-version documents plus one document
+per group-version, like kube-apiserver. Each document is self-contained, index
+URLs carry the SHA-512 hash of the document, and the index and documents use
+ETags and `If-None-Match`. Matching `?hash=` responses are marked immutable;
+stale hashes redirect to the current URL. JSON is the only served format, so a
+protobuf-only `Accept` gets 406. Traefik and installed user CRDs get their own
+group-version documents built from their `openAPIV3Schema`, including the
+`<Kind>List` schema and the ObjectMeta schema it references, and are cached
+until the established CRD set changes. The deviation is that `metrics.k8s.io`
+has no v3 document (it has no v2 definitions either).

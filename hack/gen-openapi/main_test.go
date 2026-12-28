@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -307,5 +309,176 @@ func TestAddCRDDefinitionsFromList(t *testing.T) {
 		if _, ok := doc.Definitions[name]; !ok {
 			t.Errorf("missing definition %q", name)
 		}
+	}
+}
+
+// tinyOpenAPIV3 has one served kind (Pod), its list kind, a $ref closure, the
+// three special definitions and an unrelated kind with its own child schema.
+const tinyOpenAPIV3 = `{
+  "openapi": "3.0.0",
+  "info": {"title": "Kubernetes", "version": "unversioned"},
+  "paths": {"/ignored": {}},
+  "components": {
+    "schemas": {
+      "io.k8s.api.core.v1.Pod": {
+        "type": "object",
+        "x-kubernetes-group-version-kind": [{"group": "", "version": "v1", "kind": "Pod"}],
+        "properties": {
+          "metadata": {"$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"},
+          "spec": {"$ref": "#/components/schemas/io.k8s.api.core.v1.PodSpec"}
+        }
+      },
+      "io.k8s.api.core.v1.PodList": {
+        "type": "object",
+        "x-kubernetes-group-version-kind": [{"group": "", "version": "v1", "kind": "PodList"}],
+        "properties": {
+          "items": {"type": "array", "items": {"$ref": "#/components/schemas/io.k8s.api.core.v1.Pod"}}
+        }
+      },
+      "io.k8s.api.core.v1.PodSpec": {
+        "type": "object",
+        "properties": {
+          "nodeName": {"type": "string"}
+        }
+      },
+      "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string"}
+        }
+      },
+      "io.k8s.apimachinery.pkg.apis.meta.v1.Status": {"type": "object"},
+      "io.k8s.apimachinery.pkg.apis.meta.v1.DeleteOptions": {"type": "object"},
+      "io.k8s.apimachinery.pkg.apis.meta.v1.Patch": {"type": "object"},
+      "io.k8s.api.other.v1.Unrelated": {
+        "type": "object",
+        "x-kubernetes-group-version-kind": [{"group": "other", "version": "v1", "kind": "Unrelated"}],
+        "properties": {
+          "child": {"$ref": "#/components/schemas/io.k8s.api.other.v1.UnrelatedChild"}
+        }
+      },
+      "io.k8s.api.other.v1.UnrelatedChild": {"type": "object"}
+    }
+  }
+}`
+
+func TestTrimOpenAPIV3(t *testing.T) {
+	out, hasKind, err := trimOpenAPIV3([]byte(tinyOpenAPIV3))
+	if err != nil {
+		t.Fatalf("trimOpenAPIV3: %v", err)
+	}
+	if !hasKind {
+		t.Fatal("trimOpenAPIV3 reported no served kind")
+	}
+	var doc struct {
+		OpenAPI    string                 `json:"openapi"`
+		Paths      map[string]interface{} `json:"paths"`
+		Components struct {
+			Schemas map[string]map[string]interface{} `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("decode output: %v", err)
+	}
+	if doc.OpenAPI != "3.0.0" {
+		t.Fatalf("openapi = %q, want 3.0.0", doc.OpenAPI)
+	}
+	if len(doc.Paths) != 0 {
+		t.Fatalf("paths should be empty, got %v", doc.Paths)
+	}
+	for _, name := range []string{
+		"io.k8s.api.core.v1.Pod",
+		"io.k8s.api.core.v1.PodList",
+		"io.k8s.api.core.v1.PodSpec",
+		"io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta",
+		"io.k8s.apimachinery.pkg.apis.meta.v1.Status",
+		"io.k8s.apimachinery.pkg.apis.meta.v1.DeleteOptions",
+		"io.k8s.apimachinery.pkg.apis.meta.v1.Patch",
+	} {
+		if _, ok := doc.Components.Schemas[name]; !ok {
+			t.Errorf("missing schema %q", name)
+		}
+	}
+	for _, name := range []string{
+		"io.k8s.api.other.v1.Unrelated",
+		"io.k8s.api.other.v1.UnrelatedChild",
+	} {
+		if _, ok := doc.Components.Schemas[name]; ok {
+			t.Errorf("unrelated schema %q was kept", name)
+		}
+	}
+	again, _, err := trimOpenAPIV3([]byte(tinyOpenAPIV3))
+	if err != nil {
+		t.Fatalf("second trimOpenAPIV3: %v", err)
+	}
+	if string(out) != string(again) {
+		t.Fatal("trimOpenAPIV3 output is not deterministic")
+	}
+}
+
+func TestTrimOpenAPIV3OmitsDocumentWithoutKinds(t *testing.T) {
+	onlyUnrelated := `{
+	  "openapi": "3.0.0",
+	  "info": {"title": "Kubernetes", "version": "unversioned"},
+	  "paths": {},
+	  "components": {"schemas": {
+	    "io.k8s.api.other.v1.Unrelated": {
+	      "type": "object",
+	      "x-kubernetes-group-version-kind": [{"group": "other", "version": "v1", "kind": "Unrelated"}]
+	    }
+	  }}
+	}`
+	out, hasKind, err := trimOpenAPIV3([]byte(onlyUnrelated))
+	if err != nil {
+		t.Fatalf("trimOpenAPIV3: %v", err)
+	}
+	if hasKind || out != nil {
+		t.Fatalf("document without served kinds was kept: hasKind=%v out=%s", hasKind, out)
+	}
+}
+
+func TestTrimOpenAPIV3MissingRef(t *testing.T) {
+	bad := strings.Replace(tinyOpenAPIV3,
+		`"spec": {"$ref": "#/components/schemas/io.k8s.api.core.v1.PodSpec"}`,
+		`"spec": {"$ref": "#/components/schemas/io.k8s.api.core.v1.DoesNotExist"}`, 1)
+	if _, _, err := trimOpenAPIV3([]byte(bad)); err == nil {
+		t.Fatal("expected an error for a dangling $ref")
+	}
+}
+
+func TestBuildV3Documents(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "api__v1_openapi.json"), []byte(tinyOpenAPIV3), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "apis__other.example.com__v1_openapi.json"), []byte(`{
+	  "openapi": "3.0.0",
+	  "info": {"title": "Kubernetes", "version": "unversioned"},
+	  "paths": {},
+	  "components": {"schemas": {
+	    "io.k8s.api.other.v1.Unrelated": {
+	      "type": "object",
+	      "x-kubernetes-group-version-kind": [{"group": "other.example.com", "version": "v1", "kind": "Unrelated"}]
+	    }
+	  }}
+	}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := buildV3Documents(dir)
+	if err != nil {
+		t.Fatalf("buildV3Documents: %v", err)
+	}
+	var docs map[string]map[string]interface{}
+	if err := json.Unmarshal(out, &docs); err != nil {
+		t.Fatalf("decode output: %v", err)
+	}
+	if _, ok := docs["api/v1"]; !ok {
+		t.Fatal("missing api/v1 document")
+	}
+	if _, ok := docs["apis/other.example.com/v1"]; ok {
+		t.Fatal("group-version with no served kind was included")
+	}
+	if len(docs) != 1 {
+		t.Fatalf("documents = %v, want only api/v1", docs)
 	}
 }

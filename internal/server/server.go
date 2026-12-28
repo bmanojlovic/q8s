@@ -133,6 +133,9 @@ type Server struct {
 	// openapi caches /openapi/v2 merged with the installed CRDs. It is keyed
 	// on the CRD store revision so custom resource writes do not rebuild it.
 	openapi openapiV2Cache
+	// openapiV3 caches the /openapi/v3 index and documents, likewise keyed on
+	// the CRD store revision.
+	openapiV3 openapiV3Cache
 	// node holds the synthetic node's stable boot time and resourceVersion.
 	node nodeState
 	// podCIDR caches node.spec.podCIDR, refreshed when a namespace network is
