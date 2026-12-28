@@ -708,6 +708,15 @@ func TestImagePullFailedRolloutLeavesRunningPodStatus(t *testing.T) {
 		t.Fatalf("patch status = %d, body %s", rec.Code, rec.Body.String())
 	}
 	<-entered
+	var pullTaskFinished chan struct{}
+	srv.imagePullsMu.Lock()
+	for _, task := range srv.imagePulls {
+		if task.key == imagePullPodKey("default", "web-0") {
+			pullTaskFinished = task.finished
+			break
+		}
+	}
+	srv.imagePullsMu.Unlock()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		found := false
@@ -741,5 +750,12 @@ func TestImagePullFailedRolloutLeavesRunningPodStatus(t *testing.T) {
 	}
 	if err := srv.deleteDeploymentByName("default", "web"); err != nil {
 		t.Fatalf("deleteDeploymentByName: %v", err)
+	}
+	if pullTaskFinished != nil {
+		select {
+		case <-pullTaskFinished:
+		case <-time.After(3 * time.Second):
+			t.Fatal("image pull task did not stop after delete")
+		}
 	}
 }

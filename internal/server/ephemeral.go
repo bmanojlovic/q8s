@@ -440,8 +440,7 @@ func (s *Server) handlePodEphemeralContainers(w http.ResponseWriter, r *http.Req
 				return
 			}
 			var pod corev1.Pod
-			if err := json.Unmarshal(body, &pod); err != nil {
-				s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+			if !s.decodeChecked(w, r, body, &pod) {
 				return
 			}
 			pod.APIVersion = "v1"
@@ -554,9 +553,8 @@ func (s *Server) patchedEphemeralContainers(w http.ResponseWriter, r *http.Reque
 	}
 	merged, _ := json.Marshal(base)
 	var patched corev1.Pod
-	if err := json.Unmarshal(merged, &patched); err != nil {
-		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
-		return nil, err
+	if !s.decodeChecked(w, r, merged, &patched) {
+		return nil, fmt.Errorf("decode checked failed")
 	}
 	return patched.Spec.EphemeralContainers, nil
 }

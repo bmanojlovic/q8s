@@ -402,8 +402,24 @@ func assertOpenAPIV3MinimalOperation(t *testing.T, doc openAPIV3Document, path, 
 	if !ok {
 		t.Fatalf("path %s %s has unexpected shape %v", path, method, rawOp)
 	}
-	if len(op) != 2 {
-		t.Errorf("path %s %s has keys %v, want only the two x- fields", path, method, op)
+	for key := range op {
+		switch key {
+		case "x-kubernetes-action", "x-kubernetes-group-version-kind", "parameters":
+		default:
+			t.Errorf("path %s %s has unexpected key %q", path, method, key)
+		}
+	}
+	rawParams, hasParams := op["parameters"]
+	if method == "post" || method == "put" || method == "patch" {
+		params, ok := rawParams.([]interface{})
+		if !ok || len(params) != 1 {
+			t.Errorf("path %s %s parameters = %v, want only fieldValidation", path, method, rawParams)
+		} else if param, ok := params[0].(map[string]interface{}); !ok ||
+			param["name"] != "fieldValidation" || param["in"] != "query" {
+			t.Errorf("path %s %s fieldValidation parameter = %v", path, method, params[0])
+		}
+	} else if hasParams {
+		t.Errorf("path %s %s has unexpected parameters %v", path, method, rawParams)
 	}
 	if op["x-kubernetes-action"] != action {
 		t.Errorf("path %s %s action = %v, want %s", path, method, op["x-kubernetes-action"], action)
@@ -412,6 +428,50 @@ func assertOpenAPIV3MinimalOperation(t *testing.T, doc openAPIV3Document, path, 
 	if gvk["group"] != group || gvk["version"] != version || gvk["kind"] != kind {
 		t.Errorf("path %s %s gvk = %v, want %s/%s %s", path, method, gvk, group, version, kind)
 	}
+}
+
+func TestOpenAPIV3FieldValidationQueryParameter(t *testing.T) {
+	srv, _ := newReviewServer(t)
+
+	assertFieldValidationParam := func(t *testing.T, doc openAPIV3Document, path, method string) {
+		t.Helper()
+		item, ok := doc.Paths[path].(map[string]interface{})
+		if !ok {
+			t.Fatalf("missing path %s", path)
+		}
+		op, ok := item[method].(map[string]interface{})
+		if !ok {
+			t.Fatalf("missing %s on %s", method, path)
+		}
+		params, _ := op["parameters"].([]interface{})
+		for _, raw := range params {
+			param, _ := raw.(map[string]interface{})
+			if param["name"] != "fieldValidation" || param["in"] != "query" {
+				continue
+			}
+			schema, _ := param["schema"].(map[string]interface{})
+			if schema["type"] != "string" || schema["uniqueItems"] != true {
+				t.Fatalf("fieldValidation schema = %v", schema)
+			}
+			if param["description"] == "" {
+				t.Fatal("fieldValidation parameter has no description")
+			}
+			return
+		}
+		t.Fatalf("%s %s has no fieldValidation parameter: %v", method, path, op)
+	}
+
+	apps := decodeOpenAPIV3Document(t, openAPIV3TestGet(t, srv, "/openapi/v3/apis/apps/v1", nil))
+	assertFieldValidationParam(t, apps, "/apis/apps/v1/namespaces/{namespace}/deployments/{name}", "patch")
+
+	if _, err := srv.config.CRStore.CreateCRD(openAPITestCRD()); err != nil {
+		t.Fatalf("CreateCRD: %v", err)
+	}
+	crdDoc := decodeOpenAPIV3Document(t, openAPIV3TestGet(t, srv, "/openapi/v3/apis/widgets.example.com/v1alpha1", nil))
+	crdBase := "/apis/widgets.example.com/v1alpha1"
+	assertFieldValidationParam(t, crdDoc, crdBase+"/namespaces/{namespace}/widgets", "post")
+	assertFieldValidationParam(t, crdDoc, crdBase+"/namespaces/{namespace}/widgets/{name}", "put")
+	assertFieldValidationParam(t, crdDoc, crdBase+"/namespaces/{namespace}/widgets/{name}", "patch")
 }
 
 func TestOpenAPIV3BuiltinPaths(t *testing.T) {

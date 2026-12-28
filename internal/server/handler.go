@@ -123,47 +123,15 @@ func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool)
 	return body, true
 }
 
-// errBodyTooLarge marks a request body rejected by MaxBytesReader so POST
-// handlers can answer 413 instead of a generic 400.
-var errBodyTooLarge = fmt.Errorf("request body exceeds %d bytes", maxRequestBodyBytes)
-
 // decodeOrRespond decodes a create/update body, writing a 413/400 Status
 // and returning false on failure. POST/PUT handlers that would otherwise
 // repeat this block use it.
 func (s *Server) decodeOrRespond(w http.ResponseWriter, r *http.Request, obj runtime.Object) bool {
-	if err := decode(r, obj); err != nil {
-		if errors.Is(err, errBodyTooLarge) {
-			s.respondStatus(w, http.StatusRequestEntityTooLarge, "RequestEntityTooLarge", "%s", err.Error())
-		} else {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
-		}
+	body, ok := s.readBody(w, r)
+	if !ok {
 		return false
 	}
-	return true
-}
-
-func decode(r *http.Request, obj runtime.Object) error {
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			return errBodyTooLarge
-		}
-		return fmt.Errorf("failed to read request body: %w", err)
-	}
-	ct := r.Header.Get("Content-Type")
-	if i := strings.IndexByte(ct, ';'); i >= 0 {
-		ct = strings.TrimSpace(ct[:i])
-	}
-	if ct == "" {
-		ct = "application/json"
-	}
-	info, ok := runtime.SerializerInfoForMediaType(codecs.SupportedMediaTypes(), ct)
-	if !ok {
-		info, _ = runtime.SerializerInfoForMediaType(codecs.SupportedMediaTypes(), "application/json")
-	}
-	_, _, err = info.Serializer.Decode(body, nil, obj)
-	return err
+	return s.decodeChecked(w, r, body, obj)
 }
 
 func encode(w http.ResponseWriter, obj runtime.Object, statusCode int) {
@@ -1357,8 +1325,7 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.Pod
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		// ephemeralContainers are owned by the ephemeralcontainers subresource.
@@ -1932,8 +1899,7 @@ func (s *Server) handleServices(w http.ResponseWriter, r *http.Request, ns, name
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.Service
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
@@ -2180,8 +2146,7 @@ func (s *Server) handlePVCs(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.PersistentVolumeClaim
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
@@ -2533,8 +2498,7 @@ func (s *Server) handleConfigMaps(w http.ResponseWriter, r *http.Request, ns, na
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.ConfigMap
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
@@ -2825,8 +2789,7 @@ func (s *Server) handleSecrets(w http.ResponseWriter, r *http.Request, ns, name 
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.Secret
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
@@ -3054,8 +3017,7 @@ func (s *Server) handleServiceAccounts(w http.ResponseWriter, r *http.Request, n
 		}
 		merged, _ := json.Marshal(base)
 		var patched corev1.ServiceAccount
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
@@ -3556,8 +3518,7 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 		}
 		merged, _ := json.Marshal(base)
 		var patched appsv1.Deployment
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
@@ -3850,8 +3811,7 @@ func (s *Server) handleNamespacePatch(w http.ResponseWriter, r *http.Request, na
 	}
 	merged, _ := json.Marshal(base)
 	var patched corev1.Namespace
-	if err := json.Unmarshal(merged, &patched); err != nil {
-		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+	if !s.decodeChecked(w, r, merged, &patched) {
 		return
 	}
 	if patched.Name != name || patched.Namespace != "" {
@@ -4366,8 +4326,7 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		}
 		merged, _ := json.Marshal(base)
 		var patched batchv1.Job
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
@@ -4675,8 +4634,7 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 		}
 		merged, _ := json.Marshal(base)
 		var patched batchv1.CronJob
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {
@@ -4938,8 +4896,7 @@ func (s *Server) handleIngresses(w http.ResponseWriter, r *http.Request, ns, nam
 		}
 		merged, _ := json.Marshal(base)
 		var patched networkingv1.Ingress
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &patched, ns, name) {

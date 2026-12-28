@@ -255,7 +255,7 @@ func addOpenAPIV3CRDPaths(doc map[string]interface{}, group, version, kind, plur
 	}
 	base := "/apis/" + group + "/" + version
 	operation := func(action string) map[string]interface{} {
-		return map[string]interface{}{
+		op := map[string]interface{}{
 			"x-kubernetes-action": action,
 			"x-kubernetes-group-version-kind": map[string]interface{}{
 				"group":   group,
@@ -263,6 +263,11 @@ func addOpenAPIV3CRDPaths(doc map[string]interface{}, group, version, kind, plur
 				"kind":    kind,
 			},
 		}
+		switch action {
+		case "post", "put", "patch":
+			op["parameters"] = []interface{}{fieldValidationQueryParameter()}
+		}
+		return op
 	}
 	addPath := func(path string, ops map[string]interface{}) {
 		if _, exists := paths[path]; exists {
@@ -296,6 +301,18 @@ func addOpenAPIV3CRDPaths(doc map[string]interface{}, group, version, kind, plur
 		"delete": operation("deletecollection"),
 	})
 	addPath(base+"/namespaces/{namespace}/"+plural+"/{name}", itemOps())
+}
+
+func fieldValidationQueryParameter() map[string]interface{} {
+	return map[string]interface{}{
+		"name":        "fieldValidation",
+		"in":          "query",
+		"description": "fieldValidation instructs the server on how to handle objects in the request (POST/PUT/PATCH) containing unknown or duplicate fields. Valid values are: - Ignore: This will ignore any unknown fields that are silently dropped from the object, and will ignore all but the last duplicate field that the decoder encounters. This is the default behavior prior to v1.23. - Warn: This will send a warning via the standard warning response header for each unknown field that is dropped from the object, and for each duplicate field that is encountered. The request will still succeed if there are no other errors, and will only persist the last of any duplicate fields. This is the default in v1.23+ - Strict: This will fail the request with a BadRequest error if any unknown fields would be dropped from the object, or if any duplicate fields are present. The error returned from the server will contain all unknown and duplicate fields encountered.",
+		"schema": map[string]interface{}{
+			"type":        "string",
+			"uniqueItems": true,
+		},
+	}
 }
 
 func openAPIV3ComponentSchemas(doc map[string]interface{}) (map[string]interface{}, error) {

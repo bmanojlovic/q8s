@@ -58,9 +58,8 @@ type gvk struct {
 }
 
 // keptQueryParams lists the query parameters retained on OpenAPI v3
-// operations. It is intentionally empty for now; fieldValidation will be
-// added when the server implements it.
-var keptQueryParams = map[string]bool{}
+// operations.
+var keptQueryParams = map[string]bool{"fieldValidation": true}
 
 // servedGVKs is the single place listing the Kubernetes resource kinds q8s
 // serves. It must stay in sync with discovery: handleAPIV1, handleAppsV1,

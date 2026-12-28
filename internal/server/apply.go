@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -71,15 +72,25 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request, next http.H
 		// would-be object and stores nothing.
 		return
 	}
+	if _, err := fieldValidationMode(r); err != nil {
+		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		return
+	}
 
 	body, ok := s.readBody(w, r)
 	if !ok {
 		return
 	}
-	js, err := yaml.YAMLToJSON(body)
-	if err != nil {
-		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "invalid apply body: %s", err.Error())
-		return
+	var applyDuplicates []error
+	js, strictErr := yaml.YAMLToJSONStrict(body)
+	if strictErr != nil {
+		var err error
+		js, err = yaml.YAMLToJSON(body)
+		if err != nil {
+			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "invalid apply body: %s", err.Error())
+			return
+		}
+		applyDuplicates = append(applyDuplicates, fmt.Errorf("%s", strictErr.Error()))
 	}
 	var applied map[string]interface{}
 	if err := json.Unmarshal(js, &applied); err != nil || applied == nil {
@@ -129,6 +140,29 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request, next http.H
 	meta := metav1.ObjectMeta{Name: name, Namespace: namespace}
 	if !s.objectIdentityMatchesURL(w, &meta, namespaceFromURLPath(urlPath), urlName) {
 		return
+	}
+
+	validated := false
+	if attrs.IsResourceRequest && s.config.CRStore != nil {
+		if def, crVersion, ok := s.config.CRStore.DefinitionFor(attrs.APIGroup, attrs.APIVersion, attrs.Resource); ok {
+			if !s.checkCustomFields(w, r, applied, def, crVersion, applyDuplicates) {
+				return
+			}
+			clean, err := json.Marshal(applied)
+			if err != nil {
+				s.respondStatus(w, http.StatusInternalServerError, "InternalError", "encode apply body: %s", err.Error())
+				return
+			}
+			js = clean
+			validated = true
+		}
+	}
+	if !validated {
+		var ok bool
+		js, ok = s.validateApplyFields(w, r, apiVersion, kind, js, applied, applyDuplicates)
+		if !ok {
+			return
+		}
 	}
 
 	// Look the object up through the normal GET handler. This also lets
@@ -195,11 +229,12 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request, next http.H
 			s.respondStatus(w, http.StatusInternalServerError, "InternalError", "decode existing object: %s", err.Error())
 			return
 		}
-		patchBody, err = json.Marshal(applyPatchOpsForKind(kind, current, applied))
+		clean, err := json.Marshal(applyPatchOpsForKind(kind, current, applied))
 		if err != nil {
 			s.respondStatus(w, http.StatusInternalServerError, "InternalError", "build apply patch: %s", err.Error())
 			return
 		}
+		patchBody = clean
 	}
 
 	patchRequest := r.Clone(r.Context())

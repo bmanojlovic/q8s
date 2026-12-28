@@ -452,8 +452,7 @@ func (s *Server) patchLease(w http.ResponseWriter, r *http.Request, namespace, n
 	}
 	merged, _ := json.Marshal(base)
 	var patched coordinationv1.Lease
-	if err := json.Unmarshal(merged, &patched); err != nil {
-		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+	if !s.decodeChecked(w, r, merged, &patched) {
 		return
 	}
 	patched.APIVersion = "coordination.k8s.io/v1"

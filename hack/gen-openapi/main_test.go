@@ -587,12 +587,20 @@ func TestTrimOpenAPIV3Paths(t *testing.T) {
 	if gvk["group"] != "" || gvk["version"] != "v1" || gvk["kind"] != "Pod" {
 		t.Errorf("get gvk = %v", gvk)
 	}
-	if _, ok := item["patch"]["parameters"]; ok {
-		t.Fatal("non-allowlisted query parameters were kept")
+	params, ok := item["patch"]["parameters"].([]interface{})
+	if !ok {
+		t.Fatalf("allowlisted parameter missing: %v", item["patch"])
+	}
+	if len(params) != 1 {
+		t.Fatalf("parameters = %v, want only fieldValidation", params)
+	}
+	param, _ := params[0].(map[string]interface{})
+	if param["name"] != "fieldValidation" {
+		t.Fatalf("kept parameter = %v, want fieldValidation", param)
 	}
 
 	old := keptQueryParams
-	keptQueryParams = map[string]bool{"fieldValidation": true}
+	keptQueryParams = map[string]bool{}
 	defer func() { keptQueryParams = old }()
 	out, hasKind, err = trimOpenAPIV3([]byte(openAPIV3WithPaths))
 	if err != nil || !hasKind {
@@ -601,15 +609,7 @@ func TestTrimOpenAPIV3Paths(t *testing.T) {
 	if err := json.Unmarshal(out, &doc); err != nil {
 		t.Fatalf("decode second output: %v", err)
 	}
-	params, ok := doc.Paths[podPath]["patch"]["parameters"].([]interface{})
-	if !ok {
-		t.Fatalf("allowlisted parameter missing: %v", doc.Paths[podPath]["patch"])
-	}
-	if len(params) != 1 {
-		t.Fatalf("parameters = %v, want only fieldValidation", params)
-	}
-	param, _ := params[0].(map[string]interface{})
-	if param["name"] != "fieldValidation" {
-		t.Fatalf("kept parameter = %v, want fieldValidation", param)
+	if _, ok := doc.Paths[podPath]["patch"]["parameters"]; ok {
+		t.Fatal("non-allowlisted query parameters were kept")
 	}
 }

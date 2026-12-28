@@ -9,6 +9,7 @@ import (
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 const rbacAPIGroup = "rbac.authorization.k8s.io"
@@ -865,7 +866,7 @@ func (s *Server) handleClusterRoleBindings(w http.ResponseWriter, r *http.Reques
 // patchRBACObject applies a merge, strategic merge or JSON patch to an RBAC
 // object's JSON view, decodes the result into target and checks that the patch
 // did not change its identity.
-func (s *Server) patchRBACObject(w http.ResponseWriter, r *http.Request, existing interface{}, target interface{}, ns, name, kind string) bool {
+func (s *Server) patchRBACObject(w http.ResponseWriter, r *http.Request, existing interface{}, target runtime.Object, ns, name, kind string) bool {
 	body, ok := s.readBody(w, r)
 	if !ok {
 		return false
@@ -898,8 +899,7 @@ func (s *Server) patchRBACObject(w http.ResponseWriter, r *http.Request, existin
 		s.respondStatus(w, http.StatusInternalServerError, "InternalError", "%s", err.Error())
 		return false
 	}
-	if err := json.Unmarshal(merged, target); err != nil {
-		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+	if !s.decodeChecked(w, r, merged, target) {
 		return false
 	}
 	meta, ok := target.(metav1.Object)

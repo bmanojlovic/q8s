@@ -380,8 +380,7 @@ func (s *Server) handleNodeWrite(w http.ResponseWriter, r *http.Request, name st
 			return
 		}
 		var updated corev1.Node
-		if err := json.Unmarshal(body, &updated); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, body, &updated) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &updated, "", name) {
@@ -462,8 +461,7 @@ func (s *Server) handleNodeWrite(w http.ResponseWriter, r *http.Request, name st
 			return
 		}
 		var patched corev1.Node
-		if err := json.Unmarshal(merged, &patched); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patched) {
 			return
 		}
 		patched.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Node"}

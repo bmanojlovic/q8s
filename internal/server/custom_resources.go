@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"net/http"
 	"sort"
@@ -299,6 +301,7 @@ func (s *Server) createCustomResource(w http.ResponseWriter, r *http.Request, de
 			"request body exceeds %d bytes", crstore.MaxObjectBytes)
 		return
 	}
+	duplicates := duplicateFieldErrors(body)
 	var obj unstructured.Unstructured
 	if err := json.Unmarshal(body, &obj.Object); err != nil {
 		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "failed to decode custom resource: %s", err)
@@ -309,6 +312,9 @@ func (s *Server) createCustomResource(w http.ResponseWriter, r *http.Request, de
 		return
 	}
 	if !s.customTypeMatches(w, &obj, def, version, namespace) {
+		return
+	}
+	if !s.checkCustomFields(w, r, obj.Object, def, version, duplicates) {
 		return
 	}
 	if def.Scope == "Cluster" {
@@ -365,6 +371,10 @@ func (s *Server) updateCustomResource(w http.ResponseWriter, r *http.Request, de
 			"request body exceeds %d bytes", crstore.MaxObjectBytes)
 		return
 	}
+	var duplicates []error
+	if !statusOnly {
+		duplicates = duplicateFieldErrors(body)
+	}
 	var obj unstructured.Unstructured
 	if err := json.Unmarshal(body, &obj.Object); err != nil {
 		s.respondStatus(w, http.StatusBadRequest, "BadRequest", "failed to decode custom resource: %s", err)
@@ -375,6 +385,9 @@ func (s *Server) updateCustomResource(w http.ResponseWriter, r *http.Request, de
 		return
 	}
 	if !s.customTypeMatches(w, &obj, def, version, namespace) {
+		return
+	}
+	if !statusOnly && !s.checkCustomFields(w, r, obj.Object, def, version, duplicates) {
 		return
 	}
 	if def.Scope == "Cluster" {
@@ -417,6 +430,15 @@ func (s *Server) patchCustomResource(w http.ResponseWriter, r *http.Request, def
 		s.respondCustomError(w, err, http.StatusNotFound, "NotFound")
 		return
 	}
+	var duplicates []error
+	if !statusOnly {
+		body, ok := s.readBody(w, r)
+		if !ok {
+			return
+		}
+		duplicates = duplicateFieldErrors(body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
 	patched, ok := s.patchUnstructured(w, r, existing)
 	if !ok {
 		return
@@ -426,6 +448,9 @@ func (s *Server) patchCustomResource(w http.ResponseWriter, r *http.Request, def
 		return
 	}
 	if !s.customTypeMatches(w, patched, def, version, namespace) {
+		return
+	}
+	if !statusOnly && !s.checkCustomFields(w, r, patched.Object, def, version, duplicates) {
 		return
 	}
 	if def.Scope == "Cluster" {

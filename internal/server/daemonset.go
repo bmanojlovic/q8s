@@ -402,8 +402,7 @@ func (s *Server) handleDaemonSets(w http.ResponseWriter, r *http.Request, ns, na
 		}
 		merged, _ := json.Marshal(base)
 		var patchedDS appsv1.DaemonSet
-		if err := json.Unmarshal(merged, &patchedDS); err != nil {
-			s.respondStatus(w, http.StatusBadRequest, "BadRequest", "%s", err.Error())
+		if !s.decodeChecked(w, r, merged, &patchedDS) {
 			return
 		}
 		if !s.objectIdentityMatchesURL(w, &patchedDS, ns, name) {
