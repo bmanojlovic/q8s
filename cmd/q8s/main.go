@@ -1788,7 +1788,10 @@ const containerDown = "down"
 // up before the container existed.
 func unitPhase(pod *corev1.Pod, s *systemd.UnitState, infos []podman.ContainerInfo) corev1.PodPhase {
 	phase := unitStateToPhase(s)
-	if phase == corev1.PodSucceeded && pod.Status.Phase == corev1.PodPending && len(infos) == 0 && !unitRanForPod(pod, s) {
+	// A pod with no phase yet has not run either. A unit that is not written
+	// yet (its image is still being pulled) reports inactive/success too.
+	notRunYet := pod.Status.Phase == corev1.PodPending || pod.Status.Phase == ""
+	if phase == corev1.PodSucceeded && notRunYet && len(infos) == 0 && !unitRanForPod(pod, s) {
 		// inactive/success with no container can also mean the unit has not
 		// started yet; stay Pending unless systemd says it ran for this pod.
 		return corev1.PodPending

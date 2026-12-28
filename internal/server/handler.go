@@ -7379,6 +7379,12 @@ func (s *Server) stopInstanceUnits(ns, name string, spec *corev1.PodSpec) {
 // the instance Pending and returns false).
 func (s *Server) syncInstancePod(pod *corev1.Pod) (*corev1.Pod, bool) {
 	if !s.config.Store.SyncPodTemplate(pod) {
+		// A new pod is Pending until its containers run, as a bare Pod is
+		// on create; with no phase the sync loop could not tell a unit that
+		// has not been written yet from one that ran and exited 0.
+		if pod.Status.Phase == "" {
+			pod.Status.Phase = corev1.PodPending
+		}
 		s.config.Store.CreatePod(pod)
 	}
 	return s.ensurePodIP(pod.Namespace, pod.Name)

@@ -632,6 +632,24 @@ func TestUnitPhaseNotStartedYetStaysPending(t *testing.T) {
 	}
 }
 
+// A unit systemd does not know (not written yet while its image is pulled)
+// reports inactive/success like a clean exit. A pod that has not run, with no
+// phase at all or Pending, stays Pending. A pod that ran keeps Succeeded: a
+// plain Job's unit is unloaded right after it finishes and is not-found too.
+func TestUnitPhaseUnknownUnitIsPending(t *testing.T) {
+	notFound := &systemd.UnitState{Load: "not-found", Active: "inactive", Sub: "dead", Result: "success"}
+	for _, phase := range []corev1.PodPhase{"", corev1.PodPending} {
+		pod := &corev1.Pod{Status: corev1.PodStatus{Phase: phase}}
+		if got := unitPhase(pod, notFound, nil); got != corev1.PodPending {
+			t.Fatalf("stored phase %q, unit not found: %s, want Pending", phase, got)
+		}
+	}
+	ran := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	if got := unitPhase(ran, notFound, nil); got != corev1.PodSucceeded {
+		t.Fatalf("pod that ran, unit unloaded: %s, want Succeeded", got)
+	}
+}
+
 // A restartPolicy: Never pod that runs and exits (its --rm container already
 // removed) between two syncs looks like a unit that never started, except
 // for its start timestamp. Started after the pod was created: Succeeded.
