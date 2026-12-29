@@ -267,8 +267,22 @@ func podArtifacts(namespace, podName string, spec *corev1.PodSpec, annotations m
 	// A Pod's env file is <pod>.env in both formats: only the Job and CronJob
 	// env files carry a format-dependent suffix. Removing the current file
 	// would only make the immediately following restore rewrite it.
-	addFile(envArtifact(secretDir, namespace, podName, names.KindEnvPod, host))
+	addEnvArtifact(addFile, secretDir, namespace, podName, names.KindEnvPod, host)
 	return a
+}
+
+// addEnvArtifact adds the env file and its sibling .args.env file for one
+// workload when the naming format changed.
+func addEnvArtifact(addFile func(string), secretDir, namespace, workloadName string, kind names.Kind, host nameFunc) {
+	path := envArtifact(secretDir, namespace, workloadName, kind, host)
+	if path == "" {
+		return
+	}
+	addFile(path)
+	argsPath := strings.TrimSuffix(path, ".env") + ".args.env"
+	if _, err := os.Stat(argsPath); err == nil {
+		addFile(argsPath)
+	}
 }
 
 // envArtifact returns the env file of one workload in the requested format.
@@ -298,7 +312,7 @@ func jobArtifacts(namespace, jobName string, host nameFunc, quadletDir, secretDi
 	addFile(fileIn(quadletDir, host(names.KindJobFile, namespace, jobName)))
 	a.stops = append(a.stops, host(names.KindJobService, namespace, jobName))
 	a.containers = append(a.containers, host(names.KindJob, namespace, jobName))
-	addFile(envArtifact(secretDir, namespace, jobName, names.KindEnvJob, host))
+	addEnvArtifact(addFile, secretDir, namespace, jobName, names.KindEnvJob, host)
 	return a
 }
 
@@ -316,7 +330,7 @@ func cronJobArtifacts(namespace, cronJobName string, host nameFunc, quadletDir, 
 	addFile(fileIn(timerDir, timer))
 	a.stops = append(a.stops, timer)
 	a.disables = append(a.disables, timer)
-	addFile(envArtifact(secretDir, namespace, cronJobName, names.KindEnvCronJob, host))
+	addEnvArtifact(addFile, secretDir, namespace, cronJobName, names.KindEnvCronJob, host)
 	return a
 }
 

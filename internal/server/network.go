@@ -221,12 +221,12 @@ func (s *Server) refreshPodQuadlets(pod *corev1.Pod, name string) {
 		return
 	}
 	pod = s.applyNodePorts(pod)
-	resolved, envFile, err := s.resolveEnvFrom(pod)
+	resolved, envFile, secretArgs, err := s.resolveEnvFrom(pod)
 	if err != nil {
 		fmt.Printf("refresh pod quadlets %s/%s: %v\n", pod.Namespace, name, err)
 		return
 	}
-	files, err := podQuadletFiles(name, resolved, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, resolved.Labels), s.podPVCMap(pod.Namespace, pod.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(pod.Namespace, &resolved.Spec))
+	files, err := podQuadletFiles(name, resolved, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, resolved.Labels), s.podPVCMap(pod.Namespace, pod.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMountWithSecretArgs(pod.Namespace, &resolved.Spec, secretArgs))
 	if err != nil {
 		fmt.Printf("refresh pod quadlets %s/%s: %v\n", pod.Namespace, name, err)
 		return

@@ -50,6 +50,10 @@ type WorkloadMount struct {
 	// HostAliases are rendered as AddHost= lines. The server fills them for
 	// hostNetwork pods with dnsPolicy ClusterFirstWithHostNet.
 	HostAliases []HostAlias
+	// SecretArgs carries server-computed command/args rendering for a workload
+	// whose command or args reference Secret-derived environment variables.
+	// It is render-time metadata, not a workload mount setting.
+	SecretArgs *SecretArgsRender
 }
 
 // WorkloadMountFor returns the WorkloadMount for one pod spec and host

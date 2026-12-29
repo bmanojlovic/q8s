@@ -1520,6 +1520,7 @@ func expectedEnvFiles(st *store.Store) map[string]bool {
 	expected := make(map[string]bool)
 	add := func(ns, base string) {
 		expected[filepath.Join(ns, quadlet.EnvFileName(base))] = true
+		expected[filepath.Join(ns, quadlet.ArgsEnvFileName(base))] = true
 	}
 	for _, pod := range st.AllPods() {
 		add(pod.Namespace, pod.Name)

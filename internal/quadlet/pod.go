@@ -126,6 +126,8 @@ type containerRender struct {
 	networks       []NetworkAttachment
 	pvcMap         map[string]*corev1.PersistentVolumeClaim
 	envFile        string
+	argPlan        *ContainerArgPlan
+	argsEnvFile    string
 	standalone     bool
 	workload       WorkloadMount
 	// devices is the server's configured host device map. It is passed in by
@@ -320,6 +322,8 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 		sidecar := IsNativeSidecar(c)
 		r := base
 		r.container = c
+		r.argPlan = planFor(base.workload.SecretArgs, true, c.Name)
+		r.argsEnvFile = secretArgsFile(base.workload.SecretArgs)
 		r.containerName = layout.initContainerName(c)
 		r.podUnit = layout.podFile
 		r.containerLabel = c.Name
@@ -353,6 +357,8 @@ func renderPodFiles(name string, pod *corev1.Pod, base containerRender, layout p
 		}
 		r := base
 		r.container = c
+		r.argPlan = planFor(base.workload.SecretArgs, false, c.Name)
+		r.argsEnvFile = secretArgsFile(base.workload.SecretArgs)
 		r.containerName = layout.appContainerName(c)
 		r.podUnit = layout.podFile
 		r.containerLabel = c.Name
@@ -606,7 +612,7 @@ func renderContainer(r containerRender) ([]byte, error) {
 		writeUserNS(&b, pod.Annotations)
 	}
 
-	if err := writeCommandAndArgs(&b, c); err != nil {
+	if err := writeCommandAndArgs(&b, c, r.argPlan); err != nil {
 		return nil, err
 	}
 
@@ -799,6 +805,9 @@ func renderContainer(r containerRender) ([]byte, error) {
 		// the -d and --sdnotify flags for it by itself. RemainAfterExit keeps
 		// the unit active so the next init or app service can order after it.
 		b.WriteString("\n[Service]\n")
+		if err := writeServiceArgEnvFile(&b, r.workload.SecretArgs, r.argPlan); err != nil {
+			return nil, err
+		}
 		b.WriteString("Type=oneshot\n")
 		b.WriteString("RemainAfterExit=yes\n")
 		writeInitStartPost(&b, r.startAfter)
@@ -816,6 +825,9 @@ func renderContainer(r containerRender) ([]byte, error) {
 		b.WriteString("StartLimitBurst=5\n")
 		b.WriteString("StartLimitIntervalSec=60\n")
 		b.WriteString("\n[Service]\n")
+		if err := writeServiceArgEnvFile(&b, r.workload.SecretArgs, r.argPlan); err != nil {
+			return nil, err
+		}
 		if r.sidecarSuccessExitStatus {
 			b.WriteString("SuccessExitStatus=137 143\n")
 		}
@@ -827,15 +839,24 @@ func renderContainer(r containerRender) ([]byte, error) {
 		// keep the run alive. Stopping the app unit stops the pod, which takes
 		// the sidecars down and leaves a clean pod for the next run.
 		b.WriteString("\n[Service]\n")
+		if err := writeServiceArgEnvFile(&b, r.workload.SecretArgs, r.argPlan); err != nil {
+			return nil, err
+		}
 		b.WriteString("Restart=no\n")
 		writeStopPod(&b, r.stopPodUnit)
 	case pod.Spec.RestartPolicy == corev1.RestartPolicyNever:
 		b.WriteString("\n[Service]\n")
+		if err := writeServiceArgEnvFile(&b, r.workload.SecretArgs, r.argPlan); err != nil {
+			return nil, err
+		}
 		b.WriteString("Restart=no\n")
 	default: // Always, OnFailure, empty (API defaulting) - restart
 		b.WriteString("StartLimitBurst=5\n")
 		b.WriteString("StartLimitIntervalSec=60\n")
 		b.WriteString("\n[Service]\n")
+		if err := writeServiceArgEnvFile(&b, r.workload.SecretArgs, r.argPlan); err != nil {
+			return nil, err
+		}
 		if pod.Spec.RestartPolicy == corev1.RestartPolicyAlways || pod.Spec.RestartPolicy == "" {
 			// Always means restart regardless of exit code -- on-failure
 			// would silently strand the pod as "Succeeded" on a clean

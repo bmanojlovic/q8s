@@ -1103,6 +1103,61 @@ The pod status and spec paths that env accepts are not allowed there. A pod
 label or annotation patch rewrites the mounted downwardAPI files, although a
 running container's env keeps the value it started with.
 
+## Variable references
+
+q8s expands `$(NAME)` references in `containers[].env[].value`,
+`containers[].command` and `containers[].args` with the Kubernetes algorithm.
+`$(NAME)` becomes the variable's value, an undefined reference stays literally
+`$(NAME)`, `$$` becomes one literal `$`, `$$(NAME)` becomes the literal text
+`$(NAME)`, a `$` not followed by `(` or `$` stays unchanged, and an
+unterminated `$(` stays literally. The same rules apply to init containers,
+native sidecars, Job and CronJob pod templates and ephemeral containers.
+
+Environment entries are processed in order. Variables from `envFrom` come
+first, then each explicit `env[]` entry; an explicit value may reference
+`envFrom` variables and earlier `env` entries, but a reference to a later entry
+stays literal. `valueFrom` values (`configMapKeyRef`, `secretKeyRef`,
+`fieldRef`, `resourceFieldRef`) are data and are not expanded. `command` and
+`args` are expanded against the container's final environment after all env
+expansion. Probes and lifecycle hooks are not expanded.
+
+A value that uses a Secret-derived variable (`secretKeyRef` or an `envFrom`
+`secretRef`, or an env value derived from one) is itself Secret-derived. It is
+kept out of the world-readable quadlet `.container` file and written to the
+0600 `EnvironmentFile` instead, never to an `Environment=` line. A non-secret
+env value that only references non-secret variables is expanded into the unit
+as before.
+
+When `command` or `args` reference a Secret-derived variable, q8s does not put
+the value in the unit. Each distinct referenced variable gets a synthetic
+systemd variable `Q8S_ARG_<n>` (numbered from 0 in order of first use), written
+with its value to a 0600 `<pod>.args.env` file next to the pod env file, and
+that file is loaded by the unit's `[Service] EnvironmentFile=`. The `Exec=`
+line carries `${Q8S_ARG_<n>}` references, expanded by systemd verbatim, while
+all other text in the word keeps the normal escaping. When a command element
+references a Secret-derived variable, `Entrypoint=` is written as a plain
+string with `command[0]`, and `command[1:]` followed by `args` goes into
+`Exec=`. q8s rejects with 422 a `command[0]` that references a Secret-derived
+variable
+(`spec.containers[i].command[0]: Unsupported value: the executable must not
+reference a Secret-derived variable on q8s`), or that cannot be a plain
+`Entrypoint` (a space, quote, `[` or empty value) when the command references
+a Secret-derived variable. If no element references a Secret-derived
+variable, the existing JSON `Entrypoint=` form is unchanged. No `.args.env`
+file is written when nothing references a Secret-derived variable.
+
+Ephemeral containers run from a direct `podman run` argv rather than a unit
+file, so their env, command and args are expanded fully, including Secret
+values, as in Kubernetes.
+
+Deviation: Kubernetes reads Secret values again on every container start.
+For a Pod or Deployment q8s writes the Secret-derived env file and `.args.env`
+when it renders the workload (create, template change, `kubectl rollout
+restart`), so a Secret change reaches env values and arguments only after the
+next render, not on a plain container restart. This is the same as for
+Secret-derived env values without references. A CronJob re-renders its env
+files and unit when the Secret changes, so its next run uses the new value.
+
 ## Container lifecycle hooks
 
 `lifecycle.preStop` and `lifecycle.postStart` are supported on the app

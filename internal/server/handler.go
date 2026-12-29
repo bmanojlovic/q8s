@@ -1215,6 +1215,10 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if err := s.validateCommandSecretRefs(ns, "spec", &pod.Spec, s.downwardEnvFactsForPod(&pod)); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
 		if s.admitPodSecurity(w, r, ns, pod.Name, &pod.ObjectMeta, &pod.Spec) {
 			return
 		}
@@ -1353,6 +1357,10 @@ func (s *Server) handlePods(w http.ResponseWriter, r *http.Request, ns, name str
 			return
 		}
 		if err := validatePodAnnotations("pod", &patched.Spec, patched.Labels, patched.Annotations, 0); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := s.validateCommandSecretRefs(ns, "spec", &patched.Spec, s.downwardEnvFactsForPod(&patched)); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -3372,6 +3380,10 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if err := s.validateCommandSecretRefs(ns, "spec.template.spec", &dep.Spec.Template.Spec, downwardEnvFacts{}); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
 		if err := s.deploymentHostPortConflict(&dep); err != nil {
 			s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 			return
@@ -3452,6 +3464,10 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			return
 		}
 		if err := validatePodAnnotations("deployment spec.template", &dep.Spec.Template.Spec, dep.Spec.Template.Labels, dep.Spec.Template.Annotations, deploymentReplicas(&dep)); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := s.validateCommandSecretRefs(ns, "spec.template.spec", &dep.Spec.Template.Spec, downwardEnvFacts{}); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -3554,6 +3570,10 @@ func (s *Server) handleDeployments(w http.ResponseWriter, r *http.Request, ns, n
 			return
 		}
 		if err := validatePodAnnotations("deployment spec.template", &patched.Spec.Template.Spec, patched.Spec.Template.Labels, patched.Spec.Template.Annotations, deploymentReplicas(&patched)); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := s.validateCommandSecretRefs(ns, "spec.template.spec", &patched.Spec.Template.Spec, downwardEnvFacts{}); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -4183,6 +4203,10 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if err := s.validateCommandSecretRefs(ns, "spec.template.spec", &job.Spec.Template.Spec, downwardEnvFacts{}); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
 		if err := validateUserNSSizeAnnotation("job spec.template", job.Spec.Template.Annotations); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
@@ -4255,6 +4279,10 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			return
 		}
 		if err := validatePodSpecShape("job spec.template.spec", &job.Spec.Template.Spec, podSpecValidation{fieldPath: "spec.template.spec"}); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := s.validateCommandSecretRefs(ns, "spec.template.spec", &job.Spec.Template.Spec, downwardEnvFacts{}); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -4368,6 +4396,10 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if err := s.validateCommandSecretRefs(ns, "spec.template.spec", &patched.Spec.Template.Spec, downwardEnvFacts{}); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
 		if err := validateUserNSSizeAnnotation("job spec.template", patched.Spec.Template.Annotations); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
@@ -4392,8 +4424,8 @@ func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request, ns, name str
 		if blocked {
 			s.recordPodSecurityFailedCreate("Job", ns, updated.Name, jobPodName(updated.Name), updated.UID, blockedMessage)
 		} else if s.config.QuadletDir != "" {
-			if resolved, envFile, err := s.resolvedJobEnv(updated); err == nil {
-				if files, err := quadlet.JobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec)); err == nil {
+			if resolved, envFile, secretArgs, err := s.resolvedJobEnv(updated); err == nil {
+				if files, err := quadlet.JobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMountWithSecretArgs(resolved.Namespace, &resolved.Spec.Template.Spec, secretArgs)); err == nil {
 					s.deployJobFiles(updated, files, nil)
 				}
 			}
@@ -4505,6 +4537,10 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
+		if err := s.validateCommandSecretRefs(ns, "spec.jobTemplate.spec.template.spec", &cj.Spec.JobTemplate.Spec.Template.Spec, downwardEnvFacts{}); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
 		if err := validateUserNSSizeAnnotation("cronjob spec.jobTemplate.spec.template", cj.Spec.JobTemplate.Spec.Template.Annotations); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
@@ -4572,6 +4608,10 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			return
 		}
 		if err := validatePodSpecShape("cronjob spec.jobTemplate.spec.template.spec", &cj.Spec.JobTemplate.Spec.Template.Spec, cronJobPodSpecValidation(&cj.Spec.JobTemplate.Spec.Template.Spec)); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := s.validateCommandSecretRefs(ns, "spec.jobTemplate.spec.template.spec", &cj.Spec.JobTemplate.Spec.Template.Spec, downwardEnvFacts{}); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -4673,6 +4713,10 @@ func (s *Server) handleCronJobs(w http.ResponseWriter, r *http.Request, ns, name
 			return
 		}
 		if err := validatePodSpecShape("cronjob spec.jobTemplate.spec.template.spec", &patched.Spec.JobTemplate.Spec.Template.Spec, cronJobPodSpecValidation(&patched.Spec.JobTemplate.Spec.Template.Spec)); err != nil {
+			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+			return
+		}
+		if err := s.validateCommandSecretRefs(ns, "spec.jobTemplate.spec.template.spec", &patched.Spec.JobTemplate.Spec.Template.Spec, downwardEnvFacts{}); err != nil {
 			s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 			return
 		}
@@ -5301,7 +5345,7 @@ func (s *Server) RestoreEnvFiles() {
 		}
 		for i := int32(0); i < deploymentReplicas(dep); i++ {
 			pod := s.materializeDeploymentInstance(dep, i)
-			if _, _, err := s.resolveEnvFrom(pod); err != nil {
+			if _, _, _, err := s.resolveEnvFrom(pod); err != nil {
 				fmt.Printf("restore env-file %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 			}
 		}
@@ -5313,17 +5357,17 @@ func (s *Server) RestoreEnvFiles() {
 		if isDeploymentOwned(pod) {
 			continue
 		}
-		if _, _, err := s.resolveEnvFrom(pod); err != nil {
+		if _, _, _, err := s.resolveEnvFrom(pod); err != nil {
 			fmt.Printf("restore env-file %s/%s: %v\n", pod.Namespace, pod.Name, err)
 		}
 	}
 	for _, job := range s.config.Store.AllJobs() {
-		if _, _, err := s.resolvedJobEnv(job); err != nil {
+		if _, _, _, err := s.resolvedJobEnv(job); err != nil {
 			fmt.Printf("restore env-file %s/%s: %v\n", job.Namespace, quadlet.JobEnvBaseName(job.Name), err)
 		}
 	}
 	for _, cj := range s.config.Store.AllCronJobs() {
-		if _, _, err := s.resolvedCronJobEnv(cj); err != nil {
+		if _, _, _, err := s.resolvedCronJobEnv(cj); err != nil {
 			fmt.Printf("restore env-file %s/%s: %v\n", cj.Namespace, quadlet.CronJobEnvBaseName(cj.Name), err)
 		}
 	}
@@ -5479,13 +5523,13 @@ func (s *Server) ReconcileQuadlets() {
 				needReload = true
 			}
 			wasMissing := missing(f)
-			resolved, envFile, err := s.resolveEnvFrom(pod)
+			resolved, envFile, secretArgs, err := s.resolveEnvFrom(pod)
 			if err != nil {
 				fmt.Printf("reconcile deployment %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 				continue
 			}
 			resolved = s.instanceRenderPod(resolved, i)
-			files, err := podQuadletFiles(instanceName, resolved, s.config.ConfigDir, s.matchingServiceAliases(dep.Namespace, resolved.Labels), s.podPVCMap(dep.Namespace, dep.Spec.Template.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(dep.Namespace, &resolved.Spec))
+			files, err := podQuadletFiles(instanceName, resolved, s.config.ConfigDir, s.matchingServiceAliases(dep.Namespace, resolved.Labels), s.podPVCMap(dep.Namespace, dep.Spec.Template.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMountWithSecretArgs(dep.Namespace, &resolved.Spec, secretArgs))
 			if err != nil {
 				fmt.Printf("reconcile deployment %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 				continue
@@ -5556,12 +5600,12 @@ func (s *Server) ReconcileQuadlets() {
 		finished := pod.Spec.RestartPolicy != "" && pod.Spec.RestartPolicy != corev1.RestartPolicyAlways &&
 			(pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed)
 		wasMissing := missing(f) && !finished
-		resolved, envFile, err := s.resolveEnvFrom(pod)
+		resolved, envFile, secretArgs, err := s.resolveEnvFrom(pod)
 		if err != nil {
 			fmt.Printf("reconcile pod %s/%s: %v\n", pod.Namespace, pod.Name, err)
 			continue
 		}
-		files, err := podQuadletFiles(pod.Name, resolved, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, resolved.Labels), s.podPVCMap(pod.Namespace, pod.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(pod.Namespace, &resolved.Spec))
+		files, err := podQuadletFiles(pod.Name, resolved, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, resolved.Labels), s.podPVCMap(pod.Namespace, pod.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMountWithSecretArgs(pod.Namespace, &resolved.Spec, secretArgs))
 		if err != nil {
 			fmt.Printf("reconcile pod %s/%s: %v\n", pod.Namespace, pod.Name, err)
 			continue
@@ -5665,12 +5709,12 @@ func (s *Server) ReconcileQuadlets() {
 		if missing(f) && !jobFinished(job) {
 			jobUnit = names.Host(names.KindJobService, job.Namespace, job.Name)
 		}
-		resolved, envFile, err := s.resolvedJobEnv(job)
+		resolved, envFile, secretArgs, err := s.resolvedJobEnv(job)
 		if err != nil {
 			fmt.Printf("reconcile job %s/%s: %v\n", job.Namespace, job.Name, err)
 			continue
 		}
-		files, err := quadlet.JobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec))
+		files, err := quadlet.JobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMountWithSecretArgs(resolved.Namespace, &resolved.Spec.Template.Spec, secretArgs))
 		if err != nil {
 			fmt.Printf("reconcile job %s/%s: %v\n", job.Namespace, job.Name, err)
 			continue
@@ -5712,12 +5756,12 @@ func (s *Server) ReconcileQuadlets() {
 		// The timer is started only when one of its files was missing.
 		regen := missing(cf) || missing(tf)
 		{
-			resolved, envFile, err := s.resolvedCronJobEnv(cj)
+			resolved, envFile, secretArgs, err := s.resolvedCronJobEnv(cj)
 			if err != nil {
 				fmt.Printf("reconcile cronjob %s/%s container: %v\n", cj.Namespace, cj.Name, err)
 				continue
 			}
-			files, err := quadlet.CronJobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec))
+			files, err := quadlet.CronJobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMountWithSecretArgs(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec, secretArgs))
 			if err != nil {
 				fmt.Printf("reconcile cronjob %s/%s container: %v\n", cj.Namespace, cj.Name, err)
 				continue
@@ -5811,6 +5855,14 @@ func (s *Server) workloadMount(ns string, spec *corev1.PodSpec) quadlet.Workload
 	if w.Enabled && w.Dir != "" {
 		s.ensureWorkloadKubeconfig(ns)
 	}
+	return w
+}
+
+// workloadMountWithSecretArgs adds the command/args render metadata produced
+// by env resolution to the workload mount passed to the quadlet generator.
+func (s *Server) workloadMountWithSecretArgs(ns string, spec *corev1.PodSpec, secretArgs *quadlet.SecretArgsRender) quadlet.WorkloadMount {
+	w := s.workloadMount(ns, spec)
+	w.SecretArgs = secretArgs
 	return w
 }
 
@@ -5935,12 +5987,12 @@ func (s *Server) deployPodQuadlet(pod *corev1.Pod, restart bool) bool {
 		return false
 	}
 	pod = s.applyNodePorts(pod)
-	resolved, envFile, err := s.resolveEnvFrom(pod)
+	resolved, envFile, secretArgs, err := s.resolveEnvFrom(pod)
 	if err != nil {
 		s.podMaterializeFailed(pod, "resolving env references", err)
 		return false
 	}
-	files, err := podQuadletFiles(pod.Name, resolved, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, resolved.Labels), s.podPVCMap(pod.Namespace, pod.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(pod.Namespace, &resolved.Spec))
+	files, err := podQuadletFiles(pod.Name, resolved, s.config.ConfigDir, s.matchingServiceAliases(pod.Namespace, resolved.Labels), s.podPVCMap(pod.Namespace, pod.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMountWithSecretArgs(pod.Namespace, &resolved.Spec, secretArgs))
 	if err != nil {
 		s.podMaterializeFailed(pod, "generating quadlet", err)
 		return false
@@ -6454,12 +6506,12 @@ func (s *Server) generateJobQuadlet(job *batchv1.Job) bool {
 		s.markJobWaitingForDevice(job.Namespace, job.Name, device)
 		return false
 	}
-	resolved, envFile, err := s.resolvedJobEnv(job)
+	resolved, envFile, secretArgs, err := s.resolvedJobEnv(job)
 	if err != nil {
 		fmt.Printf("job quadlet %s: %v\n", job.Name, err)
 		return false
 	}
-	files, err := quadlet.JobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.Template.Spec))
+	files, err := quadlet.JobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMountWithSecretArgs(resolved.Namespace, &resolved.Spec.Template.Spec, secretArgs))
 	if err != nil {
 		fmt.Printf("job quadlet %s: %v\n", job.Name, err)
 		return false
@@ -6585,12 +6637,12 @@ func (s *Server) deployCronJobQuadlets(cj *batchv1.CronJob, start bool) bool {
 	if timerDir == "" {
 		timerDir = quadletDir
 	}
-	resolved, envFile, err := s.resolvedCronJobEnv(cj)
+	resolved, envFile, secretArgs, err := s.resolvedCronJobEnv(cj)
 	if err != nil {
 		fmt.Printf("cronjob container %s: %v\n", cj.Name, err)
 		return false
 	}
-	containerFiles, err := quadlet.CronJobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMount(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec))
+	containerFiles, err := quadlet.CronJobUnitsWithDevices(resolved.Name, resolved, s.config.ConfigDir, s.podPVCMap(resolved.Namespace, resolved.Spec.JobTemplate.Spec.Template.Spec), envFile, s.config.Devices, s.workloadMountWithSecretArgs(resolved.Namespace, &resolved.Spec.JobTemplate.Spec.Template.Spec, secretArgs))
 	if err != nil {
 		fmt.Printf("cronjob container %s: %v\n", cj.Name, err)
 		return false
@@ -7157,13 +7209,13 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	if stored != nil {
 		pod = stored
 	}
-	resolved, envFile, err := s.resolveEnvFrom(pod)
+	resolved, envFile, secretArgs, err := s.resolveEnvFrom(pod)
 	if err != nil {
 		fmt.Printf("deployment instance quadlet %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 		return false
 	}
 	resolved = s.instanceRenderPod(resolved, i)
-	files, err := podQuadletFiles(instanceName, resolved, s.config.ConfigDir, s.matchingServiceAliases(dep.Namespace, resolved.Labels), s.podPVCMap(dep.Namespace, dep.Spec.Template.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMount(dep.Namespace, &resolved.Spec))
+	files, err := podQuadletFiles(instanceName, resolved, s.config.ConfigDir, s.matchingServiceAliases(dep.Namespace, resolved.Labels), s.podPVCMap(dep.Namespace, dep.Spec.Template.Spec), envFile, s.networkAttachments(resolved), s.config.Devices, s.workloadMountWithSecretArgs(dep.Namespace, &resolved.Spec, secretArgs))
 	if err != nil {
 		fmt.Printf("deployment instance quadlet %s/%s-%d: %v\n", dep.Namespace, dep.Name, i, err)
 		return false
@@ -7908,84 +7960,51 @@ func (s *Server) removeSecretFiles(sec *corev1.Secret) {
 
 // resolveEnvFrom resolves a Pod's env references and returns a deep copy plus
 // the path to a 0600 EnvironmentFile holding any Secret-derived values (empty
-// string if none). Fails if a non-optional ConfigMap/Secret/key ref can't be
-// resolved -- matching real Kubernetes, which refuses to start such a pod
+// string if none), and the command/args render metadata for Secret-derived
+// variable references. Fails if a non-optional ConfigMap/Secret/key ref can't
+// be resolved -- matching real Kubernetes, which refuses to start such a pod
 // (CreateContainerConfigError) rather than silently running it with a blank
 // value.
-func (s *Server) resolveEnvFrom(pod *corev1.Pod) (*corev1.Pod, string, error) {
+func (s *Server) resolveEnvFrom(pod *corev1.Pod) (*corev1.Pod, string, *quadlet.SecretArgsRender, error) {
 	copied := pod.DeepCopy()
 	facts := s.downwardEnvFactsForPod(copied)
-	// Init containers are rendered with the same env handling as app
-	// containers, so their references must be resolved into the pod copy too.
-	groups := [][]corev1.Container{copied.Spec.InitContainers, copied.Spec.Containers}
-	secretNames := map[string]bool{}
-	for _, group := range groups {
-		names, err := s.resolveContainerEnv(pod.Namespace, group, &copied.Spec, facts)
-		if err != nil {
-			return nil, "", err
-		}
-		for k, v := range names {
-			secretNames[k] = v
-		}
-	}
-	envFile, err := s.writeEnvFile(pod.Namespace, pod.Name, secretNames, groups...)
+	envFile, secretArgs, err := s.resolveWorkloadEnv(pod.Namespace, pod.Name, "spec", &copied.Spec, facts)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	s.writeWorkloadProjectedVolumes(pod.Namespace, pod.Name, &copied.Spec, facts)
-	return copied, envFile, nil
+	return copied, envFile, secretArgs, nil
 }
 
 // resolvedJobEnv is resolveEnvFrom for a Job's pod template.
-func (s *Server) resolvedJobEnv(job *batchv1.Job) (*batchv1.Job, string, error) {
+func (s *Server) resolvedJobEnv(job *batchv1.Job) (*batchv1.Job, string, *quadlet.SecretArgsRender, error) {
 	resolved := job.DeepCopy()
 	facts := downwardEnvFactsForJob(job)
-	groups := [][]corev1.Container{resolved.Spec.Template.Spec.InitContainers, resolved.Spec.Template.Spec.Containers}
-	secretNames := map[string]bool{}
-	for _, group := range groups {
-		names, err := s.resolveContainerEnv(resolved.Namespace, group, &resolved.Spec.Template.Spec, facts)
-		if err != nil {
-			return nil, "", err
-		}
-		for k, v := range names {
-			secretNames[k] = v
-		}
-	}
-	envFile, err := s.writeEnvFile(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), secretNames, groups...)
+	spec := &resolved.Spec.Template.Spec
+	envFile, secretArgs, err := s.resolveWorkloadEnv(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), "spec.template.spec", spec, facts)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), &resolved.Spec.Template.Spec, facts)
-	return resolved, envFile, nil
+	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.JobEnvBaseName(resolved.Name), spec, facts)
+	return resolved, envFile, secretArgs, nil
 }
 
 // resolvedCronJobEnv is resolveEnvFrom for a CronJob's pod template.
-func (s *Server) resolvedCronJobEnv(cj *batchv1.CronJob) (*batchv1.CronJob, string, error) {
+func (s *Server) resolvedCronJobEnv(cj *batchv1.CronJob) (*batchv1.CronJob, string, *quadlet.SecretArgsRender, error) {
 	resolved := cj.DeepCopy()
 	facts := downwardEnvFactsForCronJob(cj)
 	spec := &resolved.Spec.JobTemplate.Spec.Template.Spec
-	groups := [][]corev1.Container{spec.InitContainers, spec.Containers}
-	secretNames := map[string]bool{}
-	for _, group := range groups {
-		names, err := s.resolveContainerEnv(resolved.Namespace, group, spec, facts)
-		if err != nil {
-			return nil, "", err
-		}
-		for k, v := range names {
-			secretNames[k] = v
-		}
-	}
-	envFile, err := s.writeEnvFile(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), secretNames, groups...)
+	envFile, secretArgs, err := s.resolveWorkloadEnv(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), "spec.jobTemplate.spec.template.spec", spec, facts)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	s.writeWorkloadProjectedVolumes(resolved.Namespace, quadlet.CronJobEnvBaseName(resolved.Name), spec, facts)
-	return resolved, envFile, nil
+	return resolved, envFile, secretArgs, nil
 }
 
 // podSpecUsesEnvSource reports whether a pod template reads a Secret or
 // ConfigMap through env[].valueFrom or envFrom[]. Every container is checked
-// because resolveContainerEnv resolves init containers as well as app
+// because resolveWorkloadEnv resolves init containers as well as app
 // containers into the rendered quadlet and EnvironmentFile.
 func podSpecUsesEnvSource(spec *corev1.PodSpec, secretName, configMapName string) bool {
 	for _, c := range quadlet.AllContainers(spec) {
@@ -8062,181 +8081,301 @@ func (s *Server) refreshCronJobsUsingEnvSource(ns, secretName, configMapName str
 	}
 }
 
-// resolveContainerEnv resolves Env[i].ValueFrom.{ConfigMapKeyRef,SecretKeyRef,
-// FieldRef,ResourceFieldRef} and EnvFrom references in place. The quadlet
-// generator only ever emits env.Value verbatim, so an unresolved ValueFrom
-// silently renders as an empty Environment= line (confirmed live 2026-08-29:
-// APP_VIEW_TOKEN etc. all came out blank, and the app exited 0 on missing
-// config instead of crash-looping visibly). Returns the set of env var names
-// whose value came from a Secret, so callers can route them to a 0600
-// EnvironmentFile instead of the world-readable-ish quadlet .container file,
-// and errors out if a non-optional ref can't be resolved instead of leaving it
-// silently blank. spec and facts supply the pod facts a downward API env
-// reference resolves from.
-func (s *Server) resolveContainerEnv(ns string, containers []corev1.Container, spec *corev1.PodSpec, facts downwardEnvFacts) (map[string]bool, error) {
-	secretNames := map[string]bool{}
-	for ci := range containers {
-		c := &containers[ci]
-		for ei := range c.Env {
-			ev := &c.Env[ei]
-			if ev.ValueFrom == nil {
-				continue
-			}
-			if ref := ev.ValueFrom.ConfigMapKeyRef; ref != nil {
-				cm, err := s.getConfigMap(ns, ref.Name)
-				v, ok := "", false
-				if err == nil {
-					v, ok = cm.Data[ref.Key]
-				}
-				if !ok {
-					if ref.Optional != nil && *ref.Optional {
-						continue
-					}
-					return nil, fmt.Errorf("env %s: configMapKeyRef %s/%s key %q not found", ev.Name, ns, ref.Name, ref.Key)
-				}
-				ev.Value = v
-			}
-			if ref := ev.ValueFrom.SecretKeyRef; ref != nil {
-				sec, err := s.config.Store.GetSecret(ns, ref.Name)
-				v, ok := "", false
-				if err == nil {
-					if bv, bok := sec.Data[ref.Key]; bok {
-						v, ok = string(bv), true
-					} else if sv, sok := sec.StringData[ref.Key]; sok {
-						v, ok = sv, true
-					}
-				}
-				if !ok {
-					if ref.Optional != nil && *ref.Optional {
-						continue
-					}
-					return nil, fmt.Errorf("env %s: secretKeyRef %s/%s key %q not found", ev.Name, ns, ref.Name, ref.Key)
-				}
-				ev.Value = v
-				secretNames[ev.Name] = true
-			}
-			if ref := ev.ValueFrom.FieldRef; ref != nil {
-				v, err := downwardFieldRefValue(facts, ref)
-				if err != nil {
-					return nil, fmt.Errorf("env %s: %w", ev.Name, err)
-				}
-				ev.Value = v
-			}
-			if ref := ev.ValueFrom.ResourceFieldRef; ref != nil {
-				v, err := downwardResourceFieldRefValue(spec, c.Name, ref)
-				if err != nil {
-					return nil, fmt.Errorf("env %s: %w", ev.Name, err)
-				}
-				ev.Value = v
-			}
-			ev.ValueFrom = nil
-		}
-		if len(c.EnvFrom) == 0 {
-			continue
-		}
-		for _, ef := range c.EnvFrom {
-			prefix := ef.Prefix
-			if ef.ConfigMapRef != nil {
-				cm, err := s.getConfigMap(ns, ef.ConfigMapRef.Name)
-				if err != nil {
-					if ef.ConfigMapRef.Optional != nil && *ef.ConfigMapRef.Optional {
-						continue
-					}
-					return nil, fmt.Errorf("envFrom: configMapRef %s/%s not found", ns, ef.ConfigMapRef.Name)
-				}
-				keys := make([]string, 0, len(cm.Data))
-				for k := range cm.Data {
-					keys = append(keys, k)
-				}
-				sort.Strings(keys)
-				for _, k := range keys {
-					c.Env = append(c.Env, corev1.EnvVar{Name: prefix + k, Value: cm.Data[k]})
-				}
-			}
-			if ef.SecretRef != nil {
-				sec, err := s.config.Store.GetSecret(ns, ef.SecretRef.Name)
-				if err != nil {
-					if ef.SecretRef.Optional != nil && *ef.SecretRef.Optional {
-						continue
-					}
-					return nil, fmt.Errorf("envFrom: secretRef %s/%s not found", ns, ef.SecretRef.Name)
-				}
-				dataKeys := make([]string, 0, len(sec.Data))
-				for k := range sec.Data {
-					dataKeys = append(dataKeys, k)
-				}
-				sort.Strings(dataKeys)
-				for _, k := range dataKeys {
-					c.Env = append(c.Env, corev1.EnvVar{Name: prefix + k, Value: string(sec.Data[k])})
-					secretNames[prefix+k] = true
-				}
-				stringKeys := make([]string, 0, len(sec.StringData))
-				for k := range sec.StringData {
-					stringKeys = append(stringKeys, k)
-				}
-				sort.Strings(stringKeys)
-				for _, k := range stringKeys {
-					c.Env = append(c.Env, corev1.EnvVar{Name: prefix + k, Value: sec.StringData[k]})
-					secretNames[prefix+k] = true
-				}
-			}
-		}
-		c.EnvFrom = nil
-	}
-	return secretNames, nil
+// resolvedEnvEntry is one final environment entry of a container after
+// envFrom and valueFrom resolution and $(NAME) expansion.
+type resolvedEnvEntry struct {
+	name   string
+	value  string
+	secret bool
 }
 
-// writeEnvFile splits any Secret-derived Env entries (per secretNames) out of
-// every container's Env and writes them as a 0600 systemd EnvironmentFile,
-// next to the per-secret files writeSecretFiles already writes at the same
-// permissions -- unlike those, they don't otherwise land on disk anywhere, so
-// without this they'd only ever have been emitted as Environment= lines in
-// the quadlet .container file, which writeQuadletFile writes 0644 (confirmed
-// live 2026-08-29: APP_VIEW_TOKEN and APP_API_KEY were both readable
-// in that file to any local user). A single-container pod keeps exactly the
-// old single-container behaviour; all members of a pod share the one file.
-// Returns "" if there was nothing to split.
-func (s *Server) writeEnvFile(ns, name string, secretNames map[string]bool, groups ...[]corev1.Container) (string, error) {
-	if len(secretNames) == 0 {
-		return "", nil
+// resolveWorkloadEnv resolves every container's environment, expands env
+// values in order, splits Secret-derived values out of the rendered container
+// env into the 0600 env file, and builds the command/args render plan, writing
+// the .args.env file when command or args reference a Secret-derived variable.
+func (s *Server) resolveWorkloadEnv(ns, base, fieldPath string, spec *corev1.PodSpec, facts downwardEnvFacts) (string, *quadlet.SecretArgsRender, error) {
+	builder := quadlet.NewArgPlanBuilder()
+	var secretLines []resolvedEnvEntry
+	groups := []struct {
+		containers []corev1.Container
+		init       bool
+		field      string
+	}{
+		{spec.InitContainers, true, fieldPath + ".initContainers"},
+		{spec.Containers, false, fieldPath + ".containers"},
 	}
-	var lines strings.Builder
-	for _, containers := range groups {
-		for ci := range containers {
-			c := &containers[ci]
-			kept := c.Env[:0]
-			for _, ev := range c.Env {
-				if !secretNames[ev.Name] {
-					kept = append(kept, ev)
+	for _, group := range groups {
+		for ci := range group.containers {
+			c := &group.containers[ci]
+			entries, values, secret, err := s.resolveContainerEntries(ns, c, spec, facts)
+			if err != nil {
+				return "", nil, err
+			}
+			key := quadlet.ArgContainerKey(group.init, c.Name)
+			if err := builder.PlanContainer(key, *c, values, secret, fmt.Sprintf("%s[%d]", group.field, ci)); err != nil {
+				return "", nil, err
+			}
+			kept := make([]corev1.EnvVar, 0, len(entries))
+			for _, entry := range entries {
+				if entry.secret {
+					secretLines = append(secretLines, entry)
 					continue
 				}
-				if strings.ContainsAny(ev.Value, "\n\r\x00") {
-					return "", fmt.Errorf("env %s: secret value must not contain control characters", ev.Name)
-				}
-				lines.WriteString(ev.Name)
-				lines.WriteByte('=')
-				lines.WriteString(ev.Value)
-				lines.WriteByte('\n')
+				kept = append(kept, corev1.EnvVar{Name: entry.name, Value: entry.value})
 			}
 			c.Env = kept
+			c.EnvFrom = nil
 		}
 	}
-	if lines.Len() == 0 {
-		return "", nil
+	return s.writeEnvFile(ns, base, secretLines, builder)
+}
+
+// resolveContainerEntries resolves one container's envFrom and valueFrom
+// references and expands literal env values in order. envFrom values come
+// first, then each env entry; a value only sees envFrom variables and earlier
+// env entries. valueFrom data is not expanded.
+func (s *Server) resolveContainerEntries(ns string, c *corev1.Container, spec *corev1.PodSpec, facts downwardEnvFacts) ([]resolvedEnvEntry, map[string]string, map[string]bool, error) {
+	var fromEntries []resolvedEnvEntry
+	for _, ef := range c.EnvFrom {
+		prefix := ef.Prefix
+		if ef.ConfigMapRef != nil {
+			cm, err := s.getConfigMap(ns, ef.ConfigMapRef.Name)
+			if err != nil {
+				if ef.ConfigMapRef.Optional != nil && *ef.ConfigMapRef.Optional {
+					continue
+				}
+				return nil, nil, nil, fmt.Errorf("envFrom: configMapRef %s/%s not found", ns, ef.ConfigMapRef.Name)
+			}
+			keys := make([]string, 0, len(cm.Data))
+			for k := range cm.Data {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				fromEntries = append(fromEntries, resolvedEnvEntry{name: prefix + k, value: cm.Data[k]})
+			}
+		}
+		if ef.SecretRef != nil {
+			sec, err := s.config.Store.GetSecret(ns, ef.SecretRef.Name)
+			if err != nil {
+				if ef.SecretRef.Optional != nil && *ef.SecretRef.Optional {
+					continue
+				}
+				return nil, nil, nil, fmt.Errorf("envFrom: secretRef %s/%s not found", ns, ef.SecretRef.Name)
+			}
+			dataKeys := make([]string, 0, len(sec.Data))
+			for k := range sec.Data {
+				dataKeys = append(dataKeys, k)
+			}
+			sort.Strings(dataKeys)
+			for _, k := range dataKeys {
+				fromEntries = append(fromEntries, resolvedEnvEntry{name: prefix + k, value: string(sec.Data[k]), secret: true})
+			}
+			stringKeys := make([]string, 0, len(sec.StringData))
+			for k := range sec.StringData {
+				stringKeys = append(stringKeys, k)
+			}
+			sort.Strings(stringKeys)
+			for _, k := range stringKeys {
+				fromEntries = append(fromEntries, resolvedEnvEntry{name: prefix + k, value: sec.StringData[k], secret: true})
+			}
+		}
 	}
+
+	values := make(map[string]string, len(fromEntries)+len(c.Env))
+	secret := make(map[string]bool, len(fromEntries)+len(c.Env))
+	for _, entry := range fromEntries {
+		values[entry.name] = entry.value
+		secret[entry.name] = entry.secret
+	}
+
+	var explicit []resolvedEnvEntry
+	for ei := range c.Env {
+		ev := &c.Env[ei]
+		if ev.ValueFrom == nil {
+			value, used := quadlet.ExpandTracked(ev.Value, func(name string) (string, bool) {
+				v, ok := values[name]
+				return v, ok
+			})
+			isSecret := false
+			for _, name := range used {
+				if secret[name] {
+					isSecret = true
+					break
+				}
+			}
+			values[ev.Name] = value
+			secret[ev.Name] = isSecret
+			explicit = append(explicit, resolvedEnvEntry{name: ev.Name, value: value, secret: isSecret})
+			continue
+		}
+
+		value := ""
+		isSecret := false
+		resolved := false
+		optionalMissing := false
+		if ref := ev.ValueFrom.ConfigMapKeyRef; ref != nil {
+			cm, err := s.getConfigMap(ns, ref.Name)
+			v, ok := "", false
+			if err == nil {
+				v, ok = cm.Data[ref.Key]
+			}
+			if !ok {
+				if ref.Optional != nil && *ref.Optional {
+					optionalMissing = true
+				} else {
+					return nil, nil, nil, fmt.Errorf("env %s: configMapKeyRef %s/%s key %q not found", ev.Name, ns, ref.Name, ref.Key)
+				}
+			} else {
+				value = v
+				resolved = true
+			}
+		}
+		if ref := ev.ValueFrom.SecretKeyRef; ref != nil && !optionalMissing {
+			sec, err := s.config.Store.GetSecret(ns, ref.Name)
+			v, ok := "", false
+			if err == nil {
+				if bv, bok := sec.Data[ref.Key]; bok {
+					v, ok = string(bv), true
+				} else if sv, sok := sec.StringData[ref.Key]; sok {
+					v, ok = sv, true
+				}
+			}
+			if !ok {
+				if ref.Optional != nil && *ref.Optional {
+					optionalMissing = true
+				} else {
+					return nil, nil, nil, fmt.Errorf("env %s: secretKeyRef %s/%s key %q not found", ev.Name, ns, ref.Name, ref.Key)
+				}
+			} else {
+				value = v
+				isSecret = true
+				resolved = true
+			}
+		}
+		if ref := ev.ValueFrom.FieldRef; ref != nil && !optionalMissing {
+			v, err := downwardFieldRefValue(facts, ref)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("env %s: %w", ev.Name, err)
+			}
+			value = v
+			resolved = true
+		}
+		if ref := ev.ValueFrom.ResourceFieldRef; ref != nil && !optionalMissing {
+			v, err := downwardResourceFieldRefValue(spec, c.Name, ref)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("env %s: %w", ev.Name, err)
+			}
+			value = v
+			resolved = true
+		}
+		if optionalMissing && !resolved {
+			explicit = append(explicit, resolvedEnvEntry{name: ev.Name, value: ev.Value})
+			continue
+		}
+		values[ev.Name] = value
+		secret[ev.Name] = isSecret
+		explicit = append(explicit, resolvedEnvEntry{name: ev.Name, value: value, secret: isSecret})
+	}
+
+	explicitNames := make(map[string]bool, len(explicit))
+	for _, entry := range explicit {
+		explicitNames[entry.name] = true
+	}
+	entries := append([]resolvedEnvEntry(nil), explicit...)
+	for _, entry := range fromEntries {
+		if explicitNames[entry.name] {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	return entries, values, secret, nil
+}
+
+func quoteArgsEnvValue(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	return strings.ReplaceAll(value, `"`, `\"`)
+}
+
+// writeEnvFile splits any Secret-derived Env entries out of every container's
+// Env, writes them as a 0600 systemd EnvironmentFile, and writes the 0600
+// .args.env file when command or args reference a Secret-derived variable.
+// Both files live in {secretDir}/{ns}/_env next to the per-secret files
+// writeSecretFiles already writes at the same permissions -- unlike those,
+// they don't otherwise land on disk anywhere, so without this they'd only
+// ever have been emitted as Environment= lines in the quadlet .container file,
+// which writeQuadletFile writes 0644. A single-container pod keeps exactly the
+// old single-container behaviour; all members of a pod share the one file.
+// Returns "" if there was nothing to split.
+func (s *Server) writeEnvFile(ns, base string, secretLines []resolvedEnvEntry, builder *quadlet.ArgPlanBuilder) (string, *quadlet.SecretArgsRender, error) {
+	argsEntries := builder.Entries()
+	for _, line := range secretLines {
+		if strings.ContainsAny(line.value, "\n\r\x00") {
+			return "", nil, fmt.Errorf("env %s: secret value must not contain control characters", line.name)
+		}
+	}
+	for _, entry := range argsEntries {
+		if strings.ContainsAny(entry.Value, "\n\r\x00") {
+			return "", nil, fmt.Errorf("env %s: secret value must not contain control characters", entry.Source)
+		}
+	}
+
 	secretDir := s.secretBaseDir()
 	if secretDir == "" {
-		return "", fmt.Errorf("no secret directory configured, cannot write env file for %s/%s", ns, name)
+		if len(secretLines) > 0 {
+			return "", nil, fmt.Errorf("no secret directory configured, cannot write env file for %s/%s", ns, base)
+		}
+		if len(argsEntries) > 0 {
+			return "", nil, fmt.Errorf("no secret directory configured, cannot write args env file for %s/%s", ns, base)
+		}
+		return "", nil, nil
 	}
+
 	dir := filepath.Join(secretDir, ns, "_env")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", fmt.Errorf("env dir %s: %w", dir, err)
+	argsPath := filepath.Join(dir, quadlet.ArgsEnvFileName(base))
+	render := builder.Render()
+	if len(secretLines) > 0 || len(argsEntries) > 0 {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return "", nil, fmt.Errorf("env dir %s: %w", dir, err)
+		}
 	}
-	path := filepath.Join(dir, quadlet.EnvFileName(name))
-	if err := fsutil.WriteFileAtomic(path, []byte(lines.String()), 0600); err != nil {
-		return "", fmt.Errorf("write env file %s: %w", path, err)
+
+	envFile := ""
+	if len(secretLines) > 0 {
+		var lines strings.Builder
+		for _, line := range secretLines {
+			lines.WriteString(line.name)
+			lines.WriteByte('=')
+			lines.WriteString(line.value)
+			lines.WriteByte('\n')
+		}
+		path := filepath.Join(dir, quadlet.EnvFileName(base))
+		if err := fsutil.WriteFileAtomic(path, []byte(lines.String()), 0600); err != nil {
+			return "", nil, fmt.Errorf("write env file %s: %w", path, err)
+		}
+		envFile = path
 	}
-	return path, nil
+
+	if len(argsEntries) > 0 {
+		var lines strings.Builder
+		for _, entry := range argsEntries {
+			lines.WriteString(entry.Name)
+			lines.WriteString(`="`)
+			lines.WriteString(quoteArgsEnvValue(entry.Value))
+			lines.WriteString("\"\n")
+		}
+		if err := fsutil.WriteFileAtomic(argsPath, []byte(lines.String()), 0600); err != nil {
+			return "", nil, fmt.Errorf("write args env file %s: %w", argsPath, err)
+		}
+		if render != nil {
+			render.File = argsPath
+		}
+	} else {
+		if err := os.Remove(argsPath); err != nil && !os.IsNotExist(err) {
+			fmt.Printf("remove args env file %s: %v\n", argsPath, err)
+		}
+	}
+	return envFile, render, nil
 }
 
 // envFilePath returns the Secret-derived EnvironmentFile of the workload whose
@@ -8252,18 +8391,30 @@ func (s *Server) envFilePath(ns, base string) string {
 	return filepath.Join(secretDir, ns, "_env", quadlet.EnvFileName(base))
 }
 
+// argsEnvFilePath returns the Secret-derived command/args EnvironmentFile of
+// the workload whose generated pod-name base is base, or "" when no secrets
+// directory is configured.
+func (s *Server) argsEnvFilePath(ns, base string) string {
+	secretDir := s.secretBaseDir()
+	if secretDir == "" {
+		return ""
+	}
+	return filepath.Join(secretDir, ns, "_env", quadlet.ArgsEnvFileName(base))
+}
+
 // removeEnvFile deletes a deleted workload's Secret-derived EnvironmentFile.
 // It is best effort, like the quadlet removal around it: the object is already
 // gone from the store, so a leftover file is only disk clutter, and the doctor
 // env-file check reports one that remains. Never removes a running workload's
 // file: every caller runs on a delete or scale-down path.
 func (s *Server) removeEnvFile(ns, base string) {
-	path := s.envFilePath(ns, base)
-	if path == "" {
-		return
-	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		fmt.Printf("remove env file %s: %v\n", path, err)
+	for _, path := range []string{s.envFilePath(ns, base), s.argsEnvFilePath(ns, base)} {
+		if path == "" {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			fmt.Printf("remove env file %s: %v\n", path, err)
+		}
 	}
 }
 

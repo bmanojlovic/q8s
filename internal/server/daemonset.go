@@ -172,6 +172,10 @@ func (s *Server) validateDaemonSetWrite(w http.ResponseWriter, r *http.Request, 
 		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
 		return false, false, ""
 	}
+	if err := s.validateCommandSecretRefs(dep.Namespace, "spec.template.spec", &dep.Spec.Template.Spec, downwardEnvFacts{}); err != nil {
+		s.respondStatus(w, http.StatusUnprocessableEntity, "Invalid", "%s", err.Error())
+		return false, false, ""
+	}
 	if err := s.deploymentHostPortConflict(dep); err != nil {
 		s.respondStatus(w, http.StatusConflict, "Conflict", "%s", err.Error())
 		return false, false, ""

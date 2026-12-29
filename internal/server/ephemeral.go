@@ -72,23 +72,55 @@ func ephemeralJoin(target string) string {
 	return "container:" + target
 }
 
+// expandEphemeralContainer applies Kubernetes $(NAME) expansion to the
+// ephemeral container's env values in order and to command and args using the
+// final environment. Ephemeral containers run as a podman argv, so secret
+// values can be expanded directly here without a unit file.
+func expandEphemeralContainer(c corev1.EphemeralContainer) corev1.EphemeralContainer {
+	out := c
+	values := make(map[string]string, len(c.Env))
+	out.Env = make([]corev1.EnvVar, len(c.Env))
+	for i, ev := range c.Env {
+		value := quadlet.Expand(ev.Value, quadlet.MappingForEnv(values))
+		env := ev
+		env.Value = value
+		out.Env[i] = env
+		values[ev.Name] = value
+	}
+	mapping := quadlet.MappingForEnv(values)
+	if c.Command != nil {
+		out.Command = make([]string, len(c.Command))
+		for i, part := range c.Command {
+			out.Command[i] = quadlet.Expand(part, mapping)
+		}
+	}
+	if c.Args != nil {
+		out.Args = make([]string, len(c.Args))
+		for i, part := range c.Args {
+			out.Args[i] = quadlet.Expand(part, mapping)
+		}
+	}
+	return out
+}
+
 // ephemeralPodmanRunArgs builds the podman argv for one ephemeral container.
 // The order is fixed so the result is directly testable. An ephemeral
 // container is never restarted. It has no --rm: the sync loop records its
 // exit and then removes it (see ephemeralJoin). podman run -d --rm started by
 // the API server intermittently failed to save the new container's state.
 func ephemeralPodmanRunArgs(o ephemeralRunOptions) []string {
+	container := expandEphemeralContainer(o.Container)
 	// --replace: the entry was just validated as new for this pod, so a
 	// container that already has this name is a leftover (for example of a
 	// deleted pod with the same name) and must not block the start.
 	args := []string{"run", "-d", "--replace", "--name", o.PodmanName, "--log-driver", "journald"}
-	if o.Container.Stdin {
+	if container.Stdin {
 		args = append(args, "-i")
 	}
-	if o.Container.TTY {
+	if container.TTY {
 		args = append(args, "-t")
 	}
-	if sc := o.Container.SecurityContext; sc != nil && sc.Capabilities != nil {
+	if sc := container.SecurityContext; sc != nil && sc.Capabilities != nil {
 		for _, capability := range sc.Capabilities.Add {
 			if isSysPtrace(capability) {
 				args = append(args, "--cap-add", "SYS_PTRACE")
@@ -110,16 +142,16 @@ func ephemeralPodmanRunArgs(o ephemeralRunOptions) []string {
 			args = append(args, "--security-opt", "label=role:"+selinux.Role)
 		}
 	}
-	if len(o.Container.Command) > 0 {
+	if len(container.Command) > 0 {
 		// command replaces the image ENTRYPOINT, matching the quadlet
 		// Entrypoint= rendering. A JSON array keeps a multi-element command
 		// as one argv for podman.
-		if encoded, err := json.Marshal(o.Container.Command); err == nil {
+		if encoded, err := json.Marshal(container.Command); err == nil {
 			args = append(args, "--entrypoint", string(encoded))
 		}
 	}
-	if o.Container.WorkingDir != "" {
-		args = append(args, "--workdir", o.Container.WorkingDir)
+	if container.WorkingDir != "" {
+		args = append(args, "--workdir", container.WorkingDir)
 	}
 	if o.Identity.RunAsUser != nil {
 		user := strconv.FormatInt(*o.Identity.RunAsUser, 10)
@@ -131,7 +163,7 @@ func ephemeralPodmanRunArgs(o ephemeralRunOptions) []string {
 	for _, gid := range o.Identity.GroupAdds {
 		args = append(args, "--group-add", strconv.FormatInt(gid, 10))
 	}
-	for _, env := range o.Container.Env {
+	for _, env := range container.Env {
 		args = append(args, "--env", env.Name+"="+env.Value)
 	}
 	keys := make([]string, 0, len(o.Labels))
@@ -156,8 +188,8 @@ func ephemeralPodmanRunArgs(o ephemeralRunOptions) []string {
 	if o.UseUserNS {
 		args = append(args, "--userns", ephemeralJoin(o.TargetContainer))
 	}
-	args = append(args, o.Container.Image)
-	args = append(args, o.Container.Args...)
+	args = append(args, container.Image)
+	args = append(args, container.Args...)
 	return args
 }
 

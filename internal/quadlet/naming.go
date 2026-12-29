@@ -74,6 +74,13 @@ func EnvFileName(base string) string {
 	return names.Host(names.KindEnvPod, "", base)
 }
 
+// ArgsEnvFileName is the systemd EnvironmentFile name holding the synthetic
+// Q8S_ARG_<n> values used by the [Service] section when command or args
+// reference a Secret-derived environment variable.
+func ArgsEnvFileName(base string) string {
+	return strings.TrimSuffix(EnvFileName(base), ".env") + ".args.env"
+}
+
 // JobEnvBaseName is the generated pod-name base of a Job's EnvironmentFile.
 // The names package includes the .env extension, which EnvFileName adds here.
 func JobEnvBaseName(job string) string {

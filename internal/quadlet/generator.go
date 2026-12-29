@@ -488,6 +488,7 @@ func ContainerWithDevices(name string, pod *corev1.Pod, configDir string, servic
 	if len(pod.Spec.Containers) == 0 {
 		return nil, fmt.Errorf("pod has no containers")
 	}
+	wm := workloadMountArg(workload)
 	content, err := renderContainer(containerRender{
 		pod:            pod,
 		container:      pod.Spec.Containers[0],
@@ -499,8 +500,10 @@ func ContainerWithDevices(name string, pod *corev1.Pod, configDir string, servic
 		pvcMap:         pvcMap,
 		envFile:        envFile,
 		standalone:     true,
-		workload:       workloadMountArg(workload),
+		workload:       wm,
 		devices:        devices,
+		argPlan:        planFor(wm.SecretArgs, false, pod.Spec.Containers[0].Name),
+		argsEnvFile:    secretArgsFile(wm.SecretArgs),
 	})
 	if err != nil {
 		return nil, err
@@ -547,7 +550,7 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 		writeUserNS(&b, job.Spec.Template.Annotations)
 	}
 
-	if err := writeCommandAndArgs(&b, spec.Containers[0]); err != nil {
+	if err := writeCommandAndArgs(&b, spec.Containers[0], planFor(workloadMount.SecretArgs, false, spec.Containers[0].Name)); err != nil {
 		return nil, err
 	}
 
@@ -727,6 +730,9 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 
 	// Jobs don't restart; Type=oneshot is handled by the container exiting cleanly.
 	b.WriteString("\n[Service]\n")
+	if err := writeServiceArgEnvFile(&b, workloadMount.SecretArgs, planFor(workloadMount.SecretArgs, false, spec.Containers[0].Name)); err != nil {
+		return nil, err
+	}
 	b.WriteString("Restart=no\n")
 	// Keep the finished unit loaded as "active (exited)" with its exit
 	// timestamp. Otherwise systemd unloads a successful unit nobody references
@@ -981,7 +987,7 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 		writeUserNS(&b, cj.Spec.JobTemplate.Spec.Template.Annotations)
 	}
 
-	if err := writeCommandAndArgs(&b, spec.Containers[0]); err != nil {
+	if err := writeCommandAndArgs(&b, spec.Containers[0], planFor(workloadMount.SecretArgs, false, spec.Containers[0].Name)); err != nil {
 		return nil, err
 	}
 
@@ -1160,6 +1166,9 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 	writeNamedVolumeSubPathDeps(&b, volumeSubPaths)
 
 	b.WriteString("\n[Service]\n")
+	if err := writeServiceArgEnvFile(&b, workloadMount.SecretArgs, planFor(workloadMount.SecretArgs, false, spec.Containers[0].Name)); err != nil {
+		return nil, err
+	}
 	b.WriteString("Restart=no\n")
 	writeHookLines(&b)
 	writeLifecycleHookLines(&b, spec.Containers[0], TerminationGracePeriodSeconds(&spec))
@@ -1904,26 +1913,78 @@ func NetworkWithDNS(name string, dns []string) ([]byte, error) {
 // command and args are passed to the container verbatim, newlines included: a
 // multi-line sh -c script is a normal manifest. Only NUL is rejected, because
 // no argv string can carry it.
-func writeCommandAndArgs(b *strings.Builder, c corev1.Container) error {
-	for _, part := range c.Command {
+func writeCommandAndArgs(b *strings.Builder, c corev1.Container, plan *ContainerArgPlan) error {
+	command := c.Command
+	args := c.Args
+	if plan != nil && plan.UsesSecret {
+		if plan.SplitCommand {
+			return writePlannedCommandAndArgs(b, plan)
+		}
+		// The command itself has no Secret-derived reference; keep the normal
+		// JSON Entrypoint form for it and only render args from the plan.
+		if len(command) > 0 {
+			envValues := make(map[string]string, len(c.Env))
+			for _, ev := range c.Env {
+				envValues[ev.Name] = ev.Value
+			}
+			mapping := MappingForEnv(envValues)
+			expanded := make([]string, len(command))
+			for i, part := range command {
+				expanded[i] = Expand(part, mapping)
+			}
+			for _, part := range expanded {
+				if err := noNULBytes("command", part); err != nil {
+					return err
+				}
+			}
+			entrypoint, err := jsonArgv("command", expanded)
+			if err != nil {
+				return err
+			}
+			b.WriteString(fmt.Sprintf("Entrypoint=%s\n", escapeUnitSpecifiers(entrypoint)))
+		}
+		return writePlannedExec(b, plan.Exec)
+	}
+	if len(command) > 0 || len(args) > 0 {
+		envValues := make(map[string]string, len(c.Env))
+		for _, ev := range c.Env {
+			envValues[ev.Name] = ev.Value
+		}
+		mapping := MappingForEnv(envValues)
+		if len(command) > 0 {
+			expanded := make([]string, len(command))
+			for i, part := range command {
+				expanded[i] = Expand(part, mapping)
+			}
+			command = expanded
+		}
+		if len(args) > 0 {
+			expanded := make([]string, len(args))
+			for i, part := range args {
+				expanded[i] = Expand(part, mapping)
+			}
+			args = expanded
+		}
+	}
+	for _, part := range command {
 		if err := noNULBytes("command", part); err != nil {
 			return err
 		}
 	}
-	for _, part := range c.Args {
+	for _, part := range args {
 		if err := noNULBytes("args", part); err != nil {
 			return err
 		}
 	}
 
-	if len(c.Command) > 0 {
-		entrypoint, err := jsonArgv("command", c.Command)
+	if len(command) > 0 {
+		entrypoint, err := jsonArgv("command", command)
 		if err != nil {
 			return err
 		}
 		b.WriteString(fmt.Sprintf("Entrypoint=%s\n", escapeUnitSpecifiers(entrypoint)))
-		if len(c.Args) > 0 {
-			b.WriteString(fmt.Sprintf("Exec=%s\n", shellJoin(c.Args)))
+		if len(args) > 0 {
+			b.WriteString(fmt.Sprintf("Exec=%s\n", shellJoin(args)))
 			return nil
 		}
 		// Kubernetes runs command alone here, without the image CMD. podman
@@ -1933,10 +1994,80 @@ func writeCommandAndArgs(b *strings.Builder, c corev1.Container) error {
 		return nil
 	}
 
-	if len(c.Args) > 0 {
-		b.WriteString(fmt.Sprintf("Exec=%s\n", shellJoin(c.Args)))
+	if len(args) > 0 {
+		b.WriteString(fmt.Sprintf("Exec=%s\n", shellJoin(args)))
 	}
 	return nil
+}
+
+// writePlannedCommandAndArgs renders the split Entrypoint=/Exec= form used
+// when command or args reference a Secret-derived variable. The values stay in
+// the 0600 .args.env file referenced from [Service]; Exec= only carries
+// systemd ${Q8S_ARG_n} references for them.
+func writePlannedCommandAndArgs(b *strings.Builder, plan *ContainerArgPlan) error {
+	if plan.HasEntrypoint {
+		if !plainEntrypointAllowed(plan.Entrypoint) {
+			return fmt.Errorf("command[0]: Unsupported value: the executable cannot be represented as a plain Entrypoint when the command references a Secret-derived variable on q8s")
+		}
+		b.WriteString(fmt.Sprintf("Entrypoint=%s\n", escapeUnitSpecifiers(plan.Entrypoint)))
+	}
+	return writePlannedExec(b, plan.Exec)
+}
+
+func writePlannedExec(b *strings.Builder, exec []ArgWord) error {
+	if len(exec) == 0 {
+		return nil
+	}
+	words := make([]string, len(exec))
+	for i, word := range exec {
+		rendered, err := renderArgWord(word)
+		if err != nil {
+			return err
+		}
+		words[i] = rendered
+	}
+	b.WriteString("Exec=" + strings.Join(words, " ") + "\n")
+	return nil
+}
+
+// renderArgWord renders one Exec= word made of literal text and synthetic
+// variable references. Literal text keeps the normal shellJoin quoting and
+// systemd escaping, while a ${Q8S_ARG_n} reference stays unescaped so systemd
+// expands it (inside double quotes too) to the exact value from .args.env.
+func renderArgWord(word ArgWord) (string, error) {
+	needsQuoting := false
+	for _, part := range word.Parts {
+		if part.Var != "" {
+			continue
+		}
+		if err := noNULBytes("args", part.Text); err != nil {
+			return "", err
+		}
+		if execPartNeedsQuoting(part.Text) {
+			needsQuoting = true
+		}
+	}
+	var out strings.Builder
+	if needsQuoting {
+		out.WriteByte('"')
+	}
+	for _, part := range word.Parts {
+		if part.Var != "" {
+			out.WriteString("${")
+			out.WriteString(part.Var)
+			out.WriteByte('}')
+			continue
+		}
+		if needsQuoting {
+			out.WriteString(escapeQuotedWord(part.Text, true))
+		} else {
+			out.WriteString(part.Text)
+		}
+	}
+	if needsQuoting {
+		out.WriteByte('"')
+	}
+	return out.String(), nil
 }
 
 // jsonArgv encodes args as a JSON array without HTML escaping, which keeps
