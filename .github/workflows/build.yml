@@ -56,10 +56,14 @@ jobs:
           VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo "dev")
           go build -ldflags "-s -w -X main.version=${VERSION}" -o q8s-linux-${{ matrix.goarch }} ./cmd/q8s/
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      # Only the release job downloads these, so other runs upload nothing.
+      - if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: q8s-linux-${{ matrix.goarch }}
           path: q8s-linux-${{ matrix.goarch }}
+          # Release assets do not count against the Actions storage quota.
+          retention-days: 1
 
   # End-to-end suite: real kubectl against a standalone `q8s serve` on an
   # ephemeral port (Q8S_E2E_PORT default 16443 — never collides with an
