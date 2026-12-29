@@ -1631,6 +1631,14 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 
 	if !follow {
 		out, err := exec.CommandContext(r.Context(), "podman", args...).CombinedOutput()
+		podRunning := pod != nil && pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed
+		// The unit can create the container between the failed logs call
+		// and the existence check below. Read once more then, or podman's
+		// "no container" error would be the answer for a container that
+		// exists.
+		if err != nil && podRunning && !isEphemeral && podmanContainerExists(r.Context(), containerName) {
+			out, err = exec.CommandContext(r.Context(), "podman", args...).CombinedOutput()
+		}
 		if err != nil {
 			// The container can disappear between the existence check and
 			// the logs call. A debug container with a recorded status still
@@ -1645,8 +1653,7 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 			// The phase can already be Running while the unit creates the
 			// container (image pull, hook pre), so any pod that has not
 			// finished counts.
-			if pod != nil && pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed &&
-				!podmanContainerExists(r.Context(), containerName) {
+			if podRunning && !podmanContainerExists(r.Context(), containerName) {
 				name := requested
 				if name == "" && len(pod.Spec.Containers) > 0 {
 					name = pod.Spec.Containers[0].Name
@@ -1655,10 +1662,10 @@ func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request, ns, name 
 					"container %q in pod %q is waiting to start: %s", name, pod.Name, podWaitingReason(pod, name))
 				return
 			}
-			if len(out) == 0 {
-				s.respondStatus(w, http.StatusInternalServerError, "InternalError", "podman logs: %v", err)
-				return
-			}
+			// A failed podman logs is never served as the log itself.
+			s.respondStatus(w, http.StatusInternalServerError, "InternalError",
+				"podman logs: %v: %s", err, strings.TrimSpace(string(out)))
+			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Write(out)
