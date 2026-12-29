@@ -837,7 +837,7 @@ func cmdServe() {
 		go syncLoop(syncCtx, st, mgr, journal.RunsForJob, mode, d.quadletDir, srv.RegenerateIngressConfigs, func() {
 			srv.RefreshNodeIP()
 			srv.StartPodsWaitingForClaims()
-		}, srv.FinishTerminatingPVCs, srv.SyncServiceNetwork, srv.CollectGarbage)
+		}, srv.FinishTerminatingPVCs, srv.SyncServiceNetwork, srv.RetryPendingNetworkRemovals, srv.CollectGarbage)
 	}
 
 	daemon.SdNotify(false, daemon.SdNotifyReady)
@@ -1687,7 +1687,7 @@ func syncUnitMatcher(quadletDir string, ids *atomic.Pointer[map[string]struct{}]
 // Unit changes arrive over a dedicated D-Bus connection to systemd: no child
 // process is started and the journal is never read, so a host with a large
 // journal costs q8s nothing extra.
-func syncLoop(ctx context.Context, st *store.Store, mgr unitManager, jobRuns jobRunsFunc, mode systemd.Mode, quadletDir string, backendsChanged func(ns string), startPodsWaitingForClaims, finishTerminatingPVCs, syncServiceNetwork func(), garbageCollectors ...func(context.Context)) {
+func syncLoop(ctx context.Context, st *store.Store, mgr unitManager, jobRuns jobRunsFunc, mode systemd.Mode, quadletDir string, backendsChanged func(ns string), startPodsWaitingForClaims, finishTerminatingPVCs, syncServiceNetwork, retryPendingNetworkRemovals func(), garbageCollectors ...func(context.Context)) {
 	var collectGarbage func(context.Context)
 	if len(garbageCollectors) > 0 {
 		collectGarbage = garbageCollectors[0]
@@ -1735,6 +1735,10 @@ func syncLoop(ctx context.Context, st *store.Store, mgr unitManager, jobRuns job
 			// Cheap: the applier compares the rendered ruleset and the
 			// aardvark files, so an unchanged pass runs no nft transaction.
 			syncServiceNetwork()
+		}
+		if retryPendingNetworkRemovals != nil {
+			// Cheap and non-blocking when no namespace network is pending.
+			retryPendingNetworkRemovals()
 		}
 	}
 

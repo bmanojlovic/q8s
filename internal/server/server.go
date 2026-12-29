@@ -159,6 +159,9 @@ type Server struct {
 	// aardvark guards the stale rootless aardvark-dns check and repair; see
 	// aardvark.go.
 	aardvark aardvarkState
+	// pendingNetworkRemovals remembers namespace networks whose removal failed
+	// because containers were still attached, so the sync loop can retry.
+	pendingNetworkRemovals networkRemovalState
 	// workloadCreds reuses the certificate issued per workload object; see
 	// workloadCredCache in workload.go.
 	workloadCreds workloadCredCache

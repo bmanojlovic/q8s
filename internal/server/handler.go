@@ -7535,6 +7535,7 @@ func (s *Server) scaleDeployment(dep *appsv1.Deployment, oldR, newR int32) {
 }
 
 func (s *Server) generateNamespaceNetwork(ns string) {
+	s.forgetPendingNetworkRemoval(fmt.Sprintf("q8s-%s", ns))
 	if s.config.QuadletDir == "" {
 		return
 	}
@@ -7569,6 +7570,7 @@ func (s *Server) removeNamespaceNetwork(ns string) {
 	cancel()
 	if err != nil && !podmanNetworkNotFound(err) {
 		fmt.Printf("remove network %s: %v\n", name, err)
+		s.rememberPendingNetworkRemoval(name, ns)
 	}
 }
 
