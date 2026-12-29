@@ -160,6 +160,7 @@ var commands = []command{
 	{name: "credential", summary: "Print the service account ExecCredential for this pod", usage: credentialUsage, run: cmdCredential},
 	{name: "hook", summary: "Run a pre, post, prestop or poststart hook of this q8s unit (used by systemd)", usage: hookUsage, run: cmdHook},
 	{name: "svc-proxy", summary: "Run the rootless Service proxy helper (used by q8s serve)", usage: svcProxyUsage, run: cmdSvcProxy, hidden: true},
+	{name: "volume-ownership", summary: "Apply fsGroup ownership to a volume directory (used under podman unshare)", usage: volumeOwnershipUsage, run: cmdVolumeOwnership, hidden: true},
 }
 
 func commandFor(name string) (command, bool) {

@@ -248,8 +248,8 @@ func validateDownwardAPIVolumeItems(field string, defaultMode *int32, items []co
 	for i := range items {
 		item := &items[i]
 		itemField := fmt.Sprintf("%s.items[%d]", field, i)
-		if item.User != nil {
-			return fmt.Errorf("%s.user: Unsupported value: file ownership of projected volumes is not supported by q8s", itemField)
+		if item.User != nil && *item.User < 0 {
+			return fmt.Errorf("%s.user: Invalid value: %d: must be greater than or equal to 0", itemField, *item.User)
 		}
 		if _, err := quadlet.ProjectedVolumeItemPath(item.Path); err != nil {
 			return fmt.Errorf("%s.path: Invalid value: %q: %v", itemField, item.Path, err)

@@ -384,9 +384,9 @@ One sample per feature is tested. The ids are:
 - `feature-lifecycle`: preStop and postStart hooks, which render as
   `ExecStop=` and `ExecStartPost=` lines.
 - `feature-capabilities`: capabilities add and drop.
-- `feature-security`: privileged and runAsUser, plus the other
-  `securityContext` fields the sample carries so a future rendering change
-  is checked too.
+- `feature-security`: privileged, runAsUser, runAsGroup, and the pod's
+  fsGroup and supplementalGroups, plus the other `securityContext` fields the
+  sample carries so a future rendering change is checked too.
 - `feature-userns`: `UserNS=auto` on a pod. Emitted only on a rootful host
   with the `containers` subordinate id range; skipped silently otherwise.
 - `feature-sysctls`: a safe namespaced sysctl.

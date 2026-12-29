@@ -19,6 +19,7 @@ import (
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"q8s/internal/quadlet"
+	"q8s/internal/volumeown"
 )
 
 // nameRE matches RFC 1123 DNS label format, the same rule real k8s enforces
@@ -245,8 +246,8 @@ func validateVolumes(spec *corev1.PodSpec, denied map[string]string) error {
 				return err
 			}
 		case vol.DownwardAPI != nil:
-			if vol.DownwardAPI.DefaultUser != nil {
-				return fmt.Errorf("spec.volumes[%d].downwardAPI.defaultUser: Unsupported value: file ownership of projected volumes is not supported by q8s", i)
+			if vol.DownwardAPI.DefaultUser != nil && *vol.DownwardAPI.DefaultUser < 0 {
+				return fmt.Errorf("spec.volumes[%d].downwardAPI.defaultUser: Invalid value: %d: must be greater than or equal to 0", i, *vol.DownwardAPI.DefaultUser)
 			}
 			if err := validateDownwardAPIVolumeItems(fmt.Sprintf("spec.volumes[%d].downwardAPI", i), vol.DownwardAPI.DefaultMode, vol.DownwardAPI.Items, spec, denied); err != nil {
 				return err
@@ -296,27 +297,20 @@ func validateProjectedVolumeSource(field string, source *corev1.ProjectedVolumeS
 	if source.DefaultMode != nil && (*source.DefaultMode < 0 || *source.DefaultMode > 0777) {
 		return fmt.Errorf("%s.defaultMode: Invalid value: %d: must be between 0 and 0777", field, *source.DefaultMode)
 	}
-	if source.DefaultUser != nil {
-		return fmt.Errorf("%s.defaultUser: Unsupported value: file ownership of projected volumes is not supported by q8s", field)
+	if source.DefaultUser != nil && *source.DefaultUser < 0 {
+		return fmt.Errorf("%s.defaultUser: Invalid value: %d: must be greater than or equal to 0", field, *source.DefaultUser)
 	}
 	for i := range source.Sources {
 		projection := &source.Sources[i]
 		sourceField := fmt.Sprintf("%s.sources[%d]", field, i)
-		if projection.ConfigMap != nil {
-			for j, item := range projection.ConfigMap.Items {
-				if item.User != nil {
-					return fmt.Errorf("%s.configMap.items[%d].user: Unsupported value: file ownership of projected volumes is not supported by q8s", sourceField, j)
-				}
-			}
+		if projection.ServiceAccountToken != nil && projection.ServiceAccountToken.User != nil && *projection.ServiceAccountToken.User < 0 {
+			return fmt.Errorf("%s.serviceAccountToken.user: Invalid value: %d: must be greater than or equal to 0", sourceField, *projection.ServiceAccountToken.User)
 		}
-		if projection.ServiceAccountToken != nil && projection.ServiceAccountToken.User != nil {
-			return fmt.Errorf("%s.serviceAccountToken.user: Unsupported value: file ownership of projected volumes is not supported by q8s", sourceField)
+		if projection.ClusterTrustBundle != nil && projection.ClusterTrustBundle.User != nil && *projection.ClusterTrustBundle.User < 0 {
+			return fmt.Errorf("%s.clusterTrustBundle.user: Invalid value: %d: must be greater than or equal to 0", sourceField, *projection.ClusterTrustBundle.User)
 		}
-		if projection.ClusterTrustBundle != nil && projection.ClusterTrustBundle.User != nil {
-			return fmt.Errorf("%s.clusterTrustBundle.user: Unsupported value: file ownership of projected volumes is not supported by q8s", sourceField)
-		}
-		if projection.PodCertificate != nil && projection.PodCertificate.User != nil {
-			return fmt.Errorf("%s.podCertificate.user: Unsupported value: file ownership of projected volumes is not supported by q8s", sourceField)
+		if projection.PodCertificate != nil && projection.PodCertificate.User != nil && *projection.PodCertificate.User < 0 {
+			return fmt.Errorf("%s.podCertificate.user: Invalid value: %d: must be greater than or equal to 0", sourceField, *projection.PodCertificate.User)
 		}
 		set := 0
 		for _, present := range []bool{
@@ -457,13 +451,13 @@ func validateVolumeProjection(field string, defaultMode *int32, defaultUser *int
 	if defaultMode != nil && (*defaultMode < 0 || *defaultMode > 0777) {
 		return fmt.Errorf("%s.defaultMode: Invalid value: %d: must be between 0 and 0777", field, *defaultMode)
 	}
-	if defaultUser != nil {
-		return fmt.Errorf("%s.defaultUser: Unsupported value: file ownership of projected volumes is not supported by q8s", field)
+	if defaultUser != nil && *defaultUser < 0 {
+		return fmt.Errorf("%s.defaultUser: Invalid value: %d: must be greater than or equal to 0", field, *defaultUser)
 	}
 	for j, item := range items {
 		itemField := fmt.Sprintf("%s.items[%d]", field, j)
-		if item.User != nil {
-			return fmt.Errorf("%s.user: Unsupported value: file ownership of projected volumes is not supported by q8s", itemField)
+		if item.User != nil && *item.User < 0 {
+			return fmt.Errorf("%s.user: Invalid value: %d: must be greater than or equal to 0", itemField, *item.User)
 		}
 		if _, err := quadlet.ProjectedVolumeItemPath(item.Path); err != nil {
 			return fmt.Errorf("%s.path: Invalid value: %q: %v", itemField, item.Path, err)
@@ -1000,6 +994,9 @@ func validatePodSpecShape(kind string, spec *corev1.PodSpec, values ...podSpecVa
 	if err := validatePodCapabilities(validation.fieldPath, spec); err != nil {
 		return err
 	}
+	if err := validatePodSecurityContext(validation.fieldPath, spec); err != nil {
+		return err
+	}
 	if err := validateWorkloadMountConflict(kind, spec); err != nil {
 		return err
 	}
@@ -1082,6 +1079,107 @@ func validateContainerNamesUnique(kind string, spec *corev1.PodSpec) error {
 			return fmt.Errorf("%s has duplicate container name %q", kind, c.Name)
 		}
 		seen[c.Name] = true
+	}
+	return nil
+}
+
+// validatePodSecurityContext checks the Kubernetes securityContext fields
+// q8s renders (runAsUser, runAsGroup, fsGroup, supplementalGroups,
+// fsGroupChangePolicy and supplementalGroupsPolicy). A runAsGroup without an
+// effective runAsUser is rejected because Quadlet's Group= needs User=.
+func validatePodSecurityContext(fieldPath string, spec *corev1.PodSpec) error {
+	if spec == nil {
+		return nil
+	}
+	if sc := spec.SecurityContext; sc != nil {
+		podField := fieldPath + ".securityContext"
+		if sc.RunAsUser != nil && *sc.RunAsUser < 0 {
+			return fmt.Errorf("%s.runAsUser: Invalid value: %d: must be greater than or equal to 0", podField, *sc.RunAsUser)
+		}
+		if sc.RunAsGroup != nil && *sc.RunAsGroup < 0 {
+			return fmt.Errorf("%s.runAsGroup: Invalid value: %d: must be greater than or equal to 0", podField, *sc.RunAsGroup)
+		}
+		if sc.FSGroup != nil && *sc.FSGroup < 0 {
+			return fmt.Errorf("%s.fsGroup: Invalid value: %d: must be greater than or equal to 0", podField, *sc.FSGroup)
+		}
+		for i, gid := range sc.SupplementalGroups {
+			if gid < 0 {
+				return fmt.Errorf("%s.supplementalGroups[%d]: Invalid value: %d: must be greater than or equal to 0", podField, i, gid)
+			}
+		}
+		if sc.SupplementalGroupsPolicy != nil {
+			switch *sc.SupplementalGroupsPolicy {
+			case corev1.SupplementalGroupsPolicyMerge:
+			case corev1.SupplementalGroupsPolicyStrict:
+				return fmt.Errorf("%s.supplementalGroupsPolicy: Unsupported value: %q: Strict supplementalGroupsPolicy is not supported by q8s; Podman always merges image groups", podField, *sc.SupplementalGroupsPolicy)
+			default:
+				return fmt.Errorf("%s.supplementalGroupsPolicy: Unsupported value: %q: must be Merge or Strict", podField, *sc.SupplementalGroupsPolicy)
+			}
+		}
+		if sc.FSGroupChangePolicy != nil {
+			if _, err := volumeown.NormalizePolicy(*sc.FSGroupChangePolicy); err != nil {
+				return fmt.Errorf("%s.fsGroupChangePolicy: Unsupported value: %q: must be Always or OnRootMismatch", podField, *sc.FSGroupChangePolicy)
+			}
+		}
+	}
+	podField := fieldPath + ".securityContext"
+	var podSC *corev1.PodSecurityContext
+	if spec.SecurityContext != nil {
+		podSC = spec.SecurityContext
+	}
+	for i := range spec.InitContainers {
+		containerField := fmt.Sprintf("%s.initContainers[%d]", fieldPath, i)
+		if err := validateContainerRunAs(podField, containerField, podSC, spec.InitContainers[i].SecurityContext); err != nil {
+			return err
+		}
+	}
+	for i := range spec.Containers {
+		containerField := fmt.Sprintf("%s.containers[%d]", fieldPath, i)
+		if err := validateContainerRunAs(podField, containerField, podSC, spec.Containers[i].SecurityContext); err != nil {
+			return err
+		}
+	}
+	for i := range spec.EphemeralContainers {
+		containerField := fmt.Sprintf("%s.ephemeralContainers[%d]", fieldPath, i)
+		if err := validateContainerRunAs(podField, containerField, podSC, spec.EphemeralContainers[i].SecurityContext); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateContainerRunAs validates one container's runAsUser and runAsGroup
+// against the pod defaults and the Quadlet Group= requires User= rule.
+func validateContainerRunAs(podField, containerField string, podSC *corev1.PodSecurityContext, cSC *corev1.SecurityContext) error {
+	if cSC != nil {
+		if cSC.RunAsUser != nil && *cSC.RunAsUser < 0 {
+			return fmt.Errorf("%s.securityContext.runAsUser: Invalid value: %d: must be greater than or equal to 0", containerField, *cSC.RunAsUser)
+		}
+		if cSC.RunAsGroup != nil && *cSC.RunAsGroup < 0 {
+			return fmt.Errorf("%s.securityContext.runAsGroup: Invalid value: %d: must be greater than or equal to 0", containerField, *cSC.RunAsGroup)
+		}
+	}
+	var uid, gid *int64
+	if podSC != nil {
+		uid = podSC.RunAsUser
+		gid = podSC.RunAsGroup
+	}
+	gidFromContainer := false
+	if cSC != nil {
+		if cSC.RunAsUser != nil {
+			uid = cSC.RunAsUser
+		}
+		if cSC.RunAsGroup != nil {
+			gid = cSC.RunAsGroup
+			gidFromContainer = true
+		}
+	}
+	if gid != nil && uid == nil {
+		field := podField + ".runAsGroup"
+		if gidFromContainer {
+			field = containerField + ".securityContext.runAsGroup"
+		}
+		return fmt.Errorf("%s: Unsupported value: runAsGroup requires runAsUser on q8s", field)
 	}
 	return nil
 }

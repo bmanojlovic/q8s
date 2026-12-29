@@ -558,6 +558,10 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 		b.WriteString(fmt.Sprintf("WorkingDir=%s\n", spec.Containers[0].WorkingDir))
 	}
 
+	if err := writeContainerSecurityIdentity(&b, spec, spec.Containers[0].SecurityContext); err != nil {
+		return nil, fmt.Errorf("container %q: %w", spec.Containers[0].Name, err)
+	}
+
 	writeResourceLimits(&b, spec.Containers[0].Resources.Limits)
 	writePodRunFlags(&b, spec, spec.Containers[0])
 	writeContainerStopTimeout(&b, TerminationGracePeriodSeconds(&spec))
@@ -645,23 +649,23 @@ func JobContainerWithDevices(name string, job *batchv1.Job, configDir string, pv
 					if err := validateObjectRefName("configMap.name", vol.ConfigMap.Name); err != nil {
 						return nil, err
 					}
-					if err := validateProjectedVolumeName(&vol); err != nil {
+					if err := validateProjectedVolumeName(&vol, &spec); err != nil {
 						return nil, err
 					}
-					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
+					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions, &spec)
 				case vol.Secret != nil:
 					if err := validateObjectRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 						return nil, err
 					}
-					if err := validateProjectedVolumeName(&vol); err != nil {
+					if err := validateProjectedVolumeName(&vol, &spec); err != nil {
 						return nil, err
 					}
-					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
+					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions, &spec)
 				case vol.Projected != nil, vol.DownwardAPI != nil:
-					if err := validateProjectedVolumeName(&vol); err != nil {
+					if err := validateProjectedVolumeName(&vol, &spec); err != nil {
 						return nil, err
 					}
-					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
+					writeVolumeSourceLine(&b, configDir, ns, JobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions, &spec)
 				case vol.HostPath != nil:
 					line, err := hostPathVolumeDirective(vol, vm.MountPath, subPath, readOnly, vm.BindMountOptions)
 					if err != nil {
@@ -988,6 +992,10 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 		b.WriteString(fmt.Sprintf("WorkingDir=%s\n", spec.Containers[0].WorkingDir))
 	}
 
+	if err := writeContainerSecurityIdentity(&b, spec, spec.Containers[0].SecurityContext); err != nil {
+		return nil, fmt.Errorf("container %q: %w", spec.Containers[0].Name, err)
+	}
+
 	writeResourceLimits(&b, spec.Containers[0].Resources.Limits)
 	writePodRunFlags(&b, spec, spec.Containers[0])
 	writeContainerStopTimeout(&b, TerminationGracePeriodSeconds(&spec))
@@ -1075,23 +1083,23 @@ func CronContainerWithDevices(name string, cj *batchv1.CronJob, configDir string
 					if err := validateObjectRefName("configMap.name", vol.ConfigMap.Name); err != nil {
 						return nil, err
 					}
-					if err := validateProjectedVolumeName(&vol); err != nil {
+					if err := validateProjectedVolumeName(&vol, &spec); err != nil {
 						return nil, err
 					}
-					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
+					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions, &spec)
 				case vol.Secret != nil:
 					if err := validateObjectRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 						return nil, err
 					}
-					if err := validateProjectedVolumeName(&vol); err != nil {
+					if err := validateProjectedVolumeName(&vol, &spec); err != nil {
 						return nil, err
 					}
-					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
+					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions, &spec)
 				case vol.Projected != nil, vol.DownwardAPI != nil:
-					if err := validateProjectedVolumeName(&vol); err != nil {
+					if err := validateProjectedVolumeName(&vol, &spec); err != nil {
 						return nil, err
 					}
-					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
+					writeVolumeSourceLine(&b, configDir, ns, CronJobEnvBaseName(name), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions, &spec)
 				case vol.HostPath != nil:
 					line, err := hostPathVolumeDirective(vol, vm.MountPath, subPath, readOnly, vm.BindMountOptions)
 					if err != nil {
@@ -1379,6 +1387,13 @@ func effectivePVCVolumeName(pvc *corev1.PersistentVolumeClaim) string {
 	return names.EffectivePVCVolumeNameWithUID(pvc.Namespace, pvc.Name, string(pvc.UID), pvc.Spec.VolumeName, false)
 }
 
+// EffectivePVCVolumeName returns the Podman volume name of a stored claim,
+// matching the renderer's Volume= source. The pre-start hook uses it to find
+// the volume directory that receives fsGroup ownership.
+func EffectivePVCVolumeName(pvc *corev1.PersistentVolumeClaim) string {
+	return effectivePVCVolumeName(pvc)
+}
+
 // effectivePVCFileBase is the basename of the claim's .volume file. It matches
 // the effective Podman volume name, so VolumeName= and the filename cannot
 // disagree.
@@ -1513,6 +1528,11 @@ func EmptyDirVolumeBases(spec *corev1.PodSpec) []string {
 // name: a Deployment replica gets "<deployment>_<index>", a Job or CronJob
 // keeps its workload name (runs share their volume), and a bare pod uses its
 // own name.
+// EmptyDirVolumeOwner returns the owner component of a pod's emptyDir volume
+// names, matching the renderer. The pre-start hook uses it to resolve the
+// volume it must apply fsGroup to.
+func EmptyDirVolumeOwner(pod *corev1.Pod) string { return emptyDirVolumeOwner(pod) }
+
 func emptyDirVolumeOwner(pod *corev1.Pod) string {
 	for _, or := range pod.OwnerReferences {
 		switch or.Kind {

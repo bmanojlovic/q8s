@@ -200,7 +200,7 @@ func TestFeatureSamplesRenderTheirOwnKeys(t *testing.T) {
 		{"feature-probes", []string{"HealthCmd=", "HealthStartupCmd=", "HealthOnFailure=kill"}},
 		{"feature-lifecycle", []string{"ExecStop=-/usr/libexec/q8s hook prestop", "ExecStartPost=/usr/libexec/q8s hook poststart"}},
 		{"feature-capabilities", []string{"DropCapability=ALL", "AddCapability=NET_BIND_SERVICE"}},
-		{"feature-security", []string{"User=1000", "PodmanArgs=--privileged"}},
+		{"feature-security", []string{"User=1000", "Group=1000", "GroupAdd=2000", "GroupAdd=3000", "PodmanArgs=--privileged"}},
 		{"feature-userns", []string{"UserNS=auto:size=65536"}},
 		{"feature-sysctls", []string{"Sysctl=net.ipv4.ping_group_range=0 2147483647"}},
 		{"feature-host-network", []string{"Network=host", "PodmanArgs=--uts=host"}},

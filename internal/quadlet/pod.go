@@ -617,8 +617,8 @@ func renderContainer(r containerRender) ([]byte, error) {
 		b.WriteString(fmt.Sprintf("WorkingDir=%s\n", c.WorkingDir))
 	}
 
-	if c.SecurityContext != nil && c.SecurityContext.RunAsUser != nil {
-		b.WriteString(fmt.Sprintf("User=%d\n", *c.SecurityContext.RunAsUser))
+	if err := writeContainerSecurityIdentity(&b, pod.Spec, c.SecurityContext); err != nil {
+		return nil, fmt.Errorf("container %q: %w", c.Name, err)
 	}
 
 	// The standalone shape has no .pod unit, so the pod's sysctls belong to
@@ -989,23 +989,23 @@ func writeContainerVolumes(b *strings.Builder, r containerRender) ([]namedVolume
 				if err := validateObjectRefName("configMap.name", vol.ConfigMap.Name); err != nil {
 					return nil, err
 				}
-				if err := validateProjectedVolumeName(&vol); err != nil {
+				if err := validateProjectedVolumeName(&vol, &pod.Spec); err != nil {
 					return nil, err
 				}
-				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions, &pod.Spec)
 			case vol.Secret != nil:
 				if err := validateObjectRefName("secret.secretName", vol.Secret.SecretName); err != nil {
 					return nil, err
 				}
-				if err := validateProjectedVolumeName(&vol); err != nil {
+				if err := validateProjectedVolumeName(&vol, &pod.Spec); err != nil {
 					return nil, err
 				}
-				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions, &pod.Spec)
 			case vol.Projected != nil, vol.DownwardAPI != nil:
-				if err := validateProjectedVolumeName(&vol); err != nil {
+				if err := validateProjectedVolumeName(&vol, &pod.Spec); err != nil {
 					return nil, err
 				}
-				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions)
+				writeVolumeSourceLine(b, r.configDir, pod.Namespace, r.volumeWorkloadName(), &vol, vm.MountPath, subPath, userNS, vm.BindMountOptions, &pod.Spec)
 			case vol.HostPath != nil:
 				line, err := hostPathVolumeDirective(vol, vm.MountPath, subPath, readOnly, vm.BindMountOptions)
 				if err != nil {

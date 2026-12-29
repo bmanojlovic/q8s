@@ -53,6 +53,9 @@ type ephemeralRunOptions struct {
 	// the ephemeral container's own options). It is passed as podman
 	// --security-opt label=... flags.
 	SELinuxOptions *corev1.SELinuxOptions
+	// Identity is the effective uid, gid and fsGroup/supplementalGroups of the
+	// ephemeral container, inherited from the pod just like an app container.
+	Identity quadlet.ContainerIdentity
 }
 
 // ephemeralJoin is the podman namespace option that joins the target.
@@ -117,6 +120,16 @@ func ephemeralPodmanRunArgs(o ephemeralRunOptions) []string {
 	}
 	if o.Container.WorkingDir != "" {
 		args = append(args, "--workdir", o.Container.WorkingDir)
+	}
+	if o.Identity.RunAsUser != nil {
+		user := strconv.FormatInt(*o.Identity.RunAsUser, 10)
+		if o.Identity.RunAsGroup != nil {
+			user += ":" + strconv.FormatInt(*o.Identity.RunAsGroup, 10)
+		}
+		args = append(args, "--user", user)
+	}
+	for _, gid := range o.Identity.GroupAdds {
+		args = append(args, "--group-add", strconv.FormatInt(gid, 10))
 	}
 	for _, env := range o.Container.Env {
 		args = append(args, "--env", env.Name+"="+env.Value)
@@ -342,6 +355,9 @@ func validateNewEphemeralContainer(spec *corev1.PodSpec, previous []corev1.Ephem
 	}
 	if c.HostCgroupNamespace != nil {
 		return fmt.Errorf("%s.hostCgroupNamespace: Unsupported value: hostCgroupNamespace is not allowed for ephemeral containers", field)
+	}
+	if err := validateContainerRunAs("spec.securityContext", field, spec.SecurityContext, c.SecurityContext); err != nil {
+		return err
 	}
 	if c.SecurityContext != nil {
 		if c.SecurityContext.Privileged != nil && *c.SecurityContext.Privileged {
@@ -576,6 +592,10 @@ func (s *Server) patchedEphemeralContainers(w http.ResponseWriter, r *http.Reque
 // through a quadlet unit and never with --rm. A failure is returned so the
 // handler can roll the spec back.
 func (s *Server) startEphemeralContainer(pod *corev1.Pod, c corev1.EphemeralContainer, targetPID int) error {
+	identity, err := quadlet.ResolveContainerIdentity(&pod.Spec, c.SecurityContext)
+	if err != nil {
+		return err
+	}
 	opts := ephemeralRunOptions{
 		PodmanName:      ephemeralContainerName(pod, c.Name),
 		Container:       c,
@@ -585,6 +605,7 @@ func (s *Server) startEphemeralContainer(pod *corev1.Pod, c corev1.EphemeralCont
 		JoinPID:         c.TargetContainerName != "",
 		UseUserNS:       !quadlet.IsPodShape(&pod.Spec) && quadlet.PodUsesUserNS(pod.Spec),
 		SELinuxOptions:  ephemeralSELinuxOptions(pod.Spec, c),
+		Identity:        identity,
 	}
 	if opts.PodShape {
 		opts.PodmanPodName = names.Host(names.KindPod, pod.Namespace, pod.Name)

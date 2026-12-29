@@ -239,7 +239,7 @@ func (s *Server) writeProjectedVolume(namespace, workload string, spec *corev1.P
 		s.writeMultiSourceProjectedVolume(namespace, workload, spec, vol, facts)
 		return
 	}
-	dir, projected := quadlet.VolumeHostDir(s.config.ConfigDir, namespace, workload, vol)
+	dir, projected := quadlet.VolumeHostDirForSpec(s.config.ConfigDir, namespace, workload, vol, spec)
 	if !projected {
 		return
 	}
@@ -270,15 +270,21 @@ func (s *Server) writeProjectedVolume(namespace, workload string, spec *corev1.P
 	items := quadlet.ProjectedVolumeItems(vol)
 	if len(items) == 0 {
 		// A projected volume without items projects every key at its own
-		// name, all with the volume's effective mode.
+		// name, all with the volume's effective mode and defaultUser.
 		keys := make([]string, 0, len(data))
 		for key := range data {
 			keys = append(keys, key)
 		}
 		sort.Strings(keys)
 		mode := quadlet.ProjectedVolumeDefaultMode(vol)
+		var defaultUser *int64
+		if vol.Secret != nil {
+			defaultUser = vol.Secret.DefaultUser
+		} else if vol.ConfigMap != nil {
+			defaultUser = vol.ConfigMap.DefaultUser
+		}
 		for _, key := range keys {
-			items = append(items, quadlet.ProjectedVolumeItem{Key: key, Path: key, Mode: mode})
+			items = append(items, quadlet.ProjectedVolumeItem{Key: key, Path: key, Mode: mode, User: defaultUser})
 		}
 	}
 
@@ -304,9 +310,13 @@ func (s *Server) writeProjectedVolume(namespace, workload string, spec *corev1.P
 			fmt.Printf("write projected volume %s: %v\n", target, err)
 			continue
 		}
+		if item.User != nil {
+			s.applyProjectedFileOwner(target, *item.User)
+		}
 		live[target] = true
 	}
 	removeStaleProjectedFiles(dir, live)
+	s.applyProjectedFSGroup(spec, dir)
 }
 
 // projectedVolumeFile is one file of a multi-source projected or downwardAPI
@@ -314,6 +324,7 @@ func (s *Server) writeProjectedVolume(namespace, workload string, spec *corev1.P
 type projectedVolumeFile struct {
 	data []byte
 	mode os.FileMode
+	user *int64
 }
 
 // writeMultiSourceProjectedVolume materializes a projected or downwardAPI
@@ -321,7 +332,7 @@ type projectedVolumeFile struct {
 // sources name the same path, like Kubernetes. When any source is a Secret
 // the directory follows the Secret permission rules.
 func (s *Server) writeMultiSourceProjectedVolume(namespace, workload string, spec *corev1.PodSpec, vol *corev1.Volume, facts downwardEnvFacts) {
-	dir, projected := quadlet.VolumeHostDir(s.config.ConfigDir, namespace, workload, vol)
+	dir, projected := quadlet.VolumeHostDirForSpec(s.config.ConfigDir, namespace, workload, vol, spec)
 	if !projected {
 		return
 	}
@@ -366,9 +377,13 @@ func (s *Server) writeMultiSourceProjectedVolume(namespace, workload string, spe
 			fmt.Printf("write projected volume %s: %v\n", target, err)
 			continue
 		}
+		if file.user != nil {
+			s.applyProjectedFileOwner(target, *file.user)
+		}
 		live[target] = true
 	}
 	removeStaleProjectedFiles(dir, live)
+	s.applyProjectedFSGroup(spec, dir)
 }
 
 // projectedVolumeFiles builds the merged file plan of a projected or
@@ -380,7 +395,7 @@ func (s *Server) projectedVolumeFiles(namespace string, spec *corev1.PodSpec, vo
 	mode := quadlet.ProjectedVolumeDefaultMode(vol)
 	switch {
 	case vol.DownwardAPI != nil:
-		addDownwardAPIProjectionFiles(files, vol.DownwardAPI.Items, mode, spec, facts)
+		addDownwardAPIProjectionFiles(files, vol.DownwardAPI.Items, mode, vol.DownwardAPI.DefaultUser, spec, facts)
 	case vol.Projected != nil:
 		for i := range vol.Projected.Sources {
 			source := &vol.Projected.Sources[i]
@@ -390,15 +405,15 @@ func (s *Server) projectedVolumeFiles(namespace string, spec *corev1.PodSpec, vo
 				if !ok {
 					continue
 				}
-				addKeyToPathFiles(files, data, source.Secret.Items, mode)
+				addKeyToPathFiles(files, data, source.Secret.Items, mode, vol.Projected.DefaultUser)
 			case source.ConfigMap != nil:
 				data, ok := s.configMapData(namespace, source.ConfigMap.Name)
 				if !ok {
 					continue
 				}
-				addKeyToPathFiles(files, data, source.ConfigMap.Items, mode)
+				addKeyToPathFiles(files, data, source.ConfigMap.Items, mode, vol.Projected.DefaultUser)
 			case source.DownwardAPI != nil:
-				addDownwardAPIProjectionFiles(files, source.DownwardAPI.Items, mode, spec, facts)
+				addDownwardAPIProjectionFiles(files, source.DownwardAPI.Items, mode, vol.Projected.DefaultUser, spec, facts)
 			case source.ServiceAccountToken != nil:
 				// Deliberate deviation from Kubernetes: q8s issues no bearer
 				// token and writes no token file. This source is the pod's
@@ -414,7 +429,7 @@ func (s *Server) projectedVolumeFiles(namespace string, spec *corev1.PodSpec, vo
 
 // addKeyToPathFiles projects Secret or ConfigMap data into files. Without
 // items every key becomes a file of its own name, as in Kubernetes.
-func addKeyToPathFiles(files map[string]projectedVolumeFile, data map[string][]byte, items []corev1.KeyToPath, defaultMode os.FileMode) {
+func addKeyToPathFiles(files map[string]projectedVolumeFile, data map[string][]byte, items []corev1.KeyToPath, defaultMode os.FileMode, defaultUser *int64) {
 	if len(items) == 0 {
 		keys := make([]string, 0, len(data))
 		for key := range data {
@@ -426,7 +441,7 @@ func addKeyToPathFiles(files map[string]projectedVolumeFile, data map[string][]b
 			if err != nil {
 				continue
 			}
-			files[rel] = projectedVolumeFile{data: data[key], mode: defaultMode}
+			files[rel] = projectedVolumeFile{data: data[key], mode: defaultMode, user: defaultUser}
 		}
 		return
 	}
@@ -443,14 +458,18 @@ func addKeyToPathFiles(files map[string]projectedVolumeFile, data map[string][]b
 		if item.Mode != nil {
 			itemMode = os.FileMode(*item.Mode) & 0777
 		}
-		files[rel] = projectedVolumeFile{data: value, mode: itemMode}
+		user := defaultUser
+		if item.User != nil {
+			user = item.User
+		}
+		files[rel] = projectedVolumeFile{data: value, mode: itemMode, user: user}
 	}
 }
 
 // addDownwardAPIProjectionFiles resolves downwardAPI items from the same
 // facts the env valueFrom.fieldRef code uses, so env and volume can never
 // disagree. spec is needed for resourceFieldRef.
-func addDownwardAPIProjectionFiles(files map[string]projectedVolumeFile, items []corev1.DownwardAPIVolumeFile, defaultMode os.FileMode, spec *corev1.PodSpec, facts downwardEnvFacts) {
+func addDownwardAPIProjectionFiles(files map[string]projectedVolumeFile, items []corev1.DownwardAPIVolumeFile, defaultMode os.FileMode, defaultUser *int64, spec *corev1.PodSpec, facts downwardEnvFacts) {
 	for i := range items {
 		item := &items[i]
 		rel, err := quadlet.ProjectedVolumeItemPath(item.Path)
@@ -485,7 +504,11 @@ func addDownwardAPIProjectionFiles(files map[string]projectedVolumeFile, items [
 		if item.Mode != nil {
 			itemMode = os.FileMode(*item.Mode) & 0777
 		}
-		files[rel] = projectedVolumeFile{data: value, mode: itemMode}
+		user := defaultUser
+		if item.User != nil {
+			user = item.User
+		}
+		files[rel] = projectedVolumeFile{data: value, mode: itemMode, user: user}
 	}
 }
 

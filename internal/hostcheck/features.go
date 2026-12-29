@@ -378,14 +378,20 @@ func featureSecurity() (map[string][]byte, error) {
 	privileged := true
 	runAsUser := int64(1000)
 	runAsGroup := int64(1000)
+	fsGroup := int64(2000)
 	readOnlyRoot := true
+	pod.Spec.SecurityContext = &corev1.PodSecurityContext{
+		FSGroup:            &fsGroup,
+		SupplementalGroups: []int64{3000},
+	}
 	pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
 		Privileged: &privileged,
 		RunAsUser:  &runAsUser,
 		RunAsGroup: &runAsGroup,
-		// q8s currently renders privileged and runAsUser. The other fields
-		// stay in the object so a future renderer that translates them is
-		// covered by this sample automatically.
+		// q8s renders privileged, runAsUser, runAsGroup and the pod's
+		// fsGroup/supplementalGroups. The other fields stay in the object so
+		// a future renderer that translates them is covered by this sample
+		// automatically.
 		ReadOnlyRootFilesystem: &readOnlyRoot,
 	}
 	return featureContainerUnits(pod)

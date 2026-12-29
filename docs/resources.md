@@ -144,6 +144,63 @@ log reader with `type: container_logreader_t` needs a privileged namespace or
 an exempt caller. On a host without SELinux the label is ignored, as the
 container runtime does in Kubernetes.
 
+## Pod security context
+
+`runAsUser` and `runAsGroup` are rendered as `User=` and `Group=` on every
+container unit (standalone Pod, Pod and Deployment pod members, init
+containers, native sidecars and Job and CronJob run units). A container-level
+value overrides the pod-level value field by field. Ephemeral containers get
+the same effective identity passed to `podman run` as `--user` and
+`--group-add`.
+
+Deviation: Quadlet's `Group=` is the group half of Podman's `--user uid:gid`
+and requires `User=` on the same unit. Kubernetes allows `runAsGroup` without
+`runAsUser`, so q8s rejects a container whose effective `runAsGroup` has no
+effective `runAsUser` with 422
+(`Unsupported value: runAsGroup requires runAsUser on q8s`).
+
+`spec.securityContext.fsGroup` and every entry of `supplementalGroups` render
+as one `GroupAdd=<gid>` line on every container of the pod, sorted and
+deduplicated. `supplementalGroupsPolicy: Merge` (the default) is Podman's
+behaviour and is accepted; `Strict` is rejected with 422 because Podman cannot
+drop the groups defined in the image. Negative uids, gids and group entries are
+rejected with 422.
+
+The pod's `fsGroup` also sets the group and mode bits of volume files, like
+the kubelet:
+
+- Secret, ConfigMap, projected and downwardAPI volumes are read-only: files
+  get group `fsGroup` and `mode |= 0440`, directories get `mode |= 0550` plus
+  the setgid bit.
+- emptyDir and PVC volumes (including the `hostpath` storage class) are
+  writable: files get group `fsGroup` and `mode |= 0660`, directories get
+  `mode |= 0770` plus the setgid bit. The owner uid is not changed. A PVC
+  mounted with `subPath` is adjusted as a whole volume, as in Kubernetes.
+  An fsGroup pod's emptyDir is created with the fsGroup as its volume gid,
+  because Podman otherwise chowns a fresh volume root to the container's
+  uid:gid on its first mount. Deviation: a PVC volume is created before q8s
+  knows which pod mounts it, so on the very first mount of a new PVC Podman
+  still sets its root to the container's uid:gid (files are unaffected); the
+  next start of the unit sets the root group to `fsGroup`.
+- `hostPath` volumes are never modified, matching Kubernetes.
+- `fsGroupChangePolicy: Always` (the default) walks the volume on every
+  setup; `OnRootMismatch` skips the walk when the volume root already has the
+  group and required directory bits. Projected Secret and ConfigMap files have
+  their group, mode bits and owner reapplied after every atomic rewrite so a
+  refresh keeps them.
+- `configMap`, `secret`, `downwardAPI` and `projected` volumes accept
+  `defaultUser` and item/projection `user` (`user` overrides `defaultUser`),
+  setting the owner uid of the projected files; a uid must be `>= 0`. A plain
+  Secret or ConfigMap volume with `defaultUser`, or mounted by a pod with
+  `fsGroup`, gets its own per-workload projected directory so ownership stays
+  per pod.
+
+Rootful q8s changes the host files directly; a rootful `UserNS=auto` pod uses
+idmapped mounts, so host ids match container ids and the same direct walk
+applies (named emptyDir and PVC volumes also carry `idmap`). Rootless q8s
+runs the ownership and mode walk inside `podman unshare` so the container gid
+and uid map to the subordinate ids.
+
 ## Kubernetes 1.38 pod fields
 
 Implemented fields:
@@ -153,11 +210,11 @@ Implemented fields:
 - `volumeMounts[].bindMountOptions`: accepts exactly `noexec`, `nodev` and `nosuid` without duplicates, appended to the generated `Volume=` or `Mount=` options; rejected for image volumes.
 - `emptyDir.mode`: accepts permission bits from `0` to `01777` and applies them to the named emptyDir volume mountpoint in the pre hook; rejected for the memory-backed emptyDir mounted at `/dev/shm`.
 - `httpGet.protocol` on probes and lifecycle handlers: unset or `HTTP1` works as before, `HTTP2` is rejected because the in-container probe cannot guarantee HTTP/2, and any other value is rejected.
+- `defaultUser` and item or projection `user` fields on `configMap`, `secret`, `downwardAPI` and `projected` volumes: owner uid of the projected files (`user` overrides `defaultUser`, uid `>= 0`); see [Pod security context](#pod-security-context).
 - Node `status.nodeInfo.runningInUserNamespace`: `true` when q8s runs rootless and `false` rootful.
 
 Rejected with 422:
 
-- `defaultUser` and item or projection `user` fields on `configMap`, `secret`, `downwardAPI` and `projected` volumes: file ownership of projected volumes is not supported by q8s.
 - `securityContext.cgroupOptions` on containers, init containers and ephemeral containers: cgroupOptions is not supported by q8s.
 - `securityContext.seccompProfile.type: OCI` and `securityContext.seccompProfile.oci`: OCI seccomp profiles are not supported by q8s. Other seccomp profile values are accepted and ignored as before.
 - `spec.evictionResponders`: evictionResponders is not supported by q8s.
@@ -780,7 +837,9 @@ Any other source such as `nfs` or `csi` is rejected with 422.
 A `projected` volume materializes its `sources` into one directory, in source
 order. `configMap`, `secret` and `downwardAPI` sources are supported. When two
 sources name the same relative path the later source wins, as in Kubernetes.
-`items`, `defaultMode` and per-item `mode` are honoured; a source without
+`items`, `defaultMode` and per-item `mode` are honoured; `defaultUser` and a
+per-item or projection `user` set the owner uid of the written files (see
+[Pod security context](#pod-security-context)). A source without
 `items` projects every ConfigMap or Secret key at its own name. A missing
 source object contributes no file (the mount can stay partly or completely
 empty), and `optional` is accepted. When any source is a `secret`, the whole

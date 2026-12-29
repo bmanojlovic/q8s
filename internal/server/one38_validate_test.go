@@ -72,121 +72,6 @@ func TestKubernetes138RejectedPodFields(t *testing.T) {
 		want   string
 	}{
 		{
-			name: "secret defaultUser",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "creds", VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{SecretName: "demo-creds", DefaultUser: int64Value(1000)},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
-			name: "secret item user",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "creds", VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{SecretName: "demo-creds", Items: []corev1.KeyToPath{{Key: "token", Path: "token", User: int64Value(1000)}}},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
-			name: "configMap defaultUser",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "cfg", VolumeSource: corev1.VolumeSource{
-					ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "demo-cfg"}, DefaultUser: int64Value(1000)},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
-			name: "configMap item user",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "cfg", VolumeSource: corev1.VolumeSource{
-					ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "demo-cfg"}, Items: []corev1.KeyToPath{{Key: "a", Path: "a", User: int64Value(1000)}}},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
-			name: "downwardAPI defaultUser",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "down", VolumeSource: corev1.VolumeSource{
-					DownwardAPI: &corev1.DownwardAPIVolumeSource{DefaultUser: int64Value(1000)},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
-			name: "downwardAPI item user",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "down", VolumeSource: corev1.VolumeSource{
-					DownwardAPI: &corev1.DownwardAPIVolumeSource{Items: []corev1.DownwardAPIVolumeFile{{
-						Path: "labels", User: int64Value(1000),
-						FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.labels"},
-					}}},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
-			name: "projected defaultUser",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "proj", VolumeSource: corev1.VolumeSource{
-					Projected: &corev1.ProjectedVolumeSource{DefaultUser: int64Value(1000), Sources: []corev1.VolumeProjection{{
-						ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "demo-cfg"}},
-					}}},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
-			name: "projected secret item user",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "proj", VolumeSource: corev1.VolumeSource{
-					Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
-						Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "demo-creds"}, Items: []corev1.KeyToPath{{Key: "token", Path: "token", User: int64Value(1000)}}},
-					}}},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
-			name: "projected configMap item user",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "proj", VolumeSource: corev1.VolumeSource{
-					Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
-						ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "demo-cfg"}, Items: []corev1.KeyToPath{{Key: "a", Path: "a", User: int64Value(1000)}}},
-					}}},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
-			name: "projected downwardAPI item user",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "proj", VolumeSource: corev1.VolumeSource{
-					Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
-						DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{{
-							Path: "labels", User: int64Value(1000),
-							FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.labels"},
-						}}},
-					}}},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
-			name: "serviceAccountToken user",
-			mutate: func(s *corev1.PodSpec) {
-				s.Volumes = []corev1.Volume{{Name: "proj", VolumeSource: corev1.VolumeSource{
-					Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
-						ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token", User: int64Value(1000)},
-					}}},
-				}}}
-			},
-			want: "file ownership of projected volumes is not supported by q8s",
-		},
-		{
 			name: "clusterTrustBundle user",
 			mutate: func(s *corev1.PodSpec) {
 				s.Volumes = []corev1.Volume{{Name: "proj", VolumeSource: corev1.VolumeSource{
@@ -195,7 +80,7 @@ func TestKubernetes138RejectedPodFields(t *testing.T) {
 					}}},
 				}}}
 			},
-			want: "file ownership of projected volumes is not supported by q8s",
+			want: "not supported by q8s",
 		},
 		{
 			name: "podCertificate user",
@@ -206,7 +91,57 @@ func TestKubernetes138RejectedPodFields(t *testing.T) {
 					}}},
 				}}}
 			},
-			want: "file ownership of projected volumes is not supported by q8s",
+			want: "not supported by q8s",
+		},
+		{
+			name: "secret defaultUser negative",
+			mutate: func(s *corev1.PodSpec) {
+				s.Volumes = []corev1.Volume{{Name: "creds", VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{SecretName: "demo-creds", DefaultUser: int64Value(-1)},
+				}}}
+			},
+			want: "must be greater than or equal to 0",
+		},
+		{
+			name: "projected item user negative",
+			mutate: func(s *corev1.PodSpec) {
+				s.Volumes = []corev1.Volume{{Name: "proj", VolumeSource: corev1.VolumeSource{
+					Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
+						Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "demo-creds"}, Items: []corev1.KeyToPath{{Key: "token", Path: "token", User: int64Value(-1)}}},
+					}}},
+				}}}
+			},
+			want: "must be greater than or equal to 0",
+		},
+		{
+			name: "supplementalGroupsPolicy Strict",
+			mutate: func(s *corev1.PodSpec) {
+				strict := corev1.SupplementalGroupsPolicyStrict
+				s.SecurityContext = &corev1.PodSecurityContext{SupplementalGroupsPolicy: &strict}
+			},
+			want: "supplementalGroupsPolicy",
+		},
+		{
+			name: "runAsGroup without runAsUser",
+			mutate: func(s *corev1.PodSpec) {
+				s.SecurityContext = &corev1.PodSecurityContext{RunAsGroup: int64Value(2000)}
+			},
+			want: "Unsupported value: runAsGroup requires runAsUser on q8s",
+		},
+		{
+			name: "container runAsGroup without runAsUser",
+			mutate: func(s *corev1.PodSpec) {
+				s.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsGroup: int64Value(2000)}
+			},
+			want: "Unsupported value: runAsGroup requires runAsUser on q8s",
+		},
+		{
+			name: "invalid fsGroupChangePolicy",
+			mutate: func(s *corev1.PodSpec) {
+				policy := corev1.PodFSGroupChangePolicy("Sometimes")
+				s.SecurityContext = &corev1.PodSecurityContext{FSGroup: int64Value(2000), FSGroupChangePolicy: &policy}
+			},
+			want: "fsGroupChangePolicy",
 		},
 		{
 			name: "container cgroupOptions",
@@ -406,6 +341,95 @@ func TestKubernetes138RejectedPodFields(t *testing.T) {
 				}
 				if !strings.Contains(msg, tc.want) {
 					t.Fatalf("message = %q, want substring %q", msg, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestKubernetes138VolumeUserFieldsAccepted(t *testing.T) {
+	locations := []string{"/api/v1/namespaces/default/pods", "/apis/apps/v1/namespaces/default/deployments"}
+	cases := []struct {
+		name   string
+		mutate func(*corev1.PodSpec)
+	}{
+		{
+			name: "secret defaultUser and item user",
+			mutate: func(s *corev1.PodSpec) {
+				s.Volumes = []corev1.Volume{{Name: "creds", VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName:  "demo-creds",
+						DefaultUser: int64Value(1000),
+						Items:       []corev1.KeyToPath{{Key: "token", Path: "token", User: int64Value(1001)}},
+					},
+				}}}
+			},
+		},
+		{
+			name: "configMap defaultUser and item user",
+			mutate: func(s *corev1.PodSpec) {
+				s.Volumes = []corev1.Volume{{Name: "cfg", VolumeSource: corev1.VolumeSource{
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "demo-cfg"},
+						DefaultUser:          int64Value(1000),
+						Items:                []corev1.KeyToPath{{Key: "a", Path: "a", User: int64Value(1001)}},
+					},
+				}}}
+			},
+		},
+		{
+			name: "downwardAPI defaultUser and item user",
+			mutate: func(s *corev1.PodSpec) {
+				s.Volumes = []corev1.Volume{{Name: "down", VolumeSource: corev1.VolumeSource{
+					DownwardAPI: &corev1.DownwardAPIVolumeSource{
+						DefaultUser: int64Value(1000),
+						Items: []corev1.DownwardAPIVolumeFile{{
+							Path: "labels", User: int64Value(1001),
+							FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.labels"},
+						}},
+					},
+				}}}
+			},
+		},
+		{
+			name: "projected defaultUser and item users",
+			mutate: func(s *corev1.PodSpec) {
+				s.Volumes = []corev1.Volume{{Name: "proj", VolumeSource: corev1.VolumeSource{
+					Projected: &corev1.ProjectedVolumeSource{
+						DefaultUser: int64Value(1000),
+						Sources: []corev1.VolumeProjection{{
+							Secret: &corev1.SecretProjection{
+								LocalObjectReference: corev1.LocalObjectReference{Name: "demo-creds"},
+								Items:                []corev1.KeyToPath{{Key: "token", Path: "token", User: int64Value(1001)}},
+							},
+						}, {
+							ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "sa-token", User: int64Value(1002)},
+						}},
+					},
+				}}}
+			},
+		},
+	}
+	for _, tc := range cases {
+		for _, path := range locations {
+			name := tc.name
+			if strings.Contains(path, "deployments") {
+				name += " deployment"
+			} else {
+				name += " pod"
+			}
+			t.Run(name, func(t *testing.T) {
+				srv, _ := newReviewServer(t)
+				spec := one38PodSpec()
+				tc.mutate(&spec)
+				var obj interface{} = one38Pod()
+				obj.(*corev1.Pod).Spec = spec
+				if strings.Contains(path, "deployments") {
+					obj = one38Deployment(spec)
+				}
+				rec := one38Post(t, srv, path, obj)
+				if rec.Code != http.StatusCreated {
+					t.Fatalf("status = %d, want 201 (body %s)", rec.Code, rec.Body.String())
 				}
 			})
 		}

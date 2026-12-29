@@ -481,6 +481,10 @@ func (s *Server) hookActions(phase string) []hookAction {
 	switch phase {
 	case hookPhasePre:
 		return []hookAction{{
+			name:     "fs-group-empty-dirs",
+			required: true,
+			run:      s.ensureFSGroupEmptyDirVolumes,
+		}, {
 			name:     "empty-dir-modes",
 			required: true,
 			run:      s.ensureEmptyDirModes,
@@ -488,6 +492,10 @@ func (s *Server) hookActions(phase string) []hookAction {
 			name:     "named-volume-subpaths",
 			required: true,
 			run:      s.ensureNamedVolumeSubPathDirs,
+		}, {
+			name:     "fs-group",
+			required: true,
+			run:      s.ensureVolumeFSGroups,
 		}, {
 			name:     "hostpath-create",
 			required: true,

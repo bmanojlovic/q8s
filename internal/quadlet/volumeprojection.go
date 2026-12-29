@@ -25,22 +25,43 @@ type ProjectedVolumeItem struct {
 	Path string
 	// Mode is the file mode: the item mode, else defaultMode, else 0644.
 	Mode os.FileMode
+	// User is the optional owner uid: the item user, else defaultUser.
+	User *int64
 }
 
-// volumeProjectionSource returns the items and defaultMode of a Secret or
-// ConfigMap volume source. ok is false for every other volume type.
-func volumeProjectionSource(vol *corev1.Volume) (items []corev1.KeyToPath, defaultMode *int32, ok bool) {
+// volumeProjectionSource returns the items, defaultMode and defaultUser of a
+// Secret or ConfigMap volume source. ok is false for every other volume type.
+func volumeProjectionSource(vol *corev1.Volume) (items []corev1.KeyToPath, defaultMode *int32, defaultUser *int64, ok bool) {
 	if vol == nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	switch {
 	case vol.Secret != nil:
-		return vol.Secret.Items, vol.Secret.DefaultMode, true
+		return vol.Secret.Items, vol.Secret.DefaultMode, vol.Secret.DefaultUser, true
 	case vol.ConfigMap != nil:
-		return vol.ConfigMap.Items, vol.ConfigMap.DefaultMode, true
+		return vol.ConfigMap.Items, vol.ConfigMap.DefaultMode, vol.ConfigMap.DefaultUser, true
 	default:
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
+}
+
+// volumeHasExplicitUser reports whether a Secret or ConfigMap volume sets
+// defaultUser or an item user. Such a volume needs its own per-workload
+// directory because the owner uid belongs to one pod, not to the shared object.
+func volumeHasExplicitUser(vol *corev1.Volume) bool {
+	items, _, defaultUser, ok := volumeProjectionSource(vol)
+	if !ok {
+		return false
+	}
+	if defaultUser != nil {
+		return true
+	}
+	for i := range items {
+		if items[i].User != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // volumeProjectedMode returns the effective mode of a projected volume: its
@@ -58,7 +79,7 @@ func volumeProjectedMode(vol *corev1.Volume) os.FileMode {
 			return defaultProjectedVolumeMode
 		}
 	}
-	_, defaultMode, _ := volumeProjectionSource(vol)
+	_, defaultMode, _, _ := volumeProjectionSource(vol)
 	if defaultMode != nil {
 		return os.FileMode(*defaultMode) & 0777
 	}
@@ -78,17 +99,32 @@ func VolumeUsesProjection(vol *corev1.Volume) bool {
 	if vol.Projected != nil || vol.DownwardAPI != nil {
 		return true
 	}
-	items, defaultMode, ok := volumeProjectionSource(vol)
+	items, defaultMode, _, ok := volumeProjectionSource(vol)
 	if !ok {
 		return false
 	}
-	if len(items) > 0 {
+	if len(items) > 0 || volumeHasExplicitUser(vol) {
 		return true
 	}
 	if defaultMode != nil && os.FileMode(*defaultMode)&0777 != defaultProjectedVolumeMode {
 		return true
 	}
 	return false
+}
+
+// VolumeUsesProjectionForSpec is VolumeUsesProjection plus the pod-level
+// fsGroup rule: a plain Secret or ConfigMap volume in a pod with fsGroup gets
+// a per-workload copy, because its group ownership and mode bits cannot be
+// shared with another pod using a different fsGroup.
+func VolumeUsesProjectionForSpec(vol *corev1.Volume, spec *corev1.PodSpec) bool {
+	if VolumeUsesProjection(vol) {
+		return true
+	}
+	if spec == nil || spec.SecurityContext == nil || spec.SecurityContext.FSGroup == nil {
+		return false
+	}
+	_, _, _, ok := volumeProjectionSource(vol)
+	return ok
 }
 
 // VolumeProjectsSecret reports whether a volume reads a Secret, either as a
@@ -132,6 +168,12 @@ func VolumeProjectsSecret(vol *corev1.Volume) bool {
 // contains a Secret (plain or projected), and workload is the generated
 // pod/instance/job/cronjob name the rendered unit belongs to.
 func VolumeHostDir(configDir, namespace, workload string, vol *corev1.Volume) (string, bool) {
+	return VolumeHostDirForSpec(configDir, namespace, workload, vol, nil)
+}
+
+// VolumeHostDirForSpec is VolumeHostDir with the pod spec, so an fsGroup pod
+// gets its own per-workload Secret or ConfigMap directory.
+func VolumeHostDirForSpec(configDir, namespace, workload string, vol *corev1.Volume, spec *corev1.PodSpec) (string, bool) {
 	if vol == nil || configDir == "" {
 		return "", false
 	}
@@ -152,7 +194,7 @@ func VolumeHostDir(configDir, namespace, workload string, vol *corev1.Volume) (s
 	if secret {
 		base = filepath.Join(filepath.Dir(configDir), "secrets")
 	}
-	if !VolumeUsesProjection(vol) || workload == "" {
+	if !VolumeUsesProjectionForSpec(vol, spec) || workload == "" {
 		if name == "" {
 			return "", false
 		}
@@ -185,7 +227,7 @@ func ProjectedVolumeDefaultMode(vol *corev1.Volume) os.FileMode {
 // downwardAPI volume merges several sources, so the server builds its file
 // plan from the individual sources instead.
 func ProjectedVolumeItems(vol *corev1.Volume) []ProjectedVolumeItem {
-	items, _, ok := volumeProjectionSource(vol)
+	items, _, defaultUser, ok := volumeProjectionSource(vol)
 	if !ok {
 		return nil
 	}
@@ -196,7 +238,11 @@ func ProjectedVolumeItems(vol *corev1.Volume) []ProjectedVolumeItem {
 		if item.Mode != nil {
 			itemMode = os.FileMode(*item.Mode) & 0777
 		}
-		out = append(out, ProjectedVolumeItem{Key: item.Key, Path: item.Path, Mode: itemMode})
+		user := defaultUser
+		if item.User != nil {
+			user = item.User
+		}
+		out = append(out, ProjectedVolumeItem{Key: item.Key, Path: item.Path, Mode: itemMode, User: user})
 	}
 	return out
 }
@@ -239,11 +285,11 @@ func volumeSourcePath(source, subPath string) string {
 // point at the per-workload directory. Both come from VolumeHostDir. A
 // subPath selects one entry below that directory, exactly as Kubernetes
 // resolves a ConfigMap or Secret subPath below the volume root.
-func writeVolumeSourceLine(b *strings.Builder, configDir, namespace, workload string, vol *corev1.Volume, mountPath, subPath string, userNS bool, bindOptions []string) {
+func writeVolumeSourceLine(b *strings.Builder, configDir, namespace, workload string, vol *corev1.Volume, mountPath, subPath string, userNS bool, bindOptions []string, spec *corev1.PodSpec) {
 	if ValidateBindMountOptions("mount bindMountOptions", bindOptions) != nil {
 		return
 	}
-	dir, _ := VolumeHostDir(configDir, namespace, workload, vol)
+	dir, _ := VolumeHostDirForSpec(configDir, namespace, workload, vol, spec)
 	if dir == "" {
 		return
 	}
@@ -262,8 +308,12 @@ func safePathElement(value string) bool {
 // validateProjectedVolumeName refuses a Secret or ConfigMap volume whose name
 // cannot be a path element of its projected directory. The renderers call it
 // so such a volume fails the render instead of silently losing its mount.
-func validateProjectedVolumeName(vol *corev1.Volume) error {
-	if !VolumeUsesProjection(vol) {
+func validateProjectedVolumeName(vol *corev1.Volume, specs ...*corev1.PodSpec) error {
+	var spec *corev1.PodSpec
+	if len(specs) > 0 {
+		spec = specs[0]
+	}
+	if !VolumeUsesProjectionForSpec(vol, spec) {
 		return nil
 	}
 	return validateRefName("volume.name", vol.Name)
