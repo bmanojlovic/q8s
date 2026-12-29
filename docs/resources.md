@@ -177,11 +177,14 @@ the kubelet:
   `mode |= 0770` plus the setgid bit. The owner uid is not changed. A PVC
   mounted with `subPath` is adjusted as a whole volume, as in Kubernetes.
   An fsGroup pod's emptyDir is created with the fsGroup as its volume gid,
-  because Podman otherwise chowns a fresh volume root to the container's
-  uid:gid on its first mount. Deviation: a PVC volume is created before q8s
-  knows which pod mounts it, so on the very first mount of a new PVC Podman
-  still sets its root to the container's uid:gid (files are unaffected); the
-  next start of the unit sets the root group to `fsGroup`.
+  because Podman otherwise chowns an empty volume's root to the container's
+  uid and primary gid on every mount until the volume has content. An empty
+  emptyDir that was created without that option (by an older q8s, or before
+  the pod had an fsGroup) is removed and created again with it. Deviation: a
+  PVC volume is created before q8s knows which pod mounts it, so while a new
+  PVC is still empty its root is the container's uid and primary gid (files
+  are unaffected); once it has content the next start sets the root group to
+  `fsGroup`.
 - `hostPath` volumes are never modified, matching Kubernetes.
 - `fsGroupChangePolicy: Always` (the default) walks the volume on every
   setup; `OnRootMismatch` skips the walk when the volume root already has the

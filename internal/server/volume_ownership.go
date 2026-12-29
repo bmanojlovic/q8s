@@ -163,11 +163,56 @@ func (s *Server) ensureFSGroupEmptyDirVolumes(ctx context.Context, target hookTa
 			continue
 		}
 		name := quadlet.EmptyDirVolumeName(target.Namespace, owner, vol.Name)
-		if _, err := s.hookPodman(ctx, "volume", "create", "--ignore", "--opt", "o=gid="+strconv.FormatInt(gid, 10), name); err != nil {
-			return fmt.Errorf("create volume %s: %w", name, err)
+		if err := s.createFSGroupEmptyDir(ctx, name, gid); err != nil {
+			return err
+		}
+		if s.emptyDirStillChowned(ctx, name) {
+			// Created without the gid option (by an older q8s, or before the
+			// pod had an fsGroup) and still empty: Podman keeps NeedsChown on
+			// an empty volume and chowns its root to the container's uid and
+			// primary gid on every mount, undoing the fsGroup. An empty
+			// volume holds nothing, so recreate it with the option. A volume
+			// still mounted by another container of the pod refuses the rm;
+			// it is retried on the next start.
+			if _, err := s.hookPodman(ctx, "volume", "rm", name); err != nil {
+				fmt.Printf("fsGroup emptyDir %s: recreate: %v\n", name, err)
+				continue
+			}
+			if err := s.createFSGroupEmptyDir(ctx, name, gid); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func (s *Server) createFSGroupEmptyDir(ctx context.Context, name string, gid int64) error {
+	if _, err := s.hookPodman(ctx, "volume", "create", "--ignore", "--opt", "o=gid="+strconv.FormatInt(gid, 10), name); err != nil {
+		return fmt.Errorf("create volume %s: %w", name, err)
+	}
+	return nil
+}
+
+// emptyDirStillChowned reports whether Podman would still chown the volume
+// root on the next mount: NeedsChown is set, no uid/gid option was given and
+// the volume is empty (Podman clears NeedsChown itself once a volume has
+// content). Any error reading the state answers false, leaving the volume
+// alone.
+func (s *Server) emptyDirStillChowned(ctx context.Context, name string) bool {
+	out, err := s.hookPodman(ctx, "volume", "inspect", "--format", "{{.NeedsChown}} {{index .Options \"o\"}} {{.Mountpoint}}", name)
+	if err != nil {
+		return false
+	}
+	fields := strings.SplitN(strings.TrimSpace(string(out)), " ", 3)
+	if len(fields) != 3 || fields[0] != "true" || strings.Contains(fields[1], "gid=") || strings.Contains(fields[1], "uid=") {
+		return false
+	}
+	mountpoint := fields[2]
+	if !filepath.IsAbs(mountpoint) {
+		return false
+	}
+	entries, err := os.ReadDir(mountpoint)
+	return err == nil && len(entries) == 0
 }
 
 // ensureVolumeFSGroups applies the pod's fsGroup to every emptyDir and PVC

@@ -216,8 +216,8 @@ func TestFSGroupEmptyDirCreatedWithGIDOption(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"volume", "create", "--ignore", "--opt", "o=gid=2000", quadlet.EmptyDirVolumeName("default", quadlet.EmptyDirVolumeOwner(pod), "cache")}
-	if len(calls) != 1 || strings.Join(calls[0], "\x00") != strings.Join(want, "\x00") {
-		t.Fatalf("calls = %v, want exactly %v", calls, want)
+	if len(calls) != 2 || strings.Join(calls[0], "\x00") != strings.Join(want, "\x00") || calls[1][1] != "inspect" {
+		t.Fatalf("calls = %v, want %v then an inspect", calls, want)
 	}
 	if actions := srv.hookActions(hookPhasePre); actions[0].name != "fs-group-empty-dirs" {
 		t.Fatalf("first pre action = %s, want fs-group-empty-dirs", actions[0].name)
@@ -227,5 +227,61 @@ func TestFSGroupEmptyDirCreatedWithGIDOption(t *testing.T) {
 	pod.Spec.SecurityContext = nil
 	if err := srv.ensureFSGroupEmptyDirVolumes(context.Background(), target); err != nil || len(calls) != 0 {
 		t.Fatalf("without fsGroup: err=%v calls=%v", err, calls)
+	}
+}
+
+// An emptyDir created without the gid option that Podman would still chown
+// (NeedsChown, empty) is removed and created again with the option; a
+// non-empty one, or one that already has the option, is left alone.
+func TestFSGroupEmptyDirRecreatedWhenPodmanWouldChown(t *testing.T) {
+	fsGroup := int64(2000)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-app", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			SecurityContext: &corev1.PodSecurityContext{FSGroup: &fsGroup},
+			Containers:      []corev1.Container{{Name: "c", Image: "demo", VolumeMounts: []corev1.VolumeMount{{Name: "cache", MountPath: "/cache"}}}},
+			Volumes:         []corev1.Volume{{Name: "cache", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+		},
+	}
+	name := quadlet.EmptyDirVolumeName("default", quadlet.EmptyDirVolumeOwner(pod), "cache")
+	for _, tc := range []struct {
+		desc, inspect string
+		fill          bool
+		wantRm        bool
+	}{
+		{"empty, needs chown, no option", "true  %s", false, true},
+		{"has content", "true  %s", true, false},
+		{"created with gid option", "true gid=2000 %s", false, false},
+		{"already chowned", "false  %s", false, false},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.fill {
+				if err := os.WriteFile(filepath.Join(dir, "data"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var calls []string
+			srv := &Server{config: Config{
+				Mode: systemd.ModeRootless,
+				HookPodman: func(_ context.Context, args ...string) ([]byte, error) {
+					calls = append(calls, strings.Join(args[:2], " "))
+					if args[1] == "inspect" {
+						return []byte(strings.Replace(tc.inspect, "%s", dir, 1) + "\n"), nil
+					}
+					return nil, nil
+				},
+			}}
+			if err := srv.ensureFSGroupEmptyDirVolumes(context.Background(), hookTarget{Namespace: "default", Name: "demo-app", Container: "c", Pod: pod}); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"volume create", "volume inspect"}
+			if tc.wantRm {
+				want = append(want, "volume rm", "volume create")
+			}
+			if strings.Join(calls, ",") != strings.Join(want, ",") {
+				t.Fatalf("%s: calls = %v, want %v", name, calls, want)
+			}
+		})
 	}
 }
