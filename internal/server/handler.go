@@ -7249,8 +7249,9 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	// new pod. Stopping can take the container's stop timeout, so the
 	// stop/wait/start runs in the background, like a rollout in Kubernetes:
 	// the write that changed the template answers at once.
-	ns, spec := dep.Namespace, pod.Spec.DeepCopy()
-	replace := func() {
+	ns, depName, spec := dep.Namespace, dep.Name, pod.Spec.DeepCopy()
+	depUID, podUID := dep.UID, pod.UID
+	reloadAndStop := func() bool {
 		// Reload before the stop, not after it: between the stop and a later
 		// reload systemd still holds the old unit definition, and anything
 		// that starts the service in that window (a connection on a
@@ -7260,10 +7261,13 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 		if !removed {
 			if err := s.daemonReload(); err != nil {
 				fmt.Printf("daemon-reload: %v\n", err)
-				return
+				return false
 			}
 		}
 		s.stopInstanceUnits(ns, instanceName, spec)
+		return true
+	}
+	startUnits := func() {
 		s.reloadAndRun(units, false, true, false, changed)
 	}
 	s.config.Store.ResetPodForRestart(dep.Namespace, instanceName)
@@ -7272,15 +7276,40 @@ func (s *Server) deployDeploymentInstance(dep *appsv1.Deployment, i int32, resta
 	s.clearPodWaitingForDevice(dep.Namespace, instanceName)
 	s.clearPodWaitingForHostPort(dep.Namespace, instanceName)
 	if !replaceInstanceAsync {
-		replace()
+		if reloadAndStop() {
+			startUnits()
+		}
 		return true
 	}
 	go func() {
-		// One replacement of an instance at a time; a later template change
-		// queues behind this one and starts from the newest files.
-		unlock := s.lockObject("Pod", ns, instanceName)
-		defer unlock()
-		replace()
+		// Phase 1 runs under the Pod lock only, so a concurrent Deployment or
+		// namespace delete is not blocked while the units stop. The lock is
+		// released before phase 2 takes the namespace locks in lock order.
+		phaseOne := func() bool {
+			unlock := s.lockObject("Pod", ns, instanceName)
+			defer unlock()
+			return reloadAndStop()
+		}
+		if !phaseOne() {
+			return
+		}
+		unlockNS := s.lockObjectShared("Namespace", "", ns)
+		defer unlockNS()
+		unlockDep := s.lockObject("Deployment", ns, depName)
+		defer unlockDep()
+		unlockPod := s.lockObject("Pod", ns, instanceName)
+		defer unlockPod()
+		currentDep, err := s.config.Store.GetDeployment(ns, depName)
+		if err != nil || currentDep.UID != depUID || i < 0 || i >= deploymentReplicas(currentDep) {
+			fmt.Printf("replace: %s/%s: replica no longer wanted, not starting\n", ns, instanceName)
+			return
+		}
+		currentPod, err := s.config.Store.GetPod(ns, instanceName)
+		if err != nil || currentPod.UID != podUID {
+			fmt.Printf("replace: %s/%s: replica no longer wanted, not starting\n", ns, instanceName)
+			return
+		}
+		startUnits()
 	}()
 	return true
 }
@@ -8628,6 +8657,7 @@ func (s *Server) recreateDeploymentReplica(pod *corev1.Pod) {
 	if index >= deploymentReplicas(dep) {
 		return
 	}
+	depUID := dep.UID
 	// Restart, not start: the deleted pod's plain init container units are
 	// Type=oneshot with RemainAfterExit=yes and may still be active when the
 	// replica is recreated. Starting an already active oneshot unit is a
@@ -8639,6 +8669,10 @@ func (s *Server) recreateDeploymentReplica(pod *corev1.Pod) {
 	// with "pod has no infra container" and loops, so wait for them first.
 	if quadlet.IsPodShape(&pod.Spec) {
 		s.waitUnitsStopped(podInstanceUnits(pod.Namespace, pod.Name, &pod.Spec), recreateStopWait)
+	}
+	dep, err = s.config.Store.GetDeployment(pod.Namespace, deploymentName)
+	if err != nil || dep.UID != depUID || index >= deploymentReplicas(dep) {
+		return
 	}
 	s.redeployDeploymentInstanceQuadlet(dep, index)
 	s.regenerateIngressConfigs(dep.Namespace)
@@ -8656,15 +8690,11 @@ var replaceStopWait = 30 * time.Second
 // deactivating or reloading, or until timeout. Without a systemd manager it
 // returns at once.
 func (s *Server) waitUnitsStopped(units []string, timeout time.Duration) {
-	mgr := s.config.Manager
-	if mgr == nil {
-		return
-	}
 	deadline := time.Now().Add(timeout)
 	for {
 		busy := ""
 		for _, u := range units {
-			st, err := mgr.UnitState(u)
+			st, err := s.unitState(u)
 			if err != nil || st == nil {
 				continue
 			}
