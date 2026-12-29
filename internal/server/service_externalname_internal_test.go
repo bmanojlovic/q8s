@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"q8s/internal/names"
 	"q8s/internal/store"
+	"q8s/internal/traefik"
 )
 
 func extNameService(ns, name, externalName string, annotations map[string]string, ports ...corev1.ServicePort) *corev1.Service {
@@ -462,5 +463,43 @@ func TestExternalNameServiceCreateDoesNotPublishPorts(t *testing.T) {
 			names = append(names, e.Name())
 		}
 		t.Fatalf("ExternalName Service create wrote quadlet files: %v", names)
+	}
+}
+
+// TestExternalNameTCPPassthroughBesideHTTPIngress: an IngressRouteTCP with TLS
+// passthrough to an ExternalName Service renders its external address, and an
+// HTTP Ingress for the same host (ACME HTTP-01 on port 80) still renders its
+// URL next to it.
+func TestExternalNameTCPPassthroughBesideHTTPIngress(t *testing.T) {
+	st := store.New()
+	dir := t.TempDir()
+	s := &Server{config: Config{Store: st, TraefikDir: dir}}
+	if _, err := st.CreateService(extNameService("edge", "lan-backend", "192.0.2.10", nil,
+		corev1.ServicePort{Name: "https", Port: 443}, corev1.ServicePort{Name: "http", Port: 80})); err != nil {
+		t.Fatal(err)
+	}
+	irt := &traefik.IngressRouteTCP{
+		ObjectMeta: metav1.ObjectMeta{Name: "lan-backend", Namespace: "edge"},
+		Spec: traefik.IngressRouteTCPSpec{
+			EntryPoints: []string{"websecure"},
+			Routes: []traefik.RouteTCP{{
+				Match:    "HostSNI(`app.example.com`, `id.app.example.com`)",
+				Services: []traefik.ServiceTCP{{Name: "lan-backend", Port: intstr.FromString("https")}},
+			}},
+			TLS: &traefik.TLS{Passthrough: true},
+		},
+	}
+	s.generateTCPConfig(irt)
+	s.generateTraefikConfig(extNameIngress("edge", "lan-backend", "lan-backend", networkingv1.ServiceBackendPort{Name: "http"}))
+
+	b, err := os.ReadFile(filepath.Join(dir, tcpFilename("edge", "lan-backend")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tcp := string(b); !strings.Contains(tcp, "- address: 192.0.2.10:443") || !strings.Contains(tcp, "passthrough: true") {
+		t.Fatalf("TCP file:\n%s", tcp)
+	}
+	if http := readExtNameTraefikFile(t, dir, "edge", "lan-backend"); !strings.Contains(http, `- url: "http://192.0.2.10:80"`) {
+		t.Fatalf("HTTP file:\n%s", http)
 	}
 }

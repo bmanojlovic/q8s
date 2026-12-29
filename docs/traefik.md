@@ -680,6 +680,38 @@ non-terminal matching pod contributes one server. A pod that is not
 `hostNetwork` pod is dialed on its `hostPort`, or, without one, at the host
 address and its container port (see docs/ingress.md, "Port resolution"). The list is regenerated when pods or Services change.
 
+A Service of type `ExternalName` is a single server at
+`<externalName>:<port>`, where the port is the route's port number or the
+matching named port in the Service's `spec.ports` (an IPv6 literal is
+bracketed). This forwards raw TLS by SNI to a server outside q8s, which keeps
+terminating TLS with its own certificates. A named port the Service does not
+declare renders no server. Only admins can create ExternalName Services
+(docs/ingress.md, "Off-host backends (ExternalName)"). An HTTP Ingress to the same
+ExternalName Service on port 80 can sit next to the passthrough route, for
+example for the backend's own ACME HTTP-01 challenge:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata: {name: lan-backend, namespace: edge}
+spec:
+  type: ExternalName
+  externalName: 192.0.2.10
+  ports: [{name: https, port: 443}, {name: http, port: 80}]
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRouteTCP
+metadata: {name: lan-backend, namespace: edge}
+spec:
+  entryPoints: [websecure]
+  routes:
+    - match: HostSNI(`app.example.com`)
+      services: [{name: lan-backend, port: 443}]
+  tls: {passthrough: true}
+```
+
+renders `- address: 192.0.2.10:443`.
+
 ## Entrypoints must exist in Traefik's static config
 
 Traefik entrypoints are static configuration; q8s writes routers that

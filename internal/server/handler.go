@@ -8399,6 +8399,16 @@ func (s *Server) ingressBackendServers(ns, svcName string, svcPort int32, portNa
 // when the Service has no usable externalName or the named port does not
 // resolve, so the caller can skip the path instead of dialing anything else.
 func externalNameBackendURL(svc *corev1.Service, scheme string, svcPort int32, portName string) (string, bool) {
+	addr, ok := externalNameBackendAddress(svc, svcPort, portName)
+	if !ok {
+		return "", false
+	}
+	return scheme + "://" + addr, true
+}
+
+// externalNameBackendAddress is externalNameBackendURL without the scheme:
+// host:port for a TCP backend (IngressRouteTCP).
+func externalNameBackendAddress(svc *corev1.Service, svcPort int32, portName string) (string, bool) {
 	if err := validateExternalName(svc.Spec.ExternalName); err != nil {
 		return "", false
 	}
@@ -8416,7 +8426,7 @@ func externalNameBackendURL(svc *corev1.Service, scheme string, svcPort int32, p
 		return "", false
 	}
 	// net.JoinHostPort brackets an IPv6 literal and leaves a DNS name alone.
-	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(svc.Spec.ExternalName, strconv.Itoa(int(port)))), true
+	return net.JoinHostPort(svc.Spec.ExternalName, strconv.Itoa(int(port))), true
 }
 
 // externalNameService reports whether the backend Service exists and is of
